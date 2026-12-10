@@ -22,7 +22,10 @@ use hbb_common::{
 use crate::{
     client::*,
     ui_session_interface::{InvokeUiSession, Session},
-    ui::terminal_emulator::{build_update_payload, TerminalEmulator},
+    ui::{
+        mcp_request,
+        terminal_emulator::{build_update_payload, TerminalEmulator},
+    },
 };
 
 type Video = AssetPtr<video_destination>;
@@ -106,12 +109,11 @@ static MCP_QUERY_STATE_FLAG: AtomicBool = AtomicBool::new(false);
 static FOCUS_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 lazy_static::lazy_static! {
-    // MCP click button command: button ID to click, consumed by the UI timer
-    static ref MCP_CLICK_BUTTON: Mutex<String> = Mutex::new(String::new());
-    static ref MCP_CHAT_MSG: Mutex<String> = Mutex::new(String::new());
-    static ref MCP_PASSWORD: Mutex<String> = Mutex::new(String::new());
-    static ref MCP_TRANSFER_FILE: Mutex<String> = Mutex::new(String::new());
-    static ref MCP_OPEN_TUNNEL: Mutex<String> = Mutex::new(String::new());
+    static ref MCP_CLICKS: Mutex<mcp_request::Queue> = Default::default();
+    static ref MCP_CHATS: Mutex<mcp_request::Queue> = Default::default();
+    static ref MCP_TRANSFERS: Mutex<mcp_request::Queue> = Default::default();
+    static ref MCP_TUNNELS: Mutex<mcp_request::Queue> = Default::default();
+    static ref MCP_TUNNEL_WAITS: Mutex<mcp_request::TunnelWaits> = Default::default();
     // MCP debug output: TIS writes here, MCP reads for diagnostics
     static ref MCP_DEBUG: Mutex<String> = Mutex::new(String::new());
     // MCP state result: TIS writes full UI state JSON here, parent reads via temp file
@@ -176,19 +178,23 @@ pub fn start_stdin_command_reader() {
                     } else if cmd == "query_state" {
                         MCP_STATE_RESULT.lock().unwrap().clear();
                         MCP_QUERY_STATE_FLAG.store(true, Ordering::SeqCst);
-                    } else if cmd.starts_with("click_button:") {
-                        let button_id = cmd["click_button:".len()..].to_string();
-                        *MCP_CLICK_BUTTON.lock().unwrap() = button_id;
-                    } else if cmd.starts_with("chat:") {
-                        let msg = cmd["chat:".len()..].to_string();
-                        *MCP_CHAT_MSG.lock().unwrap() = msg;
-                    } else if cmd.starts_with("password:") {
-                        let pw = cmd["password:".len()..].to_string();
-                        *MCP_PASSWORD.lock().unwrap() = pw;
-                    } else if cmd.starts_with("transfer_file:") {
-                        *MCP_TRANSFER_FILE.lock().unwrap() = cmd["transfer_file:".len()..].to_string();
-                    } else if cmd.starts_with("open_tunnel:") {
-                        *MCP_OPEN_TUNNEL.lock().unwrap() = cmd["open_tunnel:".len()..].to_string();
+                    } else if let Some(request) = cmd.strip_prefix("click_job:") {
+                        MCP_CLICKS.lock().unwrap().push(request, mcp_request::now_ms());
+                    } else if let Some(button_id) = cmd.strip_prefix("click_button:") {
+                        MCP_CLICKS.lock().unwrap().push(&format!("||{}", button_id), mcp_request::now_ms());
+                    } else if let Some(request) = cmd.strip_prefix("chat_job:") {
+                        MCP_CHATS.lock().unwrap().push(request, mcp_request::now_ms());
+                    } else if let Some(text) = cmd.strip_prefix("chat:") {
+                        let text = serde_json::to_string(text).unwrap_or_default();
+                        MCP_CHATS.lock().unwrap().push(&format!("||{}", text), mcp_request::now_ms());
+                    } else if let Some(request) = cmd.strip_prefix("transfer_job:") {
+                        MCP_TRANSFERS.lock().unwrap().push(request, mcp_request::now_ms());
+                    } else if let Some(request) = cmd.strip_prefix("transfer_file:") {
+                        MCP_TRANSFERS.lock().unwrap().push(&format!("||{}", request), mcp_request::now_ms());
+                    } else if let Some(request) = cmd.strip_prefix("tunnel_job:") {
+                        MCP_TUNNELS.lock().unwrap().push(request, mcp_request::now_ms());
+                    } else if let Some(request) = cmd.strip_prefix("open_tunnel:") {
+                        MCP_TUNNELS.lock().unwrap().push(&format!("||{}", request), mcp_request::now_ms());
                     } else if let Some(path) = cmd.strip_prefix("send_to_downloads:") {
                         SEND_TO_DOWNLOADS.lock().unwrap().push(path.to_owned());
                     } else if let Some(item) = cmd.strip_prefix("receive_to_downloads:") {
@@ -519,16 +525,22 @@ impl InvokeUiSession for RemoteUiHandler {
             if let Some(&(slot_x, slot_y, slot_w, slot_h)) = layout.slots.get(&display) {
                 let bbox_w = layout.bbox_w;
                 let bbox_h = layout.bbox_h;
-                if slot_x + slot_w <= bbox_w && slot_y + slot_h <= bbox_h {
-                    let src_stride = slot_w * 4;
+                let slot = (slot_w as i32, slot_h as i32);
+                let frame = (rgba.w as i32, rgba.h as i32);
+                if slot_x + slot_w <= bbox_w
+                    && slot_y + slot_h <= bbox_h
+                    && (frame == slot || wireui::video::is_decoder_padding(slot, frame))
+                {
+                    let src_stride = rgba.w * 4;
+                    let row_bytes = slot_w * 4;
                     let dst_stride = bbox_w * 4;
                     if rgba.raw.len() >= src_stride * slot_h {
                         let composite = &mut layout.composite;
                         for row in 0..slot_h {
                             let src_off = row * src_stride;
                             let dst_off = (slot_y + row) * dst_stride + slot_x * 4;
-                            composite[dst_off..dst_off + src_stride]
-                                .copy_from_slice(&rgba.raw[src_off..src_off + src_stride]);
+                            composite[dst_off..dst_off + row_bytes]
+                                .copy_from_slice(&rgba.raw[src_off..src_off + row_bytes]);
                         }
                         if let Some(v) = VIDEO.lock().unwrap().as_mut() {
                             v.render_frame(composite).ok();
@@ -539,8 +551,14 @@ impl InvokeUiSession for RemoteUiHandler {
             return;
         }
         drop(layout_lock);
-        if let Some(v) = VIDEO.lock().unwrap().as_mut() {
-            v.render_frame(&rgba.raw).ok();
+        let follow = VIDEO
+            .lock()
+            .unwrap()
+            .as_mut()
+            .and_then(|v| v.render_sized_frame(&rgba.raw, rgba.w as i32, rgba.h as i32));
+        if let Some((w, h)) = follow {
+            log::info!("[video] frames are {w}x{h}, not the announced size; following them");
+            self.call("followFrameSize", &make_args!(w, h));
         }
     }
 
@@ -689,6 +707,10 @@ impl InvokeUiSession for RemoteUiHandler {
 
     fn update_block_input_state(&self, on: bool) {
         self.call("updateBlockInputState", &make_args!(on));
+    }
+
+    fn set_session_people(&self, people: &str, invite_link: &str) {
+        self.call("setSessionPeople", &make_args!(people, invite_link));
     }
 
     fn switch_back(&self, _id: &str) {}
@@ -924,6 +946,7 @@ impl wireui::EventHandler for RemoteSession {
         fn remote_print();
         fn tunnel();
         fn lock_screen();
+        fn send_windows_shortcut(String);
         fn reconnect();
         fn continue_insecure();
         fn continue_outside_eu();
@@ -1039,6 +1062,7 @@ impl wireui::EventHandler for RemoteSession {
         fn is_recording();
         fn has_file_clipboard();
         fn copy_dropped_files(Value);
+        fn send_dropped_files(Value);
         fn paste_on_remote();
         fn get_printer_names();
         fn get_default_printer();
@@ -1049,19 +1073,21 @@ impl wireui::EventHandler for RemoteSession {
         fn on_printer_selected(i32, String, String);
         fn check_mcp_dismiss();
         fn take_focus_request();
-        fn get_mcp_click_button();
-        fn get_mcp_transfer_file();
+        fn take_mcp_click(bool);
+        fn take_mcp_chat();
+        fn mcp_answer(String, String);
+        fn take_mcp_transfers();
+        fn mcp_transfer_started(String, i32);
         fn take_send_to_downloads();
         fn take_receive_to_downloads();
         fn local_downloads_dir();
         fn accept_file_offer(String, String);
-        fn get_mcp_open_tunnel();
-        fn get_mcp_chat_msg();
-        fn get_mcp_password();
+        fn check_mcp_tunnels();
         fn check_mcp_query_state();
         fn write_mcp_state(String, String);
         fn set_mcp_debug(String);
         fn get_mcp_debug();
+        fn copy_text(String);
     }
 }
 
@@ -1369,6 +1395,26 @@ impl RemoteSession {
             let _ = files;
             false
         }
+    }
+
+    fn send_dropped_files(&self, files: Value) {
+        if !self.is_default() || self.lc.read().unwrap().view_only.v {
+            return;
+        }
+        let paths: Vec<String> = (0..files.len())
+            .filter_map(|i| files.get(i).as_string())
+            .filter(|path| !path.is_empty() && !path.contains('\n'))
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let id = self.get_id();
+        let token = self.lc.read().unwrap().get_child_window_token();
+        for path in paths {
+            let line = format!("send_to_downloads:{}", path);
+            tell_file_transfer_window(&id, &self.password, &self.tokenexp, token.clone(), &line);
+        }
+        tell_file_transfer_window(&id, &self.password, &self.tokenexp, token, "focus");
     }
 
     fn paste_on_remote(&self) {
@@ -1859,14 +1905,17 @@ impl RemoteSession {
     
     fn tunnel(&mut self) {
         let id = self.get_id();
-        let mut args = vec!["--port-forward", &id, &self.password];
-        if !self.tokenexp.is_empty() {
-            args.push("--tokenex");
-            args.push(&self.tokenexp);
+        let mut secrets: Vec<(&str, String)> = Vec::new();
+        if !self.password.is_empty() {
+            secrets.push((crate::common::ENV_PEER_PASSWORD, self.password.clone()));
         }
+        if !self.tokenexp.is_empty() {
+            secrets.push((crate::common::ENV_PEER_TOKEN, self.tokenexp.clone()));
+        }
+        let mut args = vec!["--port-forward", &id];
         let network = crate::session_network::child_args();
         args.extend(network.iter().map(String::as_str));
-        if let Err(err) = crate::run_me(args) {
+        if let Err(err) = crate::run_me_with_secrets(args, secrets) {
             log::error!("Failed to spawn IP tunneling: {}", err);
         }
     }
@@ -2012,11 +2061,87 @@ impl RemoteSession {
         FOCUS_REQUESTED.swap(false, Ordering::SeqCst)
     }
 
-    fn get_mcp_click_button(&self) -> String {
-        let mut lock = MCP_CLICK_BUTTON.lock().unwrap();
-        let val = lock.clone();
-        lock.clear();
-        val
+    fn take_mcp_click(&self, session_ready: bool) -> String {
+        let login_time = |button_id: &str| {
+            button_id.starts_with("windows-session:") || button_id.starts_with("windows-user:")
+        };
+        MCP_CLICKS
+            .lock()
+            .unwrap()
+            .next(mcp_request::now_ms(), |button_id| session_ready || login_time(button_id))
+            .unwrap_or_default()
+    }
+
+    fn take_mcp_chat(&self) -> String {
+        loop {
+            let Some(request) = MCP_CHATS.lock().unwrap().next(mcp_request::now_ms(), |_| true) else {
+                return String::new();
+            };
+            let (request_id, text) = mcp_request::split(&request);
+            match serde_json::from_str::<String>(text) {
+                Ok(text) if !text.is_empty() => return format!("{}|{}", request_id, text),
+                _ => mcp_request::answer(request_id, Err("The chat message was empty or could not be read.")),
+            }
+        }
+    }
+
+    fn mcp_answer(&self, request_id: String, problem: String) {
+        if problem.is_empty() {
+            mcp_request::answer(&request_id, Ok(""));
+        } else {
+            mcp_request::answer(&request_id, Err(&problem));
+        }
+    }
+
+    fn check_mcp_tunnels(&self) -> bool {
+        let now = mcp_request::now_ms();
+        let fixed = self.is_rdp() || !self.args.is_empty();
+        let ready = self.is_port_forward() && self.sender.read().unwrap().is_some();
+        let mut added = false;
+        loop {
+            let request = {
+                let mut queue = MCP_TUNNELS.lock().unwrap();
+                if ready || !self.is_port_forward() { queue.next(now, |_| true) } else { None }
+            };
+            let Some(request) = request else { break };
+            let (request_id, payload) = mcp_request::split(&request);
+            let Some((port, host, remote_port)) = mcp_request::parse_tunnel(payload) else {
+                mcp_request::answer(request_id, Err("The tunnel request could not be read."));
+                continue;
+            };
+            if !self.is_port_forward() || fixed {
+                mcp_request::answer(
+                    request_id,
+                    Err("This window cannot add tunnels. Open a port forward window with connect_to_peer, connection_type 'port-forward'."),
+                );
+                continue;
+            }
+            let existing = self.lc.read().unwrap().port_forwards.clone();
+            match mcp_request::plan_tunnel(&existing, port, &host, remote_port) {
+                mcp_request::TunnelPlan::PortTaken(problem) => {
+                    mcp_request::answer(request_id, Err(&problem));
+                    continue;
+                }
+                mcp_request::TunnelPlan::AlreadyOpen => {}
+                mcp_request::TunnelPlan::Add => {
+                    crate::port_forward::forget_listen_result(port);
+                    self.add_port_forward(port, host, remote_port);
+                    added = true;
+                }
+            }
+            MCP_TUNNEL_WAITS.lock().unwrap().add(request_id, port, now);
+        }
+        let settled = MCP_TUNNEL_WAITS.lock().unwrap().settle(now, crate::port_forward::listen_result);
+        for (request_id, port, result) in settled {
+            match result {
+                Ok(()) => mcp_request::answer(&request_id, Ok("")),
+                Err(err) => mcp_request::answer(
+                    &request_id,
+                    Err(&format!("Could not listen on local port {}: {}", port, err)),
+                ),
+            }
+        }
+        added
     }
 
     fn take_send_to_downloads(&self) -> String {
@@ -2041,32 +2166,12 @@ impl RemoteSession {
         tell_file_transfer_window(&id, &self.password, &self.tokenexp, token, "focus");
     }
 
-    fn get_mcp_transfer_file(&self) -> String {
-        let mut lock = MCP_TRANSFER_FILE.lock().unwrap();
-        let val = lock.clone();
-        lock.clear();
-        val
+    fn take_mcp_transfers(&self) -> String {
+        MCP_TRANSFERS.lock().unwrap().take(mcp_request::now_ms()).join("\n")
     }
 
-    fn get_mcp_open_tunnel(&self) -> String {
-        let mut lock = MCP_OPEN_TUNNEL.lock().unwrap();
-        let val = lock.clone();
-        lock.clear();
-        val
-    }
-
-    fn get_mcp_chat_msg(&self) -> String {
-        let mut lock = MCP_CHAT_MSG.lock().unwrap();
-        let val = lock.clone();
-        lock.clear();
-        val
-    }
-
-    fn get_mcp_password(&self) -> String {
-        let mut lock = MCP_PASSWORD.lock().unwrap();
-        let val = lock.clone();
-        lock.clear();
-        val
+    fn mcp_transfer_started(&self, request_id: String, job_id: i32) {
+        mcp_request::answer(&request_id, Ok(&job_id.to_string()));
     }
 
     fn check_mcp_query_state(&self) -> bool {
@@ -2089,6 +2194,10 @@ impl RemoteSession {
 
     fn get_mcp_debug(&self) -> String {
         MCP_DEBUG.lock().unwrap().clone()
+    }
+
+    fn copy_text(&self, text: String) -> bool {
+        super::copy_text(&text)
     }
 }
 

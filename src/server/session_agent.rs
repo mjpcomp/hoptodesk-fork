@@ -1,7 +1,6 @@
 use crate::ipc::{self, Data, DataSessionAgent};
 use hbb_common::{
     bail,
-    futures::StreamExt as _,
     log,
     message_proto::{KeyEvent, MouseEvent},
     protobuf::Message,

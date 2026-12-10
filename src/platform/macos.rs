@@ -64,6 +64,61 @@ extern "C" {
     fn MacSetMode(display: u32, width: u32, height: u32, tryHiDPI: bool) -> BOOL;
     fn MacSetBlockInput(on: bool) -> bool;
     fn MacPreciseSleepNanos(nanos: u64);
+    fn proc_setpcontrol(control: i32) -> i32;
+}
+
+const PROC_SETPC_NONE: i32 = 0;
+const PROC_FLAG_PC_THROTTLE: u32 = 0x200;
+const PROC_FLAG_PC_SUSP: u32 = 0x400;
+const PROC_FLAG_PC_KILL: u32 = 0x600;
+const PROC_FLAG_PC_MASK: u32 = 0x600;
+
+fn swap_exhaustion_action() -> Option<u32> {
+    use hbb_common::libc;
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDTBSDINFO,
+            0,
+            &mut info as *mut libc::proc_bsdinfo as *mut c_void,
+            size,
+        )
+    };
+    (read == size).then_some(info.pbi_flags & PROC_FLAG_PC_MASK)
+}
+
+fn swap_exhaustion_action_name(action: u32) -> &'static str {
+    match action {
+        PROC_FLAG_PC_THROTTLE => "throttle",
+        PROC_FLAG_PC_SUSP => "pause",
+        PROC_FLAG_PC_KILL => "quit",
+        _ => "none",
+    }
+}
+
+pub fn keep_running_when_swap_runs_out() {
+    let Some(action) = swap_exhaustion_action() else {
+        log::warn!("Could not read what macOS does to this process when swap runs out");
+        return;
+    };
+    if action == 0 {
+        return;
+    }
+    let result = unsafe { proc_setpcontrol(PROC_SETPC_NONE) };
+    match swap_exhaustion_action() {
+        Some(0) => log::info!(
+            "When swap runs out macOS would {} this process; turned that off",
+            swap_exhaustion_action_name(action)
+        ),
+        now => log::warn!(
+            "When swap runs out macOS still would {} this process (result {}, now {:?})",
+            swap_exhaustion_action_name(action),
+            result,
+            now.map(swap_exhaustion_action_name)
+        ),
+    }
 }
 
 pub fn precise_sleep(duration: std::time::Duration) {
@@ -1123,4 +1178,19 @@ pub async fn sync_prelogin_identity() -> bool {
 
 pub async fn reboot() -> ResultType<()> {
     system_shutdown::reboot().map_err(|err| anyhow!("{}", err))
+}
+
+#[cfg(test)]
+mod swap_exhaustion_tests {
+    use super::*;
+
+    const PROC_SETPC_SUSPEND: i32 = 2;
+
+    #[test]
+    fn a_process_macos_would_pause_is_kept_running() {
+        assert_eq!(unsafe { proc_setpcontrol(PROC_SETPC_SUSPEND) }, 0);
+        assert_eq!(swap_exhaustion_action(), Some(PROC_FLAG_PC_SUSP));
+        keep_running_when_swap_runs_out();
+        assert_eq!(swap_exhaustion_action(), Some(0));
+    }
 }

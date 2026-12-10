@@ -22,38 +22,57 @@ class PeerTabModel with ChangeNotifier {
   WeakReference<FFI> parent;
   int get currentTab => _currentTab;
   int _currentTab = 0; // index in tabNames
-  static const int maxTabCount = 3; //hophere
+  static const int maxTabCount = 4; //hophere
   static const List<String> tabNames = [
-    'Recent sessions',
+    'Recent Sessions',
     'Favorites',
     'Discovered',
-    //'Address Book', //hophere
+    'Dashboard Devices',
     //'Group', //hophere
   ];
   static const List<IconData> icons = [
     Icons.access_time_filled,
     Icons.star,
     Icons.explore,
-    IconFont.addressBook,
+    Icons.dashboard,
     Icons.group,
   ];
   List<bool> isEnabled = List.from([
     true,
     true,
     !isWeb,
-    !(bind.isDisableAb() || bind.isDisableAccount()),
+    isMobile,
     !(bind.isDisableGroupPanel() || bind.isDisableAccount()),
   ]);
   final List<bool> _isVisible = List.filled(maxTabCount, true, growable: false);
   List<bool> get isVisibleEnabled => () {
         final list = _isVisible.toList();
         for (int i = 0; i < maxTabCount; i++) {
-          list[i] = list[i] && isEnabled[i];
+          list[i] = list[i] && isTabAvailable(i);
         }
         return list;
       }();
   final List<int> orders =
       List.generate(maxTabCount, (index) => index, growable: false);
+  bool _dashboardTabShown = false;
+  DateTime _dashboardTabCheckedAt = DateTime.fromMillisecondsSinceEpoch(0);
+  bool _dashboardTabAvailable() {
+    final now = DateTime.now();
+    if (now.difference(_dashboardTabCheckedAt) > const Duration(seconds: 1)) {
+      _dashboardTabShown = bind.mainDashboardDevicesTabShown();
+      _dashboardTabCheckedAt = now;
+    }
+    return _dashboardTabShown;
+  }
+
+  void dashboardTabChanged() {
+    _dashboardTabCheckedAt = DateTime.fromMillisecondsSinceEpoch(0);
+    forceRefreshCurrentTabPeers();
+  }
+
+  bool isTabAvailable(int index) =>
+      isEnabled[index] &&
+      (index != PeerTabIndex.ab.index || _dashboardTabAvailable());
   List<int> get visibleEnabledOrderedIndexs =>
       orders.where((e) => isVisibleEnabled[e]).toList();
   List<Peer> _selectedPeers = List.empty(growable: true);
@@ -79,6 +98,9 @@ class PeerTabModel with ChangeNotifier {
       final option = bind.getLocalFlutterOption(k: kOptionPeerTabVisible);
       if (option.isNotEmpty) {
         List<dynamic> decodeList = jsonDecode(option);
+        if (decodeList.length == _isVisible.length - 1) {
+          decodeList.add(true);
+        }
         if (decodeList.length == _isVisible.length) {
           for (int i = 0; i < _isVisible.length; i++) {
             if (decodeList[i] is bool) {
@@ -95,6 +117,9 @@ class PeerTabModel with ChangeNotifier {
       final option = bind.getLocalFlutterOption(k: kOptionPeerTabOrder);
       if (option.isNotEmpty) {
         List<dynamic> decodeList = jsonDecode(option);
+        if (decodeList.length == maxTabCount - 1) {
+          decodeList.add(maxTabCount - 1);
+        }
         if (decodeList.length == maxTabCount) {
           var sortedList = decodeList.toList();
           sortedList.sort();

@@ -59,6 +59,7 @@ use std::{
 pub const OPTION_REFRESH: &'static str = "refresh";
 
 mod static_refresh;
+mod told_displays;
 
 lazy_static::lazy_static! {
     static ref FRAME_FETCHED_NOTIFIER: (UnboundedSender<(i32, Option<Instant>)>, Arc<TokioMutex<UnboundedReceiver<(i32, Option<Instant>)>>>) = {
@@ -69,6 +70,7 @@ lazy_static::lazy_static! {
     pub static ref IS_UAC_RUNNING: Arc<Mutex<bool>> = Default::default();
     pub static ref IS_FOREGROUND_WINDOW_ELEVATED: Arc<Mutex<bool>> = Default::default();
     static ref SCREENSHOTS: Mutex<HashMap<usize, Screenshot>> = Default::default();
+    static ref TOLD_DISPLAYS: Mutex<told_displays::ToldDisplays> = Default::default();
 }
 
 struct Screenshot {
@@ -500,6 +502,9 @@ fn run(vs: VideoService) -> ResultType<()> {
     if !scrap::codec::enable_directx_capture() && !c.is_gdi() {
         c.set_gdi();
     }
+    if vs.source.is_monitor() {
+        tell_viewers_the_captured_size(&sp, display_idx, &c).ok();
+    }
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     let mut spf = video_qos.spf();
     let mut quality = video_qos.ratio();
@@ -579,6 +584,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut mid_data = Vec::new();
     let mut repeat_encode_counter = 0;
     let repeat_encode_max = 10;
+    let mut hw_warmup = false;
     let mut encode_fail_counter = 0;
     let mut first_frame = true;
     let capture_width = c.width;
@@ -711,6 +717,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                         capture_width,
                         capture_height,
                     )?;
+                    hw_warmup = result.hw_warmup;
                     static_refresh.on_frame_encoded(&result);
                     frame_controller.set_send(now, result.send_conn_ids);
                     send_counter += 1;
@@ -745,11 +752,13 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                     }
                 }
-                if !encoder.latency_free() && yuv.len() > 0 {
+                if (hw_warmup || !encoder.latency_free()) && yuv.len() > 0 {
                     // yun.len() > 0 means the frame is not texture.
-                    if repeat_encode_counter < repeat_encode_max {
-                        repeat_encode_counter += 1;
-                        let send_conn_ids = handle_one_frame(
+                    if hw_warmup || repeat_encode_counter < repeat_encode_max {
+                        if !hw_warmup {
+                            repeat_encode_counter += 1;
+                        }
+                        let result = handle_one_frame(
                             display_idx,
                             &sp,
                             EncodeInput::YUV(&yuv),
@@ -760,8 +769,9 @@ fn run(vs: VideoService) -> ResultType<()> {
                             &mut first_frame,
                             capture_width,
                             capture_height,
-                        )?
-                        .send_conn_ids;
+                        )?;
+                        hw_warmup = result.hw_warmup;
+                        let send_conn_ids = result.send_conn_ids;
                         static_refresh.on_encoded(!send_conn_ids.is_empty());
                         frame_controller.set_send(now, send_conn_ids);
                         send_counter += 1;
@@ -1208,6 +1218,7 @@ fn handle_one_frame(
 
     let mut send_conn_ids: HashSet<i32> = Default::default();
     let mut vpx_no_output = false;
+    let mut hw_warmup = false;
     let first = *first_frame;
     *first_frame = false;
     match encoder.encode_to_message(frame, ms) {
@@ -1222,6 +1233,10 @@ fn handle_one_frame(
                 .as_mut()
                 .map(|r| r.write_message(&msg, width, height));
             send_conn_ids = sp.send_video_frame(msg);
+        }
+        Err(e) if is_hw_warmup(&e) => {
+            *first_frame = first;
+            hw_warmup = true;
         }
         Err(e) => {
             vpx_no_output = e.is::<scrap::VpxNoOutput>();
@@ -1257,7 +1272,18 @@ fn handle_one_frame(
     Ok(static_refresh::FrameEncodeResult {
         send_conn_ids,
         vpx_no_output,
+        hw_warmup,
     })
+}
+
+#[cfg(feature = "nativecodec")]
+fn is_hw_warmup(e: &hbb_common::anyhow::Error) -> bool {
+    e.is::<scrap::hwcodec::HwWarmup>()
+}
+
+#[cfg(not(feature = "nativecodec"))]
+fn is_hw_warmup(_e: &hbb_common::anyhow::Error) -> bool {
+    false
 }
 
 #[inline]
@@ -1303,19 +1329,76 @@ fn try_broadcast_display_changed(
         (cap.origin.0, cap.origin.1, cap.width, cap.height),
     ) {
         log::info!("Display {} changed", display);
-        if let Some(msg_out) =
-            make_display_changed_msg(display_idx, Some(display), VideoSource::Monitor)
-        {
-            let msg_out = Arc::new(msg_out);
-            sp.send_shared(msg_out.clone());
-            // switch display may occur before the first video frame, add snapshot to send to new subscribers
-            sp.snapshot(move |sps| {
-                sps.send_shared(msg_out.clone());
-                Ok(())
-            })?;
+        if broadcast_switch_display(sp, display_idx, display)? {
             bail!("SWITCH");
         }
     }
+    Ok(())
+}
+
+fn broadcast_switch_display(
+    sp: &GenericService,
+    display_idx: usize,
+    display: DisplayInfo,
+) -> ResultType<bool> {
+    let rect = (display.x, display.y, display.width, display.height);
+    let Some(msg_out) = make_display_changed_msg(display_idx, Some(display), VideoSource::Monitor)
+    else {
+        return Ok(false);
+    };
+    let msg_out = Arc::new(msg_out);
+    sp.send_shared(msg_out.clone());
+    // switch display may occur before the first video frame, add snapshot to send to new subscribers
+    sp.snapshot(move |sps| {
+        sps.send_shared(msg_out.clone());
+        Ok(())
+    })?;
+    TOLD_DISPLAYS.lock().unwrap().told_everyone(display_idx, rect);
+    Ok(true)
+}
+
+pub(super) fn forget_told_displays() {
+    *TOLD_DISPLAYS.lock().unwrap() = Default::default();
+}
+
+pub(super) fn note_told_displays(displays: &[DisplayInfo]) {
+    let mut told = TOLD_DISPLAYS.lock().unwrap();
+    for (idx, d) in displays.iter().enumerate() {
+        told.told_one(idx, (d.x, d.y, d.width, d.height));
+    }
+}
+
+fn tell_viewers_the_captured_size(
+    sp: &GenericService,
+    display_idx: usize,
+    cap: &CapturerInfo,
+) -> ResultType<()> {
+    #[cfg(target_os = "linux")]
+    if !is_x11() {
+        return Ok(());
+    }
+    let captured = (cap.origin.0, cap.origin.1, cap.width as i32, cap.height as i32);
+    if !TOLD_DISPLAYS
+        .lock()
+        .unwrap()
+        .someone_was_told_otherwise(display_idx, captured)
+    {
+        return Ok(());
+    }
+    crate::display_service::check_displays_changed().ok();
+    let Some(display) = display_service::get_display_info(display_idx) else {
+        return Ok(());
+    };
+    if (display.x, display.y, display.width, display.height) != captured {
+        return Ok(());
+    }
+    log::info!(
+        "Display {} is captured at {}x{}, a viewer was told another size",
+        display_idx,
+        cap.width,
+        cap.height
+    );
+    broadcast_switch_display(sp, display_idx, display)?;
     Ok(())
 }
 
@@ -1333,6 +1416,12 @@ pub fn make_display_changed_msg(
                 .clone(),
         },
     };
+    if let VideoSource::Monitor = source {
+        TOLD_DISPLAYS.lock().unwrap().told_one(
+            display_idx,
+            (display.x, display.y, display.width, display.height),
+        );
+    }
     let mut misc = Misc::new();
     misc.set_switch_display(SwitchDisplay {
         display: display_idx as _,

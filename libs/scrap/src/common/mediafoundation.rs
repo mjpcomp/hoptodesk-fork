@@ -659,13 +659,25 @@ impl Drop for MfDecoder {
     }
 }
 
-pub fn probe_hardware_h264() -> (Vec<String>, bool) {
+pub fn h264_decoder_available() -> bool {
+    com_init_this_thread();
+    MfDecoder::new().is_ok()
+}
+
+pub fn probe_hardware_h264_encoders() -> Vec<String> {
     com_init_this_thread();
     let encoders = list_hardware_h264_encoders();
+    log::info!("hardware H264 probe: {} encoder(s) listed", encoders.len());
     let mut working = Vec::new();
     for name in encoders {
+        let started = std::time::Instant::now();
+        log::info!("hardware H264 probe: creating {name}");
         match MfEncoder::new(&name, 1280, 720, 1000, 30) {
             Ok(mut enc) => {
+                log::info!(
+                    "hardware H264 probe: created {name} in {} ms",
+                    started.elapsed().as_millis()
+                );
                 let nv12 = vec![0u8; 1280 * 720 * 3 / 2];
                 let mut produced = false;
                 for i in 0..8 {
@@ -681,6 +693,10 @@ pub fn probe_hardware_h264() -> (Vec<String>, bool) {
                         }
                     }
                 }
+                log::info!(
+                    "hardware H264 probe: {name} produced a frame: {produced}, {} ms",
+                    started.elapsed().as_millis()
+                );
                 if produced {
                     working.push(name);
                 }
@@ -690,8 +706,7 @@ pub fn probe_hardware_h264() -> (Vec<String>, bool) {
             }
         }
     }
-    let decoder_ok = MfDecoder::new().is_ok();
-    (working, decoder_ok)
+    working
 }
 
 pub fn gpu_signature() -> u64 {

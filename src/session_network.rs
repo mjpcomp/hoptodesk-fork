@@ -28,6 +28,11 @@ fn app_has_own_network() -> bool {
         || !Config::get_option("custom-api-url").is_empty()
 }
 
+pub fn device_on_eu_network() -> bool {
+    hbb_common::api::local_api_json()
+        .map_or(false, |api_json| api_json["rendezvousssl"]["host"].as_str() == Some(EU_SIGNAL_HOST))
+}
+
 pub fn outside_allowed() -> bool {
     hbb_common::api::local_api_json().map_or(false, |api_json| {
         api_json["rendezvousssl"]["host"].as_str() == Some(EU_SIGNAL_HOST)

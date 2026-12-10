@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:dash_chat_2/dash_chat_2.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
@@ -31,7 +33,8 @@ final appBarActions = [
     PopupMenuButton<MessageKey>(
         tooltip: "",
         icon: unreadTopRightBuilder(gFFI.chatModel.mobileUnreadSum,
-            icon: Icon(Icons.group)),
+            icon: Icon(Icons.group,
+                semanticLabel: translate('Choose a chat'))),
         itemBuilder: (context) {
           // only mobile need [appBarActions], just bind gFFI.chatModel
           final chatModel = gFFI.chatModel;
@@ -112,12 +115,36 @@ final appBarActions = [
 				  
 				  // Show empty state when no messages
 				if (!hasMessages) {
+				  final cloudWidth = min(constraints.maxWidth - 32,
+				          (constraints.maxHeight - 32) * 1.5)
+				      .clamp(0.0, 380.0)
+				      .toDouble();
+				  final cloudHeight = cloudWidth * 2 / 3;
 				  return Center(
-				    child: CustomPaint(
-				      painter: _CloudPainter(),
-				      child: Padding(
-				        padding: const EdgeInsets.fromLTRB(44, 26, 44, 50),
-				        child: Column(
+				    child: SizedBox(
+				      width: cloudWidth,
+				      height: cloudHeight,
+				      child: Stack(
+				        clipBehavior: Clip.none,
+				        children: [
+				          Positioned(
+				            top: -cloudWidth / 6,
+				            left: 0,
+				            child: ExcludeSemantics(
+				              child: Icon(Icons.cloud,
+				                  size: cloudWidth, color: Colors.white),
+				            ),
+				          ),
+				          Positioned(
+				            left: cloudWidth * 0.14,
+				            right: cloudWidth * 0.14,
+				            top: cloudHeight * 0.15,
+				            bottom: cloudHeight * 0.06,
+				            child: FittedBox(
+				              fit: BoxFit.scaleDown,
+				              child: SizedBox(
+				                width: cloudWidth * 0.72,
+				                child: Column(
 				          mainAxisSize: MainAxisSize.min,
 				          children: [
 				            SvgPicture.asset(
@@ -142,9 +169,13 @@ final appBarActions = [
 				            ),
 				          ],
 				        ),
+				              ),
+				            ),
+				          ),
+				        ],
 				      ),
 				    ),
-				  ).marginSymmetric(horizontal: 16);
+				  );
 				}
 				  
 				  
@@ -229,38 +260,4 @@ final appBarActions = [
       ),
     );
   }
-}
-
-class _CloudPainter extends CustomPainter {
-  static const _puffs = [
-    [29.0, 25.0, 14.0],
-    [50.0, 18.0, 18.0],
-    [72.0, 24.0, 14.0],
-    [13.0, 39.0, 13.0],
-    [87.0, 40.0, 13.0],
-    [19.0, 55.0, 11.0],
-    [35.0, 60.0, 12.0],
-    [52.0, 61.0, 11.0],
-    [68.0, 60.0, 12.0],
-    [83.0, 55.0, 11.0],
-  ];
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final sx = size.width / 100;
-    final sy = size.height / 72;
-    final cloud = Path()
-      ..addRRect(RRect.fromLTRBXY(
-          12 * sx, 22 * sy, 88 * sx, 56 * sy, 12 * sx, 12 * sy));
-    for (final p in _puffs) {
-      cloud.addOval(Rect.fromCenter(
-          center: Offset(p[0] * sx, p[1] * sy),
-          width: 2 * p[2] * sx,
-          height: 2 * p[2] * sy));
-    }
-    canvas.drawPath(cloud, Paint()..color = Colors.white);
-  }
-
-  @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }

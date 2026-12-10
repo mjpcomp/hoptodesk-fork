@@ -603,6 +603,7 @@ pub fn set_share_rdp(_enable: bool) {
 }
 
 #[inline]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn offers_multi_session() -> bool {
     #[cfg(windows)]
     return crate::platform::windows::is_installed() && crate::platform::windows::is_win_server();
@@ -611,16 +612,50 @@ pub fn offers_multi_session() -> bool {
 }
 
 #[inline]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn server_settings_locked() -> bool {
     #[cfg(windows)]
     return crate::platform::windows::is_installed()
-        && crate::platform::windows::multi_session_enabled()
+        && (crate::platform::windows::multi_session_enabled() || settings_admin_only())
         && !crate::platform::windows::is_elevated(None).unwrap_or(false);
     #[cfg(not(windows))]
     return false;
 }
 
 #[inline]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn offers_settings_admin_only() -> bool {
+    #[cfg(windows)]
+    return crate::platform::windows::is_installed();
+    #[cfg(not(windows))]
+    return false;
+}
+
+#[inline]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn settings_admin_only() -> bool {
+    #[cfg(windows)]
+    return crate::platform::windows::settings_admin_only_enabled()
+        || settings_admin_only_by_policy();
+    #[cfg(not(windows))]
+    return false;
+}
+
+#[inline]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn settings_admin_only_by_policy() -> bool {
+    get_option(crate::dashboard::POLICY_SETTINGS_ADMIN_ONLY) == "Y"
+}
+
+#[inline]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn set_settings_admin_only(_enable: bool) {
+    #[cfg(windows)]
+    crate::platform::windows::set_settings_admin_only(_enable);
+}
+
+#[inline]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn is_multi_session() -> bool {
     #[cfg(windows)]
     return crate::platform::windows::multi_session_enabled();
@@ -629,6 +664,7 @@ pub fn is_multi_session() -> bool {
 }
 
 #[inline]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn set_multi_session(_enable: bool) {
     #[cfg(windows)]
     crate::platform::windows::set_multi_session(_enable);
@@ -707,6 +743,44 @@ pub fn temporary_password() -> String {
     return password_security::temporary_password();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     return TEMPORARY_PASSWD.lock().unwrap().clone();
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn session_history() -> String {
+    use chrono::TimeZone;
+    #[cfg(not(target_os = "ios"))]
+    let raw = match ipc::get_config(crate::session_history::IPC_NAME) {
+        Ok(Some(json)) => json,
+        _ => crate::session_history::read_json(31),
+    };
+    #[cfg(target_os = "ios")]
+    let raw = crate::session_history::read_json(31);
+    let sessions: Vec<crate::session_history::Session> = serde_json::from_str(&raw).unwrap_or_default();
+    let rows: Vec<serde_json::Value> = sessions
+        .into_iter()
+        .map(|s| {
+            let when = chrono::Local
+                .timestamp_opt(s.start, 0)
+                .single()
+                .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_default();
+            let minutes = if s.end > 0 { ((s.end - s.start) + 59) / 60 } else { 0 };
+            serde_json::json!({
+                "when": when,
+                "minutes": minutes,
+                "peer_id": s.peer_id,
+                "peer_name": s.peer_name,
+                "kind": s.kind,
+                "approved": s.approved,
+                "second_factor": s.second_factor,
+                "allowed": s.allowed,
+                "ended_by": s.ended_by,
+                "ended": s.end > 0,
+                "live": s.live,
+            })
+        })
+        .collect();
+    serde_json::to_string(&rows).unwrap_or_else(|_| "[]".to_owned())
 }
 
 #[inline]

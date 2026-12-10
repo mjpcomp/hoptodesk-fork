@@ -34,6 +34,102 @@ lazy_static::lazy_static! {
     // The clipboard content is owned by the server and passed to the clients when requested.
     // Plain text is the only exception, it does not require the server to be present.
     static ref CLIPBOARD_CTX: Arc<Mutex<Option<ClipboardContext>>> = Arc::new(Mutex::new(None));
+    static ref VIEWER_PEERS: Mutex<Vec<Option<PeerTag>>> = Mutex::new(Vec::new());
+}
+
+#[cfg(not(target_os = "android"))]
+const MAX_RELAYS: u32 = 1;
+
+#[cfg(not(target_os = "android"))]
+type PeerTag = [u8; 8];
+
+#[cfg(not(target_os = "android"))]
+fn peer_tag(peer_id: &str) -> Option<PeerTag> {
+    use sha2::{Digest, Sha256};
+    let typed = peer_id.split(|c| c == '@' || c == '?').next().unwrap_or_default();
+    if !typed.chars().all(|c| c.is_ascii_digit() || c == ' ') {
+        return None;
+    }
+    let bare: String = typed.chars().filter(|c| c.is_ascii_digit()).collect();
+    if bare.is_empty() {
+        return None;
+    }
+    let digest = Sha256::new()
+        .chain_update(b"hoptodesk-clipboard-origin:")
+        .chain_update(bare.as_bytes())
+        .finalize();
+    let mut tag = PeerTag::default();
+    tag.copy_from_slice(&digest[..8]);
+    Some(tag)
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn add_viewer_peer(peer_id: &str) {
+    let tag = peer_tag(peer_id);
+    let mut peers = VIEWER_PEERS.lock().unwrap();
+    if !peers.contains(&tag) {
+        peers.push(tag);
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn pass_on_targets(side: ClipboardSide) -> Option<Vec<PeerTag>> {
+    match side {
+        ClipboardSide::Client => VIEWER_PEERS.lock().unwrap().iter().copied().collect(),
+        ClipboardSide::Host => crate::server::authed_peer_ids()
+            .into_iter()
+            .chain(crate::ui_cm_interface::connected_peer_ids())
+            .map(|id| peer_tag(&id))
+            .collect(),
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn owner_origin(owner: &[u8]) -> Option<(u8, PeerTag)> {
+    if owner.len() != 2 + std::mem::size_of::<PeerTag>() {
+        return None;
+    }
+    Some((owner[1], owner[2..].try_into().ok()?))
+}
+
+#[cfg(not(target_os = "android"))]
+fn relays_to_send(owner: Option<&[u8]>) -> u32 {
+    match owner {
+        None => 0,
+        Some(owner) => owner_origin(owner)
+            .map(|(relays, _)| u32::from(relays) + 1)
+            .unwrap_or(MAX_RELAYS),
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn may_pass_on(
+    side: ClipboardSide,
+    owner: &[u8],
+    has_files: bool,
+    targets: Option<&[PeerTag]>,
+) -> bool {
+    if side.wrote(owner) || has_files {
+        return false;
+    }
+    let Some((relays, origin)) = owner_origin(owner) else {
+        return false;
+    };
+    if u32::from(relays) >= MAX_RELAYS {
+        return false;
+    }
+    match targets {
+        Some(targets) if !targets.is_empty() => !targets.contains(&origin),
+        _ => false,
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn has_file_urls(_data: &[ClipboardData]) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+    return _data.iter().any(|c| matches!(c, ClipboardData::FileUrl(_)));
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
+    false
 }
 
 #[cfg(not(target_os = "android"))]
@@ -173,7 +269,8 @@ fn read_clipboard_message(
             vm_clipboard_agent::record_read(content.is_empty());
             if !content.is_empty() {
                 let mut msg = Message::new();
-                let clipboards = proto::create_multi_clipboards(content);
+                let mut clipboards = proto::create_multi_clipboards(content);
+                clipboards.relays = ctx2.relays;
                 msg.set_multi_clipboards(clipboards.clone());
                 return Some((msg, clipboards));
             }
@@ -235,7 +332,7 @@ pub fn check_clipboard_files(
 pub fn update_clipboard_files(files: Vec<String>, side: ClipboardSide) {
     if !files.is_empty() {
         std::thread::spawn(move || {
-            do_update_clipboard_(vec![ClipboardData::FileUrl(files)], side);
+            do_update_clipboard_(vec![ClipboardData::FileUrl(files)], side, "", 0);
         });
     }
 }
@@ -302,7 +399,8 @@ pub fn check_clipboard_cm() -> ResultType<MultiClipboards> {
     }
     if let Some(ctx) = ctx.as_mut() {
         let content = ctx.get(ClipboardSide::Host, false)?;
-        let clipboards = proto::create_multi_clipboards(content);
+        let mut clipboards = proto::create_multi_clipboards(content);
+        clipboards.relays = ctx.relays;
         Ok(clipboards)
     } else {
         hbb_common::bail!("Failed to create clipboard context");
@@ -310,12 +408,17 @@ pub fn check_clipboard_cm() -> ResultType<MultiClipboards> {
 }
 
 #[cfg(not(target_os = "android"))]
-fn update_clipboard_(multi_clipboards: Vec<Clipboard>, side: ClipboardSide) -> bool {
+fn update_clipboard_(
+    multi_clipboards: Vec<Clipboard>,
+    side: ClipboardSide,
+    origin: &str,
+    relays: u32,
+) -> bool {
     let to_update_data = proto::from_multi_clipbards(multi_clipboards);
     if to_update_data.is_empty() {
         return false;
     }
-    do_update_clipboard_(to_update_data, side)
+    do_update_clipboard_(to_update_data, side, origin, relays)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -324,8 +427,13 @@ pub fn set_local_text_clipboard(text: &str) -> bool {
 }
 
 #[cfg(not(target_os = "android"))]
-fn do_update_clipboard_(to_update_data: Vec<ClipboardData>, side: ClipboardSide) -> bool {
-    set_clipboard_data(&append_owner_marker(to_update_data, side))
+fn do_update_clipboard_(
+    to_update_data: Vec<ClipboardData>,
+    side: ClipboardSide,
+    origin: &str,
+    relays: u32,
+) -> bool {
+    set_clipboard_data(&append_owner_marker(to_update_data, side, origin, relays))
 }
 
 #[cfg(not(target_os = "android"))]
@@ -353,10 +461,20 @@ fn set_clipboard_data(data: &[ClipboardData]) -> bool {
 }
 
 #[cfg(not(target_os = "android"))]
-fn append_owner_marker(mut data: Vec<ClipboardData>, side: ClipboardSide) -> Vec<ClipboardData> {
+fn append_owner_marker(
+    mut data: Vec<ClipboardData>,
+    side: ClipboardSide,
+    origin: &str,
+    relays: u32,
+) -> Vec<ClipboardData> {
+    let mut owner = side.get_owner_data();
+    if let Some(tag) = peer_tag(origin) {
+        owner.push(u8::try_from(relays).unwrap_or(u8::MAX));
+        owner.extend_from_slice(&tag);
+    }
     let marker = ClipboardData::Special((
         hbb_common::brand::text(HOPTODESK_CLIPBOARD_OWNER_FORMAT).into_owned(),
-        side.get_owner_data(),
+        owner,
     ));
     #[cfg(target_os = "windows")]
     data.insert(0, marker);
@@ -375,7 +493,7 @@ pub fn set_text_clipboard_with_owner_sync(text: &str, side: ClipboardSide) -> Re
         Some(ctx) => ctx,
         None => bail!("Failed to create clipboard context"),
     };
-    let data = append_owner_marker(vec![ClipboardData::Text(text.to_owned())], side);
+    let data = append_owner_marker(vec![ClipboardData::Text(text.to_owned())], side, "", 0);
     clipboard_ctx.set_with_owner_marker_for_linux(&data)
 }
 
@@ -390,14 +508,25 @@ pub fn get_clipboard_text_sync() -> Option<String> {
 
 #[cfg(not(target_os = "android"))]
 pub fn update_clipboard(multi_clipboards: Vec<Clipboard>, side: ClipboardSide) {
+    update_clipboard_from(multi_clipboards, side, String::new(), 0);
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn update_clipboard_from(
+    multi_clipboards: Vec<Clipboard>,
+    side: ClipboardSide,
+    origin: String,
+    relays: u32,
+) {
     std::thread::spawn(move || {
-        update_clipboard_(multi_clipboards, side);
+        update_clipboard_(multi_clipboards, side, &origin, relays);
     });
 }
 
 #[cfg(not(target_os = "android"))]
 pub struct ClipboardContext {
     inner: arboard::Clipboard,
+    relays: u32,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -433,7 +562,10 @@ impl ClipboardContext {
             }
         }
 
-        Ok(ClipboardContext { inner: board })
+        Ok(ClipboardContext {
+            inner: board,
+            relays: 0,
+        })
     }
 
     fn get_formats(&mut self, formats: &[ClipboardFormat]) -> ResultType<Vec<ClipboardData>> {
@@ -479,21 +611,22 @@ impl ClipboardContext {
         side: ClipboardSide,
         force: bool,
     ) -> ResultType<Vec<ClipboardData>> {
-        let _lock = ARBOARD_MTX.lock().unwrap();
-        let data = self.get_formats(formats)?;
+        let data = {
+            let _lock = ARBOARD_MTX.lock().unwrap();
+            self.get_formats(formats)?
+        };
         if data.is_empty() {
             return Ok(data);
         }
-        if !force {
-            for c in data.iter() {
-                if let ClipboardData::Special((s, d)) = c {
-                    if s.as_str() == hbb_common::brand::text(HOPTODESK_CLIPBOARD_OWNER_FORMAT) && side.is_owner(d) {
-                        return Ok(vec![]);
-                    }
-                }
+        let owner = data.iter().find_map(|c| match c {
+            ClipboardData::Special((s, d))
+                if s.as_str() == hbb_common::brand::text(HOPTODESK_CLIPBOARD_OWNER_FORMAT) =>
+            {
+                Some(d.clone())
             }
-        }
-        Ok(data
+            _ => None,
+        });
+        let data: Vec<ClipboardData> = data
             .into_iter()
             .filter(|c| match c {
                 ClipboardData::Special((s, _)) => {
@@ -503,7 +636,18 @@ impl ClipboardContext {
                 ClipboardData::Text(text) => !text.is_empty(),
                 _ => true,
             })
-            .collect())
+            .collect();
+        self.relays = relays_to_send(owner.as_deref());
+        if force || data.is_empty() {
+            return Ok(data);
+        }
+        if let Some(owner) = owner {
+            let targets = pass_on_targets(side);
+            if !may_pass_on(side, &owner, has_file_urls(&data), targets.as_deref()) {
+                return Ok(vec![]);
+            }
+        }
+        Ok(data)
     }
 
     #[cfg(feature = "unix-file-copy-paste")]
@@ -664,6 +808,7 @@ pub fn get_current_clipboard_msg(
     if multi_clipboards.clipboards.is_empty() {
         let mut ctx = ClipboardContext::new().ok()?;
         *multi_clipboards = proto::create_multi_clipboards(ctx.get(side, true).ok()?);
+        multi_clipboards.relays = ctx.relays;
     }
     if multi_clipboards.clipboards.is_empty() {
         return None;
@@ -704,11 +849,11 @@ impl ClipboardSide {
         }
     }
 
-    fn is_owner(&self, data: &[u8]) -> bool {
-        if data.len() == 0 {
-            return false;
+    fn wrote(&self, owner: &[u8]) -> bool {
+        match owner.first() {
+            Some(bits) => bits & self.get_owner_data()[0] != 0,
+            None => false,
         }
-        data[0] & 0b11 != 0
     }
 }
 
@@ -1094,6 +1239,106 @@ pub mod clipboard_listener {
 #[cfg(all(test, not(target_os = "android")))]
 mod tests {
     use super::*;
+
+    fn owner(side: ClipboardSide, origin: &str, relays: u32) -> Vec<u8> {
+        let marker = append_owner_marker(vec![], side, origin, relays);
+        match marker.into_iter().next() {
+            Some(ClipboardData::Special((_, owner))) => owner,
+            _ => unreachable!(),
+        }
+    }
+
+    fn tags(ids: &[&str]) -> Option<Vec<PeerTag>> {
+        ids.iter().map(|id| peer_tag(id)).collect()
+    }
+
+    fn passes(side: ClipboardSide, owner: &[u8], targets: &Option<Vec<PeerTag>>) -> bool {
+        may_pass_on(side, owner, false, targets.as_deref())
+    }
+
+    #[test]
+    fn a_side_never_passes_on_what_it_wrote() {
+        let laptop = tags(&["100000001"]);
+        assert!(!passes(ClipboardSide::Host, &owner(ClipboardSide::Host, "100000002", 0), &laptop));
+        assert!(!passes(ClipboardSide::Client, &owner(ClipboardSide::Client, "100000002", 0), &laptop));
+    }
+
+    #[test]
+    fn a_copy_travels_down_a_chain_in_both_directions() {
+        let from_laptop = owner(ClipboardSide::Host, "100000001", 0);
+        assert!(passes(ClipboardSide::Client, &from_laptop, &tags(&["100000003"])));
+        assert_eq!(relays_to_send(Some(&from_laptop)), 1);
+        let from_device = owner(ClipboardSide::Client, "100000003", 0);
+        assert!(passes(ClipboardSide::Host, &from_device, &tags(&["100000001", "100000004"])));
+        assert_eq!(relays_to_send(None), 0);
+    }
+
+    #[test]
+    fn a_copy_passes_through_one_computer_at_most() {
+        let at_device = owner(ClipboardSide::Host, "100000002", 1);
+        assert!(!passes(ClipboardSide::Client, &at_device, &tags(&["100000004"])));
+        let from_old_marker = vec![0b01];
+        assert_eq!(relays_to_send(Some(&from_old_marker)), MAX_RELAYS);
+    }
+
+    #[test]
+    fn a_ring_of_three_stops_after_one_pass() {
+        let ids = ["100000001", "100000002", "100000003"];
+        let mut hops = 0;
+        let mut relays = relays_to_send(None);
+        let mut from = 0;
+        loop {
+            let at = (from + 1) % ids.len();
+            let next = (at + 1) % ids.len();
+            let marker = owner(ClipboardSide::Host, ids[from], relays);
+            hops += 1;
+            if !passes(ClipboardSide::Client, &marker, &tags(&[ids[next]])) {
+                break;
+            }
+            relays = relays_to_send(Some(&marker));
+            from = at;
+            assert!(hops < 10);
+        }
+        assert_eq!(hops, 2);
+    }
+
+    #[test]
+    fn a_copy_never_goes_back_to_the_computer_it_came_from() {
+        let both_ways = tags(&["100000001"]);
+        assert!(!passes(ClipboardSide::Client, &owner(ClipboardSide::Host, "100000001", 0), &both_ways));
+        assert!(!passes(ClipboardSide::Host, &owner(ClipboardSide::Client, "100000001", 0), &both_ways));
+        let typed_with_server = tags(&["100 000 001@relay.example"]);
+        assert!(!passes(ClipboardSide::Host, &owner(ClipboardSide::Client, "100000001", 0), &typed_with_server));
+    }
+
+    #[test]
+    fn an_address_connection_passes_nothing() {
+        assert_eq!(peer_tag("192.0.2.20"), None);
+        assert_eq!(peer_tag("desktop-example.local"), None);
+        let marker = owner(ClipboardSide::Client, "192.0.2.20", 0);
+        assert_eq!(marker, vec![0b10]);
+        let mixed = tags(&["100000003", "192.0.2.20"]);
+        assert!(!passes(ClipboardSide::Client, &owner(ClipboardSide::Host, "100000001", 0), &mixed));
+    }
+
+    #[test]
+    fn unknown_origin_files_and_no_session_stay_local() {
+        let device = tags(&["100000003"]);
+        assert!(!passes(ClipboardSide::Client, &owner(ClipboardSide::Host, "", 0), &device));
+        assert!(!passes(ClipboardSide::Client, &[0b01], &device));
+        let from_laptop = owner(ClipboardSide::Host, "100000001", 0);
+        assert!(!may_pass_on(ClipboardSide::Client, &from_laptop, true, device.as_deref()));
+        assert!(!passes(ClipboardSide::Client, &from_laptop, &Some(vec![])));
+        assert!(!passes(ClipboardSide::Host, &owner(ClipboardSide::Client, "100000003", 0), &Some(vec![])));
+    }
+
+    #[test]
+    fn the_marker_holds_a_tag_not_the_id_text() {
+        let marker = owner(ClipboardSide::Host, "100000001", 0);
+        assert_eq!(marker.len(), 10);
+        assert!(!marker.windows(9).any(|w| w == b"100000001"));
+        assert_eq!(marker[0] & 0b11, 0b01);
+    }
 
     #[test]
     fn peer_cannot_name_a_clipboard_format() {

@@ -1,4 +1,10 @@
-use std::sync::{Arc, RwLock};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
+    },
+};
 
 use crate::client::*;
 use crate::tunnel_mux::{Event, LeftoverFrames, Limits, Role, Tunnel, MAX_FRAME_BYTES};
@@ -17,6 +23,32 @@ use hbb_common::{
 };
 
 static LOGIN_TARGET: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static NEXT_LISTENER: AtomicU64 = AtomicU64::new(1);
+
+lazy_static::lazy_static! {
+    static ref LISTEN_RESULTS: Mutex<HashMap<i32, (u64, Result<(), String>)>> = Default::default();
+}
+
+pub fn listen_result(port: i32) -> Option<Result<(), String>> {
+    LISTEN_RESULTS.lock().unwrap().get(&port).map(|(_, result)| result.clone())
+}
+
+pub fn forget_listen_result(port: i32) {
+    LISTEN_RESULTS.lock().unwrap().remove(&port);
+}
+
+fn note_listen_result(port: i32, result: Result<(), String>) -> u64 {
+    let listener_id = NEXT_LISTENER.fetch_add(1, Ordering::Relaxed);
+    LISTEN_RESULTS.lock().unwrap().insert(port, (listener_id, result));
+    listener_id
+}
+
+fn forget_listener(port: i32, listener_id: u64) {
+    let mut results = LISTEN_RESULTS.lock().unwrap();
+    if results.get(&port).map(|(id, _)| *id) == Some(listener_id) {
+        results.remove(&port);
+    }
+}
 
 enum Login<R> {
     Stopped,
@@ -60,8 +92,12 @@ pub async fn listen(
     remote_host: String,
     remote_port: i32,
 ) -> ResultType<()> {
-    let listener = tcp::new_listener(format!("127.0.0.1:{}", port), true).await?;
-    let addr = listener.local_addr()?;
+    let bound = match tcp::new_listener(format!("127.0.0.1:{}", port), true).await {
+        Ok(listener) => listener.local_addr().map(|addr| (listener, addr)).map_err(Into::into),
+        Err(err) => Err(err),
+    };
+    let listener_id = note_listen_result(port, bound.as_ref().map(|_| ()).map_err(|err| err.to_string()));
+    let (listener, addr) = bound?;
     log::info!("listening on port {:?}", addr);
     let is_rdp = port == 0;
     if is_rdp {
@@ -138,6 +174,7 @@ pub async fn listen(
             }
         }
     }
+    forget_listener(port, listener_id);
     Ok(())
 }
 

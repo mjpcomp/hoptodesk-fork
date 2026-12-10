@@ -58,6 +58,7 @@ lazy_static::lazy_static! {
     };
     static ref LOCAL_CONFIG: Arc<RwLock<LocalConfig>> = Arc::new(RwLock::new(LocalConfig::load()));
     static ref MEMORY_ONLY_OPTIONS: RwLock<Vec<String>> = Default::default();
+    static ref OPTIONS_OWNED_ELSEWHERE: RwLock<Vec<String>> = Default::default();
     static ref TRUSTED_DEVICES: RwLock<(Vec<TrustedDevice>, bool)> = Default::default();
     static ref ONLINE: Arc<Mutex<HashMap<String, i64>>> = Default::default();
 	pub static ref APP_NAME: Arc<RwLock<String>> = Arc::new(RwLock::new("HopToDesk".to_owned()));
@@ -486,6 +487,15 @@ fn patch(path: PathBuf) -> PathBuf {
     path
 }
 
+fn take_options_from(options: &mut HashMap<String, String>, source: &HashMap<String, String>, keys: &[String]) {
+    for key in keys {
+        match source.get(key) {
+            Some(value) => options.insert(key.clone(), value.clone()),
+            None => options.remove(key),
+        };
+    }
+}
+
 impl Config2 {
     fn load() -> Config2 {
         let mut config = Config::load_::<Config2>("2");
@@ -552,11 +562,34 @@ impl Config2 {
             encrypt_str_or_original(&config.unlock_pin, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
         let memory_only = MEMORY_ONLY_OPTIONS.read().unwrap();
         config.options.retain(|k, _| !memory_only.contains(k));
+        let owned_elsewhere = OPTIONS_OWNED_ELSEWHERE.read().unwrap();
+        if !owned_elsewhere.is_empty() {
+            let Some(on_disk) = Config2::options_on_disk() else {
+                log::warn!("not saving settings, the settings file could not be read");
+                return;
+            };
+            take_options_from(&mut config.options, &on_disk, &owned_elsewhere);
+        }
         Config::store_(&config, "2");
+    }
+
+    fn options_on_disk() -> Option<HashMap<String, String>> {
+        match confy::load_path::<Config2>(Config2::file()) {
+            Ok(config) => Some(config.options),
+            Err(confy::ConfyError::GeneralLoadError(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                Some(HashMap::new())
+            }
+            Err(_) => None,
+        }
     }
 
     pub fn get() -> Config2 {
         return CONFIG2.read().unwrap().clone();
+    }
+
+    pub fn without_unlock_pin(mut self) -> Config2 {
+        self.unlock_pin.clear();
+        self
     }
 
     pub fn set(cfg: Config2) -> bool {
@@ -1284,8 +1317,32 @@ impl Config {
         }
     }
 
+    pub fn set_options_owned_elsewhere(keys: &[&str]) {
+        *OPTIONS_OWNED_ELSEWHERE.write().unwrap() = keys.iter().map(|k| k.to_string()).collect();
+    }
+
+    pub fn reload_options_owned_elsewhere() {
+        let keys = OPTIONS_OWNED_ELSEWHERE.read().unwrap().clone();
+        if keys.is_empty() {
+            return;
+        }
+        let Some(on_disk) = Config2::options_on_disk() else {
+            return;
+        };
+        take_options_from(&mut CONFIG2.write().unwrap().options, &on_disk, &keys);
+    }
+
     pub fn set_option(k: String, v: String) {
         if !is_option_can_save(&OVERWRITE_SETTINGS, &k, &DEFAULT_SETTINGS, &v) {
+            return;
+        }
+        if OPTIONS_OWNED_ELSEWHERE.read().unwrap().contains(&k) {
+            let mut config = CONFIG2.write().unwrap();
+            if v.is_empty() {
+                config.options.remove(&k);
+            } else {
+                config.options.insert(k, v);
+            }
             return;
         }
         let unattended_before = Self::get_option("unattended-access");
@@ -1541,6 +1598,12 @@ impl Config {
 
     pub fn get() -> Config {
         return CONFIG.read().unwrap().clone();
+    }
+
+    pub fn without_passwords(mut self) -> Config {
+        self.permanent_password.clear();
+        self.guest_password.clear();
+        self
     }
 
     pub fn set(cfg: Config) -> bool {
@@ -3407,5 +3470,25 @@ mod tests {
             );
         }
     }
-}
 
+    #[test]
+    fn test_take_options_from_keeps_owner_values() {
+        let mut options: HashMap<String, String> = [
+            ("dashboard-device-key", "follower"),
+            ("dashboard_user_id", "stale"),
+            ("theme", "dark"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let on_disk: HashMap<String, String> = [("dashboard-device-key", "owner"), ("theme", "light")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let keys = vec!["dashboard-device-key".to_string(), "dashboard_user_id".to_string()];
+        take_options_from(&mut options, &on_disk, &keys);
+        assert_eq!(options.get("dashboard-device-key").map(String::as_str), Some("owner"));
+        assert!(!options.contains_key("dashboard_user_id"));
+        assert_eq!(options.get("theme").map(String::as_str), Some("dark"));
+    }
+}

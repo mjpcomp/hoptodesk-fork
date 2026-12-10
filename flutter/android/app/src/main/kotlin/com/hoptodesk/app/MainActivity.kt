@@ -20,7 +20,9 @@ import android.os.IBinder
 import android.provider.Settings
 import android.util.Log
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.media.MediaCodecInfo
 import android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
@@ -122,6 +124,24 @@ class MainActivity : FlutterActivity() {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean =
         tvKeyFrame?.dispatchRemoteKeyWithoutFocus(event) == true || super.dispatchKeyEvent(event)
 
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        val hover = normalizeTouchpadHover(event) ?: return super.dispatchGenericMotionEvent(event)
+        return try {
+            super.dispatchGenericMotionEvent(hover)
+        } finally {
+            hover.recycle()
+        }
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        val mouseEvent = normalizeTouchpadPress(event) ?: return super.dispatchTouchEvent(event)
+        return try {
+            super.dispatchTouchEvent(mouseEvent)
+        } finally {
+            mouseEvent.recycle()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         clearPasswordIfRestoredToNewDevice(this)
@@ -174,6 +194,21 @@ class MainActivity : FlutterActivity() {
             Log.d(logTag, "onServiceDisconnected")
             mainService = null
         }
+    }
+
+    private fun cutoutSideInsets(): List<Int> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return listOf(0, 0)
+        val insets = window.decorView.rootWindowInsets ?: return listOf(0, 0)
+        val cutout = insets.displayCutout ?: return listOf(0, 0)
+        val bars = insets.getInsets(WindowInsets.Type.systemBars())
+        val sides = listOf(
+            if (bars.left == 0) cutout.safeInsetLeft else 0,
+            if (bars.right == 0) cutout.safeInsetRight else 0
+        )
+        if (Log.isLoggable(logTag, Log.DEBUG)) {
+            Log.d(logTag, "cutout ${cutout.safeInsetLeft},${cutout.safeInsetRight} bars ${bars.left},${bars.right} mode ${window.attributes.layoutInDisplayCutoutMode} sides $sides")
+        }
+        return sides
     }
 
     private fun initFlutterChannel(flutterMethodChannel: MethodChannel) {
@@ -277,16 +312,7 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
                 "stop_input" -> {
-                    val inputService = InputService.ctx
-                    if (inputService != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                        inputService.disableSelf()
-                    } else {
-                        InputService.ctx = null
-                        Companion.flutterMethodChannel?.invokeMethod(
-                            "on_state_changed",
-                            mapOf("name" to "input", "value" to isRemoteInputAvailable.toString())
-                        )
-                    }
+                    stopInputService()
                     result.success(true)
                 }
                 "cancel_notification" -> {
@@ -306,6 +332,21 @@ class MainActivity : FlutterActivity() {
                     }
                     result.success(true)
 
+                }
+                "span_display_cutout" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        val attributes = window.attributes
+                        attributes.layoutInDisplayCutoutMode = if (call.arguments as Boolean) {
+                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                        } else {
+                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+                        }
+                        window.attributes = attributes
+                    }
+                    result.success(true)
+                }
+                "get_cutout_side_insets" -> {
+                    result.success(cutoutSideInsets())
                 }
                 "tv_keyboard_held" -> {
                     tvKeyFrame?.keyboardHeld = call.arguments as Boolean

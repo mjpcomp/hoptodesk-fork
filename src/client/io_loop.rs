@@ -114,6 +114,9 @@ pub struct Remote<T: InvokeUiSession> {
     direct_probe: Option<crate::direct_probe::Viewer>,
     direct_reads: Option<crate::direct_probe::Reads>,
     direct_activity: Option<crate::direct_probe::Activity>,
+    lanes: Option<crate::lanes::Viewer>,
+    lane_reads: Option<hbb_common::lanes::LaneReads>,
+    direct_after_lanes: bool,
     lowest_relay_delay: u32,
     moved_to_direct: bool,
     connection_labels: (String, String),
@@ -172,6 +175,9 @@ impl<T: InvokeUiSession> Remote<T> {
             direct_probe: None,
             direct_reads: None,
             direct_activity: None,
+            lanes: None,
+            lane_reads: None,
+            direct_after_lanes: false,
             lowest_relay_delay: 0,
             moved_to_direct: false,
             connection_labels: Default::default(),
@@ -302,6 +308,32 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                             peer.move_writes_to(writes);
                             self.direct_reads = Some(reads);
+                        }
+                        outcome = crate::lanes::next_viewer_outcome(&mut self.lanes) => {
+                            self.lanes = None;
+                            match outcome {
+                                crate::lanes::Outcome::Moved(reads, writes, mask) => {
+                                    if peer.send(&crate::lanes::step_message(crate::lanes::STEP_SWITCH, mask)).await.is_err() {
+                                        break;
+                                    }
+                                    peer.move_writes_to(writes);
+                                    self.lane_reads = Some(reads);
+                                }
+                                crate::lanes::Outcome::Abandon | crate::lanes::Outcome::Skip => {
+                                    if matches!(outcome, crate::lanes::Outcome::Abandon)
+                                        && peer.send(&crate::lanes::step_message(crate::lanes::STEP_ABANDON, 0)).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                    if std::mem::take(&mut self.direct_after_lanes) && self.direct_probe.is_none() {
+                                        self.direct_probe = Some(crate::direct_probe::start_viewer(
+                                            self.handler.id.clone(),
+                                            self.sender.clone(),
+                                            self.lowest_relay_delay,
+                                        ));
+                                    }
+                                }
+                            }
                         }
                         res = peer.next() => {
                             if let Some(res) = res {
@@ -1490,6 +1522,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         let peer_version = pi.version.clone();
                         let peer_platform = pi.platform.clone();
                         let host_allows_direct = pi.features.direct_connections;
+                        let host_allows_lanes = pi.features.parallel_lanes;
                         self.set_peer_info(&pi);
                         self.handler.lc.write().unwrap().changed_peer_pk = self.changed_peer_pk.take();
                         if self.handler.is_view_camera() {
@@ -1500,7 +1533,17 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         self.handler.handle_peer_info(pi);
                         let relayed = self.handler.lc.read().unwrap().direct == Some(false);
-                        if host_allows_direct && relayed && peer.is_secured() && self.direct_probe.is_none() {
+                        let direct_ok = host_allows_direct && relayed && peer.is_secured() && self.direct_probe.is_none();
+                        let lanes_ok = host_allows_lanes
+                            && relayed
+                            && peer.is_secured()
+                            && self.handler.is_file_transfer()
+                            && self.lanes.is_none()
+                            && crate::lanes::built_in();
+                        if let Some(source) = crate::lanes::take_viewer_source(peer.local_addr()).filter(|_| lanes_ok) {
+                            self.lanes = Some(crate::lanes::start_viewer(source, self.sender.clone()));
+                            self.direct_after_lanes = direct_ok;
+                        } else if direct_ok {
                             self.direct_probe = Some(crate::direct_probe::start_viewer(
                                 self.handler.id.clone(),
                                 self.sender.clone(),
@@ -1510,6 +1553,8 @@ impl<T: InvokeUiSession> Remote<T> {
                         #[cfg(all(target_os = "windows", not(feature = "flutter")))]
                         self.check_clipboard_file_context();
                         if self.handler.is_default() {
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            crate::clipboard::add_viewer_peer(&self.handler.id);
                             #[cfg(feature = "flutter")]
                             #[cfg(not(target_os = "ios"))]
                             let rx = Client::try_start_clipboard(None);
@@ -1577,7 +1622,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     self.handler.set_cursor_position(cp);
                 }
                 Some(message::Union::Clipboard(cb)) => {
-                    if !self.handler.lc.read().unwrap().disable_clipboard.v {
+                    if self.host_clipboard_allowed() {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         update_clipboard(vec![cb], ClipboardSide::Client);
                         #[cfg(target_os = "ios")]
@@ -1596,9 +1641,14 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 Some(message::Union::MultiClipboards(_mcb)) => {
-                    if !self.handler.lc.read().unwrap().disable_clipboard.v {
+                    if self.host_clipboard_allowed() {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                        update_clipboard(_mcb.clipboards, ClipboardSide::Client);
+                        crate::clipboard::update_clipboard_from(
+                            _mcb.clipboards,
+                            ClipboardSide::Client,
+                            self.handler.id.clone(),
+                            _mcb.relays,
+                        );
                         #[cfg(target_os = "android")]
                         crate::clipboard::handle_msg_multi_clipboards(_mcb);
                     }
@@ -1676,7 +1726,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                             if digest.is_identical && job.is_resume {
                                                 if digest.transferred_size > 0 {
                                                     overwrite_strategy = Some(true);
-                                                    offset = digest.transferred_size as _;
+                                                    offset = fs::check_resume_offset(digest.transferred_size).unwrap_or(0);
                                                 }
                                             }
                                             if let Some(overwrite) = overwrite_strategy {
@@ -1745,7 +1795,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                                             && digest.transferred_size > 0
                                                         {
                                                             overwrite_strategy = Some(true);
-                                                            offset = digest.transferred_size as _;
+                                                            offset = fs::check_resume_offset(digest.transferred_size).unwrap_or(0);
                                                         }
                                                         if let Some(overwrite) = overwrite_strategy
                                                         {
@@ -1912,9 +1962,20 @@ impl<T: InvokeUiSession> Remote<T> {
                 Some(misc::Union::AudioFormat(f)) => {
                     self.audio_sender.send(MediaData::AudioFormat(f)).ok();
                 }
+                Some(misc::Union::SessionPeople(people)) => {
+                    self.handler.set_session_people(people);
+                }
                 Some(misc::Union::DirectAnswer(answer)) => {
                     if let Some(probe) = &self.direct_probe {
                         probe.on_answer(answer);
+                    }
+                }
+                Some(misc::Union::LaneStep(step)) => {
+                    if step.step == crate::lanes::STEP_SWITCH {
+                        if let Some(reads) = self.lane_reads.take() {
+                            peer.move_reads_to(reads);
+                            log::info!("[lanes] move (viewer): the session now runs on {} lanes", step.lanes.count_ones());
+                        }
                     }
                 }
                 Some(misc::Union::DirectStep(step)) => {
@@ -2138,7 +2199,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     } else {
                         let (msgtype, text, link) = match resp.reason.as_str() {
                             "invalid_invite" => ("custom-error", "The invite code is invalid or expired. Please try again later.", ""),
-                            "device_limit" => ("custom-error", "Your dashboard has reached its device limit. Upgrade your plan to add more devices.", ""),
+                            "device_limit" => ("custom-error", "Your dashboard has reached its device limit. Upgrade your plan to add more devices. On the free plan, you can try Pro free for 7 days with one click.", ""),
                             "link_failed" => ("custom-error", "The remote accepted but enrollment failed. They may be offline or unable to reach the dashboard.", ""),
                             "busy" => ("custom-info", "A previous request is still pending on the remote.", ""),
                             "timeout" => ("custom-info", "No response from the remote, request timed out.", ""),
@@ -2499,12 +2560,32 @@ impl<T: InvokeUiSession> Remote<T> {
         ContextSend::enable(enabled);
     }
 
+    fn host_clipboard_allowed(&self) -> bool {
+        let lc = self.handler.lc.read().unwrap();
+        !lc.disable_clipboard.v && !lc.view_only.v && lc.conn_type == ConnType::DEFAULT_CONN
+    }
+
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
     async fn handle_cliprdr_msg(
         &mut self,
         clip: hbb_common::message_proto::Cliprdr,
         _peer: &mut Stream,
     ) {
+        if !self.is_connected
+            || self.handler.lc.read().unwrap().conn_type != ConnType::DEFAULT_CONN
+            || (crate::clipboard_file::is_file_data_request(&clip) && {
+                let (view_only, file_copy_paste) = {
+                    let lc = self.handler.lc.read().unwrap();
+                    (lc.view_only.v, lc.enable_file_copy_paste.v)
+                };
+                view_only
+                    || !(file_copy_paste
+                        && *self.handler.server_file_transfer_enabled.read().unwrap())
+            })
+        {
+            log::debug!("Discarding cliprdr msg from server peer");
+            return;
+        }
         log::debug!("handling cliprdr msg from server peer");
         #[cfg(feature = "flutter")]
         if let Some(hbb_common::message_proto::cliprdr::Union::FormatList(_)) = &clip.union {

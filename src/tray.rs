@@ -77,6 +77,8 @@ pub fn make_tray() -> hbb_common::ResultType<()> {
     #[cfg(not(windows))]
     #[allow(unused_mut)]
     let mut event_loop = EventLoopBuilder::new().build();
+    #[cfg(target_os = "macos")]
+    crate::platform::keep_running_when_swap_runs_out();
 
     let tray_menu = Menu::new();
     let quit_i = MenuItem::new(translate("Exit".to_owned()), true, None);

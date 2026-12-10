@@ -45,6 +45,7 @@ object AgentCommands {
             "launch_app" -> handler.post { launchApp(ctx, arg1) }
             "wake_screen" -> wakeScreen(ctx)
             "reboot_device" -> handler.post { rebootDevice(ctx) }
+            "stop_input_after_session" -> stopInputServiceAfterSession()
             else -> {}
         }
     }

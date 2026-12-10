@@ -21,6 +21,7 @@ pub use tokio_util;
 pub mod proxy;
 pub mod socket_client;
 pub mod tcp;
+pub mod lanes;
 pub mod udp;
 pub use env_logger;
 pub use log;
@@ -59,7 +60,7 @@ pub use thiserror;
 pub use uuid;
 pub use whoami;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-pub use users;
+pub use uzers;
 pub use libloading;
 pub use socket2;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]

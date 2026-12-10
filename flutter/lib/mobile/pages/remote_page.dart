@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
@@ -25,6 +26,8 @@ import '../widgets/dialog.dart';
 import 'soft_keyboard_edit.dart';
 
 final initText = '1' * 1024;
+
+const _kKeyboardRoundButtonLift = 35.0;
 
 void _disableAndroidSoftKeyboard({bool? isKeyboardVisible}) {
   if (isAndroid) {
@@ -95,6 +98,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
+      gFFI.invokeMethod("span_display_cutout", true);
+      gFFI.canvasModel.refreshAndroidCutoutSideInsets();
       gFFI.dialogManager
           .showLoading(translate('Connecting...'), onCancel: closeConnection);
     });
@@ -143,6 +148,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     await SystemChrome.setPreferredOrientations([]);
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
         overlays: SystemUiOverlay.values);
+    await gFFI.invokeMethod("span_display_cutout", false);
     if (!isWeb) {
       WakelockManager.disable(_wakelockKey);
     }
@@ -159,6 +165,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) {
       trySyncClipboard();
     }
+  }
+
+  @override
+  void didChangeMetrics() {
+    gFFI.canvasModel.onWindowMetricsChanged();
   }
 
   // For client side
@@ -181,6 +192,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       );
 
   void onSoftKeyboardChanged(bool visible) {
+    gFFI.canvasModel.onSoftKeyboardVisibilityChanged(visible);
     if (!visible) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       // [pi.version.isNotEmpty] -> check ready or not, avoid login without soft-keyboard
@@ -202,6 +214,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         });
       }
     } else {
+      gFFI.invokeMethod("enable_soft_keyboard", true);
       _iosPhysicalKeyboardRefocusTimer?.cancel();
       _iosPhysicalKeyboardRefocusTimer = null;
       _timer?.cancel();
@@ -320,6 +333,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   void openKeyboard() {
+    gFFI.canvasModel.rememberPlacementBeforeSoftKeyboard();
     gFFI.invokeMethod("enable_soft_keyboard", true);
     // destroy first, so that our _value trick can work
     _value = initText;
@@ -340,11 +354,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     });
   }
   
-  Widget _bottomWidget() => _showGestureHelp
-      ? getGestureHelp()
-      : (_showBar && gFFI.ffiModel.pi.displays.isNotEmpty
-          ? getBottomAppBar()
-          : Offstage());
+  Widget _bottomWidget(bool keyboardIsVisible) =>
+      isAndroid && keyboardIsVisible
+          ? Offstage()
+          : _showGestureHelp
+              ? getGestureHelp()
+              : (_showBar && gFFI.ffiModel.pi.displays.isNotEmpty
+                  ? getBottomAppBar()
+                  : Offstage());
 
   @override
   Widget build(BuildContext context) {
@@ -365,7 +382,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         child: Scaffold(
           // workaround for https://github.com/rustdesk/rustdesk/issues/3131
           floatingActionButtonLocation: keyboardIsVisible
-              ? FABLocation(FloatingActionButtonLocation.endFloat, 0, -35)
+              ? FABLocation(FloatingActionButtonLocation.endFloat, 0,
+                  -_kKeyboardRoundButtonLift)
               : null,
           floatingActionButton: !showActionButton
               ? null
@@ -376,6 +394,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                         ? Icons.expand_more
                         : Icons.expand_less,
                     color: Colors.white,
+                    semanticLabel: translate(keyboardIsVisible
+                        ? 'Hide keyboard'
+                        : _showGestureHelp
+                            ? 'Close'
+                            : _showBar
+                                ? 'Hide Toolbar'
+                                : 'Show Toolbar'),
                   ),
                   backgroundColor: MyTheme.accent,
                   onPressed: () {
@@ -392,6 +417,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                       }
                     });
                   }),
+          backgroundColor: isAndroid ? Colors.black : null,
           bottomNavigationBar: Obx(() => Stack(
                 alignment: Alignment.bottomCenter,
                 children: [
@@ -402,7 +428,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                           gFFI.ffiModel.tryShowAndroidActionsOverlay();
                           return Offstage();
                         }(),
-                  _bottomWidget(),
+                  _bottomWidget(keyboardIsVisible),
                   gFFI.ffiModel.pi.isSet.isFalse
                       ? emptyOverlay(MyTheme.canvasColor)
                       : Offstage(),
@@ -416,7 +442,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     color: Colors.black,
                     child: isWebDesktop
                         ? getBodyForDesktopWithListener()
-                        : SafeArea(
+                        : CanvasModel.canvasSafeArea(
                             child:
                                 OrientationBuilder(builder: (ctx, orientation) {
                               if (_currentOrientation != orientation) {
@@ -491,14 +517,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
               children: <Widget>[
                     IconButton(
                       color: Colors.white,
-                      icon: Icon(Icons.clear),
+                      icon: Icon(Icons.clear, semanticLabel: translate('Close')),
                       onPressed: () {
                         clientClose(sessionId, gFFI.dialogManager);
                       },
                     ),
                     IconButton(
                       color: Colors.white,
-                      icon: Icon(Icons.tv),
+                      icon: Icon(Icons.tv,
+                          semanticLabel: translate('Display Settings')),
                       onPressed: () {
                         setState(() => _showEdit = false);
                         showOptions(context, widget.id, gFFI.dialogManager);
@@ -511,11 +538,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                           ? [
                               IconButton(
                                 color: Colors.white,
-                                  icon: Icon(Icons.keyboard),
+                                  icon: Icon(Icons.keyboard,
+                                      semanticLabel: translate('Show keyboard')),
                                   onPressed: openKeyboard),
                               IconButton(
                                 color: Colors.white,
-                                icon: const Icon(Icons.build),
+                                icon: Icon(Icons.build,
+                                    semanticLabel: translate('Mobile Actions')),
                                 onPressed: () => gFFI.dialogManager
                                     .toggleMobileActionsOverlay(ffi: gFFI),
                               )
@@ -523,13 +552,19 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                           : [
                               IconButton(
                                   color: Colors.white,
-                                  icon: Icon(Icons.keyboard),
+                                  icon: Icon(Icons.keyboard,
+                                      semanticLabel: translate('Show keyboard')),
                                   onPressed: openKeyboard),
                               IconButton(
                                 color: Colors.white,
-                                icon: Icon(gFFI.ffiModel.touchMode
-                                    ? Icons.touch_app
-                                    : Icons.mouse),
+                                icon: Icon(
+                                    gFFI.ffiModel.touchMode
+                                        ? Icons.touch_app
+                                        : Icons.mouse,
+                                    semanticLabel: translate(
+                                        gFFI.ffiModel.touchMode
+                                            ? 'Touch mode'
+                                            : 'Mouse mode')),
                                 onPressed: () => setState(
                                     () => _showGestureHelp = !_showGestureHelp),
                               ),
@@ -543,10 +578,16 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                               hasData: (isSupportVoiceCall) => IconButton(
                                     color: Colors.white,
                                     icon: isAndroid && isSupportVoiceCall
-                                        ? SvgPicture.asset('assets/chat.svg',
-                                            colorFilter: ColorFilter.mode(
-                                                Colors.white, BlendMode.srcIn))
-                                        : Icon(Icons.message),
+                                        ? Semantics(
+                                            label: translate('Chat'),
+                                            child: SvgPicture.asset(
+                                                'assets/chat.svg',
+                                                excludeFromSemantics: true,
+                                                colorFilter: ColorFilter.mode(
+                                                    Colors.white,
+                                                    BlendMode.srcIn)))
+                                        : Icon(Icons.message,
+                                            semanticLabel: translate('Chat')),
                                     onPressed: () =>
                                         isAndroid && isSupportVoiceCall
                                             ? showChatOptions(widget.id)
@@ -556,7 +597,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                   [
                     IconButton(
                       color: Colors.white,
-                      icon: Icon(Icons.more_vert),
+                      icon: Icon(Icons.more_vert, semanticLabel: translate('More')),
                       onPressed: () {
                         setState(() => _showEdit = false);
                         showActions(widget.id);
@@ -565,7 +606,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                   ]),
           Obx(() => IconButton(
                 color: Colors.white,
-                icon: Icon(Icons.expand_more),
+                icon: Icon(Icons.expand_more,
+                    semanticLabel: translate('Hide Toolbar')),
                 onPressed: gFFI.ffiModel.waitForFirstImage.isTrue
                     ? null
                     : () {
@@ -581,6 +623,16 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool get showCursorPaint =>
       !gFFI.ffiModel.isPeerAndroid && !gFFI.canvasModel.cursorEmbedded;
 
+  double get _roundButtonClearance {
+    if (keyboardVisibilityController.isVisible && _showEdit) {
+      return kFloatingActionButtonMargin + 56 + _kKeyboardRoundButtonLift;
+    }
+    if (!_showBar || _showGestureHelp) {
+      return kFloatingActionButtonMargin + 40;
+    }
+    return 0;
+  }
+
   Widget getBodyForMobile() {
     final keyboardIsVisible = keyboardVisibilityController.isVisible;
     return Container(
@@ -588,14 +640,37 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         child: Stack(children: () {
           final paints = [
             ImagePaint(),
-            Positioned(
-              top: 10,
-              right: 10,
-              child: QualityMonitor(gFFI.qualityMonitorModel),
+            Positioned.fill(
+              child: LayoutBuilder(
+                builder: (context, constraints) => Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    ConstrainedBox(
+                      constraints:
+                          BoxConstraints(maxHeight: constraints.maxHeight),
+                      child: KeyHelpTools(
+                          keyboardIsVisible: keyboardIsVisible,
+                          showGestureHelp: _showGestureHelp),
+                    ),
+                    Expanded(
+                      child: Padding(
+                        padding: EdgeInsets.only(
+                          top: 10,
+                          right: 10 +
+                              CanvasModel.canvasControlInsets(context).right,
+                          bottom: _roundButtonClearance,
+                        ),
+                        child: Align(
+                          alignment: Alignment.topRight,
+                          child: _ShownWhenItFits(
+                              child: QualityMonitor(gFFI.qualityMonitorModel)),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ),
-            KeyHelpTools(
-                keyboardIsVisible: keyboardIsVisible,
-                showGestureHelp: _showGestureHelp),
             SizedBox(
               width: 0,
               height: 0,
@@ -612,6 +687,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                       // trick way to make backspace work always
                       keyboardType: TextInputType.multiline,
                       onChanged: isIOS ? null : handleSoftKeyboardInput,
+                      onTapOutside: (_) {},
                     ),
             ),
           ];
@@ -744,9 +820,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           trailingIcon: Transform.scale(
             scale: (isDesktop || isWebDesktop) ? 0.8 : 1,
             child: IgnorePointer(
-              child: IconButton(
-                onPressed: null,
-                icon: icon,
+              child: ExcludeSemantics(
+                child: IconButton(
+                  onPressed: null,
+                  icon: icon,
+                ),
               ),
             ),
           ),
@@ -859,7 +937,18 @@ class _KeyHelpToolsState extends State<KeyHelpTools> {
   InputModel get inputModel => gFFI.inputModel;
 
   Widget wrap(String text, void Function() onPressed,
-      {bool? active, IconData? icon}) {
+      {bool? active, IconData? icon, String? label}) {
+    Widget child = icon != null
+        ? Icon(icon, size: 14, color: Colors.white)
+        : Text(translate(text),
+            style: TextStyle(color: Colors.white, fontSize: 11));
+    if (label != null) {
+      child = Semantics(
+          label: translate(label), child: ExcludeSemantics(child: child));
+    }
+    if (active != null) {
+      child = Semantics(selected: active, child: child);
+    }
     return TextButton(
         style: TextButton.styleFrom(
           minimumSize: Size(0, 0),
@@ -872,10 +961,7 @@ class _KeyHelpToolsState extends State<KeyHelpTools> {
           ),
           backgroundColor: active == true ? MyTheme.accent80 : null,
         ),
-        child: icon != null
-            ? Icon(icon, size: 14, color: Colors.white)
-            : Text(translate(text),
-                style: TextStyle(color: Colors.white, fontSize: 11)),
+        child: child,
         onPressed: onPressed);
   }
 
@@ -943,7 +1029,8 @@ class _KeyHelpToolsState extends State<KeyHelpTools> {
                 () => _pin = !_pin,
               ),
           active: _pin,
-          icon: Icons.push_pin),
+          icon: Icons.push_pin,
+          label: 'Pin Toolbar'),
       wrap(
           ' ... ',
           () => setState(
@@ -954,7 +1041,8 @@ class _KeyHelpToolsState extends State<KeyHelpTools> {
                   }
                 },
               ),
-          active: _more),
+          active: _more,
+          label: 'More keys'),
     ];
     final fn = <Widget>[
       SizedBox(width: 9999),
@@ -1016,16 +1104,16 @@ class _KeyHelpToolsState extends State<KeyHelpTools> {
       SizedBox(width: 9999),
       wrap('', () {
         inputModel.inputKey('VK_LEFT');
-      }, icon: Icons.keyboard_arrow_left),
+      }, icon: Icons.keyboard_arrow_left, label: 'Left arrow'),
       wrap('', () {
         inputModel.inputKey('VK_UP');
-      }, icon: Icons.keyboard_arrow_up),
+      }, icon: Icons.keyboard_arrow_up, label: 'Up arrow'),
       wrap('', () {
         inputModel.inputKey('VK_DOWN');
-      }, icon: Icons.keyboard_arrow_down),
+      }, icon: Icons.keyboard_arrow_down, label: 'Down arrow'),
       wrap('', () {
         inputModel.inputKey('VK_RIGHT');
-      }, icon: Icons.keyboard_arrow_right),
+      }, icon: Icons.keyboard_arrow_right, label: 'Right arrow'),
       wrap(isMac ? 'Cmd+C' : 'Ctrl+C', () {
         sendPrompt(isMac, 'VK_C');
       }),
@@ -1041,11 +1129,15 @@ class _KeyHelpToolsState extends State<KeyHelpTools> {
     Future.delayed(Duration(milliseconds: 500), () {
       _updateRect();
     });
+    final controlInsets = CanvasModel.canvasControlInsets(context);
     return Container(
         key: _key,
         color: Color(0xAA000000),
         padding: EdgeInsets.only(
-            top: _keyboardVisibilityController.isVisible ? 24 : 4, bottom: 8),
+            left: controlInsets.left,
+            right: controlInsets.right,
+            top: _keyboardVisibilityController.isVisible ? 24 : 4,
+            bottom: 8),
         child: Wrap(
           spacing: space,
           runSpacing: space,
@@ -1418,5 +1510,48 @@ class FABLocation extends FloatingActionButtonLocation {
   Offset getOffset(ScaffoldPrelayoutGeometry scaffoldGeometry) {
     final offset = location.getOffset(scaffoldGeometry);
     return Offset(offset.dx + offsetX, offset.dy + offsetY);
+  }
+}
+
+class _ShownWhenItFits extends SingleChildRenderObjectWidget {
+  const _ShownWhenItFits({required Widget child}) : super(child: child);
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderShownWhenItFits();
+}
+
+class _RenderShownWhenItFits extends RenderProxyBox {
+  bool _fits = true;
+
+  @override
+  void performLayout() {
+    final child = this.child;
+    if (child == null) {
+      size = constraints.smallest;
+      return;
+    }
+    child.layout(constraints.copyWith(maxHeight: double.infinity),
+        parentUsesSize: true);
+    final fits = child.size.height <= constraints.maxHeight;
+    if (fits != _fits) {
+      _fits = fits;
+      markNeedsSemanticsUpdate();
+    }
+    size = fits ? constraints.constrain(child.size) : constraints.smallest;
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if (_fits) super.paint(context, offset);
+  }
+
+  @override
+  bool hitTest(BoxHitTestResult result, {required Offset position}) =>
+      _fits && super.hitTest(result, position: position);
+
+  @override
+  void visitChildrenForSemantics(RenderObjectVisitor visitor) {
+    if (_fits) super.visitChildrenForSemantics(visitor);
   }
 }

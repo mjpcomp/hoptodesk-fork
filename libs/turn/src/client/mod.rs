@@ -20,6 +20,7 @@ use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::prelude::BASE64_STANDARD;
@@ -51,6 +52,7 @@ use crate::proto::PROTO_TCP;
 const DEFAULT_RTO_IN_MS: u16 = 200;
 const MAX_DATA_BUFFER_SIZE: usize = u16::MAX as usize; // message size limit for Chromium
 const MAX_READ_QUEUE_SIZE: usize = 1024;
+const EXTRA_CONNECTION_WAIT: Duration = Duration::from_secs(2);
 
 //              interval [msec]
 // 0: 0 ms      +500
@@ -338,6 +340,10 @@ impl ClientInternal {
         self.on_connection_bound.as_mut()?.recv().await
     }
 
+    fn take_connection_receiver(&mut self) -> Option<mpsc::Receiver<MaybeTlsStream>> {
+        self.on_connection_bound.take()
+    }
+
     // handle_inbound handles data received.
     // This method handles incoming packet demultiplex it by the source address
     // and the types of the message.
@@ -436,6 +442,32 @@ impl ClientInternal {
             } else if msg.typ.method == METHOD_CONNECTION_ATTEMPT {
                 let mut connection_id = ConnectionID::default();
                 connection_id.get_from(&msg)?;
+
+                if delivered.load(Ordering::SeqCst) {
+                    tokio::spawn(async move {
+                        let bound = ClientInternal::bind_connection(
+                            from,
+                            proxy_target,
+                            connection_id,
+                            username,
+                            password,
+                            realm,
+                            tls_config,
+                            nonce,
+                            socks5_proxy,
+                        )
+                        .await;
+                        match bound {
+                            Ok(stream) => {
+                                if on_connection_bound.send_timeout(stream, EXTRA_CONNECTION_WAIT).await.is_err() {
+                                    log::warn!("extra relay connection attempt not needed, closed it");
+                                }
+                            }
+                            Err(err) => log::warn!("relay connection attempt could not be bound: {}", err),
+                        }
+                    });
+                    return Ok(());
+                }
 
                 match ClientInternal::bind_connection(
                     from,
@@ -912,6 +944,10 @@ impl Client {
 
     pub async fn wait_new_connection(&self) -> Option<MaybeTlsStream> {
         self.client_internal.lock().await.wait_new_connection().await
+    }
+
+    pub async fn take_connection_receiver(&self) -> Option<mpsc::Receiver<MaybeTlsStream>> {
+        self.client_internal.lock().await.take_connection_receiver()
     }
 
     pub async fn connect(&self, peer: SocketAddr) -> Result<MaybeTlsStream> {

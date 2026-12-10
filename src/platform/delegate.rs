@@ -332,7 +332,7 @@ extern "C" fn handle_open_urls(_self: &Object, _cmd: Sel, _: id, urls: id) -> ()
             let theurl = CStr::from_ptr(urls.objectAtIndex(i).absoluteString().UTF8String())
                 .to_string_lossy()
                 .into_owned();
-            log::debug!("URL received: {}", theurl);
+            log::debug!("URL received with the scheme {}", theurl.split(':').next().unwrap_or_default());
             std::thread::spawn(move || crate::handle_url_scheme(theurl));
         }
     }

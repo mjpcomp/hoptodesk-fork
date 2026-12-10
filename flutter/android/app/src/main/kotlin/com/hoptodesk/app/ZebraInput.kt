@@ -71,7 +71,7 @@ object ZebraInput {
         service = null
         authenticated = false
         pointerIsDown = false
-        syncRemoteInputAvailable()
+        notifyRemoteInputState()
     }
 
     private val connection = object : ServiceConnection {
@@ -87,14 +87,14 @@ object ZebraInput {
             if (!authenticated) {
                 Log.w(logTag, "authenticate rejected, check the Access Manager profile")
             }
-            syncRemoteInputAvailable()
+            notifyRemoteInputState()
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
             service = null
             authenticated = false
             pointerIsDown = false
-            syncRemoteInputAvailable()
+            notifyRemoteInputState()
         }
     }
 
@@ -173,6 +173,8 @@ object ZebraInput {
         } catch (e: Exception) {
             Log.e(logTag, "injectInputEvent failed: ${e.message}")
             authenticated = false
+            pointerIsDown = false
+            notifyRemoteInputState()
             false
         }
     }

@@ -47,6 +47,7 @@ const ALLOWED: &[(&str, Kind)] = &[
     ),
     ("whitelist", Kind::Addresses),
     ("allow-auto-record-incoming", Kind::Switch),
+    ("allow-new-otp-after-session", Kind::Switch),
     ("recording-retention-days", Kind::Days),
 ];
 

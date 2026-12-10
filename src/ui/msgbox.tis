@@ -271,8 +271,8 @@ class MsgboxComponent: Reactor.Component {
             else icon = null;
         }
         var content = this.getContent();
-        var hasCancel = this.type.indexOf("error") < 0 && this.type.indexOf("nocancel") < 0 && this.type != "restarting";
-        var hasOk = this.type != "connecting" && this.type != "success" && this.type.indexOf("nook") < 0;
+        var hasCancel = this.type.indexOf("error") < 0 && this.type.indexOf("nocancel") < 0;
+        var hasOk = this.type != "connecting" && this.type != "success" && this.type != "restarting" && this.type.indexOf("nook") < 0;
         var hasLink = this.link && this.link != "";
         var hasClose = this.type.indexOf("hasclose") >= 0;
 		var hasYes = this.type.indexOf("hasyes") >= 0;

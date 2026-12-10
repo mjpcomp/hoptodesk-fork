@@ -1,6 +1,6 @@
 [package]
 name = "hoptodesk"
-version = "1.46.94"
+version = "1.46.96"
 authors = ["hoptodesk <info@hoptodesk.com>"]
 edition = "2021"
 build= "build.rs"
@@ -50,7 +50,6 @@ repng = "0.2"
 parity-tokio-ipc = { git = "https://github.com/rustdesk-org/parity-tokio-ipc" }
 magnum-opus = { path = "libs/magnum-opus" }
 uuid = { version = "1.3", features = ["v4"] }
-rpassword = "7.2"
 num_cpus = "1.15"
 bytes = { version = "1.4", features = ["serde"] }
 wol-rs = "1.0"
@@ -89,7 +88,7 @@ ctrlc = "3.2"
 arboard = { git = "https://github.com/rustdesk-org/arboard", features = ["wayland-data-control"] }
 clipboard-master = { git = "https://github.com/rustdesk-org/clipboard-master" }
 system_shutdown = "4.0"
-qrcode-generator = "4.1"
+qrcodegen = "1.8"
 portable-pty = "0.8"
 vt100 = "0.15"
 
@@ -183,7 +182,7 @@ keepawake = { git = "https://github.com/rustdesk-org/keepawake-rs" }
 tray-icon = { git = "https://github.com/tauri-apps/tray-icon", rev = "d4078696edba67b0ab42cef67e6a421a0332c96f" }
 tao = { git = "https://github.com/rustdesk-org/tao", branch = "dev" }
 notify-rust = { version = "4", default-features = false, features = ["z"] }
-image = { version = "=0.24.7", default-features = false, features = ["png", "ico", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "ico", "jpeg"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))'.dependencies]
 wallpaper = { git = "https://github.com/rustdesk-org/wallpaper.rs" }
@@ -207,7 +206,7 @@ async-process = "1.7"
 dbus = "0.9"
 dbus-crossroads = "0.5"
 drm = "0.12"
-users = { version = "0.11" }
+uzers = { version = "0.12.2" }
 nix = { version = "0.29", features = ["term", "process"]}
 gtk = "0.18"
 termios = "0.3"
@@ -219,7 +218,7 @@ psimple = { package = "libpulse-simple-binding", version = "2.27" }
 pulse = { package = "libpulse-binding", version = "2.27" }
 rust-pulsectl = { git = "https://github.com/rustdesk-org/pulsectl" }
 evdev = { git="https://github.com/rustdesk-org/evdev" }
-pam = { git="https://github.com/rustdesk-org/pam" }
+pam = { path = "libs/pam" }
 tokio-tungstenite = { version = "^0.21.0", features = ["native-tls-vendored"] }
 native-tls = { version = "0.2.10", features = ["vendored", "alpn"] }
 xkbcommon-dl = "0.4"
@@ -272,6 +271,7 @@ winapi = { version = "0.3", features = [ "winnt", "pdh", "synchapi" ] }
 
 [build-dependencies]
 cc = "1.0"
+flate2 = "1.0"
 chrono = "0.4.41"
 md-5 = "0.10"
 

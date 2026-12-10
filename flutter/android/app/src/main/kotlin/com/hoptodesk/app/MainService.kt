@@ -219,7 +219,7 @@ class MainService : Service() {
 					updateScreenInfo(resources.configuration.orientation)
 				}
 			}
-			"launch_app", "wake_screen", "reboot_device" -> {
+			"launch_app", "wake_screen", "reboot_device", "stop_input_after_session" -> {
 				AgentCommands.setByName(applicationContext, name, arg1)
 			}
 			else -> {

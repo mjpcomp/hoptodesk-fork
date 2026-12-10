@@ -203,7 +203,9 @@ impl Handler {
                     // The clipboard data should not be empty, the last line will try again to get the clipboard data.
                     if !data.is_empty() {
                         let mut msg = Message::new();
+                        let relays = data.first().map(|c| c.relays).unwrap_or(0);
                         let multi_clipboards = MultiClipboards {
+                            relays,
                             clipboards: data
                                 .into_iter()
                                 .map(|c| Clipboard {

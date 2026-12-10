@@ -13,4 +13,5 @@ pub mod paint_backend;
 pub mod shell_icon;
 pub mod style;
 pub mod svg;
+pub mod video_texture;
 pub mod window;

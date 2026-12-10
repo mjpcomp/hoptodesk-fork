@@ -2,10 +2,7 @@
 use crate::platform::is_installed;
 use crate::ui_interface::get_option;
 #[cfg(windows)]
-use crate::{
-    display_service,
-    ipc::{connect, Data},
-};
+use crate::ipc::{connect, Data};
 #[cfg(windows)]
 use hbb_common::tokio;
 use hbb_common::{
@@ -115,10 +112,6 @@ lazy_static::lazy_static! {
                 }
             } else if win_exclude_from_capture::is_supported() {
                 PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE.to_owned()
-            } else if display_service::is_privacy_mode_mag_supported() {
-                PRIVACY_MODE_IMPL_WIN_MAG.to_owned()
-            } else if is_installed() {
-                PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY.to_owned()
             } else {
                 "".to_owned()
             }
@@ -376,16 +369,13 @@ pub fn get_supported_privacy_mode_impl() -> Vec<(&'static str, &'static str)> {
             return vec_impls;
         }
 
-        if win_exclude_from_capture::is_supported() {
-            vec_impls.push((
-                PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE,
-                "privacy_mode_impl_mag_tip",
-            ));
-        } else {
-            if display_service::is_privacy_mode_mag_supported() {
-                vec_impls.push((PRIVACY_MODE_IMPL_WIN_MAG, "privacy_mode_impl_mag_tip"));
-            }
+        if !win_exclude_from_capture::is_supported() {
+            return vec_impls;
         }
+        vec_impls.push((
+            PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE,
+            "privacy_mode_impl_mag_tip",
+        ));
 
         if is_installed() && crate::platform::windows::is_self_service_running() {
             vec_impls.push((

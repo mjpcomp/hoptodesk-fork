@@ -1147,7 +1147,7 @@ html.darktheme .main-content {
     background: transparent;
 }
 
-html.darktheme div.sessions-bar {
+html.darktheme div.sessions-bar, html.darktheme div.dashboard-account, html.darktheme div.dashboard-group-head {
     background: #1E293B;
 }
 
@@ -2060,6 +2060,12 @@ div.page-footer span.link {
     cursor: pointer;
 }
 
+div.manage-many {
+    text-align: center;
+    font-size: 0.85em;
+    color: #2D81D4;
+}
+
 div.about {
     padding: 8px 12px;
     font-size: 13px;
@@ -2106,4 +2112,109 @@ div.about-copyright {
     margin-top: 6px;
     font-size: 10px;
     color: #888;
+}
+
+.session-history {
+    max-height: 300px;
+    overflow-y: auto;
+}
+
+.session-row {
+    padding: 6px 0;
+    border-bottom: 1px solid rgba(128,128,128,0.25);
+}
+
+.session-when, .session-allowed {
+    font-size: 0.9em;
+    opacity: 0.7;
+}
+
+.session-who {
+    font-weight: bold;
+}
+
+div.dashboard-devices, div.dashboard-groups {
+    size: *;
+    flow: vertical;
+    overflow-y: auto;
+}
+
+div.dashboard-account {
+    flow: horizontal;
+    border-spacing: 12px;
+    padding: 8px 12px;
+    margin-bottom: 0.5em;
+    background: white;
+    border-radius: 10px;
+    color: color(lighter-text);
+    font-size: 0.9em;
+}
+
+div.dashboard-account .dashboard-email {
+    width: *;
+}
+
+div.dashboard-signed-out {
+    margin: *;
+    max-width: 420px;
+    padding: 20px;
+    text-align: center;
+    color: #94A3B8;
+    font-size: 0.95em;
+}
+
+div.dashboard-actions {
+    flow: horizontal;
+    border-spacing: 10px;
+    margin-top: 16px;
+    horizontal-align: center;
+}
+
+div.dashboard-error {
+    margin: 8px;
+    color: #F2670C;
+    font-size: 0.9em;
+}
+
+div.dashboard-group {
+    flow: vertical;
+    border-spacing: 8px;
+    margin-bottom: 8px;
+}
+
+div.dashboard-group-head {
+    flow: horizontal;
+    border-spacing: 8px;
+    padding: 8px 12px;
+    background: white;
+    border-radius: 10px;
+    cursor: pointer;
+    font-weight: 600;
+    color: color(text);
+}
+
+div.dashboard-group-head .dashboard-caret {
+    width: 1em;
+    color: color(lighter-text);
+}
+
+div.dashboard-group-head .dashboard-count {
+    margin-left: *;
+    color: color(lighter-text);
+    font-weight: normal;
+}
+
+div.dashboard-device {
+    cursor: pointer;
+}
+
+div.dashboard-dot {
+    size: 10px;
+    margin: * 16px;
+    border-radius: 5px;
+    background: #CBD5E1;
+}
+
+div.dashboard-dot.online {
+    background: #22C55E;
 }

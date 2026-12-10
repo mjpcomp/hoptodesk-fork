@@ -172,6 +172,7 @@ fn command_result(arg: &str) -> (i32, String) {
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn report(text: &str, notify: bool) {
     use std::io::Write;
     let mut out = std::io::stdout();

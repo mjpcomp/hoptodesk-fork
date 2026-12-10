@@ -105,7 +105,7 @@ class TerminalView: Reactor.Component {
             var ptext = view.clipboard(#get, #text);
             if (ptext && ptext.length > 0) {
                 if (term_bracketed_paste) {
-                    ptext = "\x1b[200~" + ptext + "\x1b[201~";
+                    ptext = bracketPaste(ptext);
                 }
                 handler.send_terminal_input(terminal_id, ptext);
             }
@@ -158,7 +158,7 @@ class TerminalView: Reactor.Component {
                 var text = view.clipboard(#get, #text);
                 if (text && text.length > 0) {
                     if (term_bracketed_paste) {
-                        text = "\x1b[200~" + text + "\x1b[201~";
+                        text = bracketPaste(text);
                     }
                     handler.send_terminal_input(terminal_id, text);
                 }
@@ -172,7 +172,7 @@ class TerminalView: Reactor.Component {
                 var ptext = view.clipboard(#get, #text);
                 if (ptext && ptext.length > 0) {
                     if (term_bracketed_paste) {
-                        ptext = "\x1b[200~" + ptext + "\x1b[201~";
+                        ptext = bracketPaste(ptext);
                     }
                     handler.send_terminal_input(terminal_id, ptext);
                 }
@@ -399,3 +399,10 @@ handler.terminalError = function(id, message) {
         tv.update();
     }
 };
+
+function bracketPaste(t) {
+    var clean = t;
+    while (clean.indexOf("\x1b[200~") >= 0 || clean.indexOf("\x1b[201~") >= 0)
+        clean = clean.split("\x1b[200~").join("").split("\x1b[201~").join("");
+    return "\x1b[200~" + clean + "\x1b[201~";
+}

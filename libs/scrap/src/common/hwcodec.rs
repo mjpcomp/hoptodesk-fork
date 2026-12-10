@@ -6,7 +6,6 @@ use crate::{
 use crate::{
     convert::*,
     mediafoundation::gpu_signature as nat_gpu_signature,
-    mediafoundation::probe_hardware_h264 as nat_probe_hardware_h264,
     mediafoundation::MfDecodedFrame as NatDecodedFrame,
     mediafoundation::MfDecoder as NatDecoder,
     mediafoundation::MfEncoder as NatEncoder,
@@ -32,6 +31,35 @@ use hbb_common::{
 };
 
 pub const DEFAULT_FPS: i32 = 30;
+const WARMUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[derive(Debug)]
+pub struct HwWarmup;
+
+impl std::fmt::Display for HwWarmup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("hardware encoder warming up")
+    }
+}
+
+impl std::error::Error for HwWarmup {}
+
+fn round_up_even(v: usize) -> usize {
+    v + (v & 1)
+}
+
+fn fill_padded_luma(yuv: &mut [u8], src_w: usize, src_h: usize, w: usize, h: usize) {
+    if w > src_w && src_w > 0 {
+        for row in 0..h {
+            let base = row * w;
+            yuv[base + w - 1] = yuv[base + src_w - 1];
+        }
+    }
+    if h > src_h && src_h > 0 {
+        let (head, tail) = yuv.split_at_mut((h - 1) * w);
+        tail[..w].copy_from_slice(&head[(src_h - 1) * w..src_h * w]);
+    }
+}
 
 #[cfg(any(windows, target_os = "macos"))]
 crate::generate_call_macro!(call_yuv, false);
@@ -149,6 +177,11 @@ pub struct HwRamEncoder {
     pub format: DataFormat,
     bitrate: u32,
     config: HwRamEncoderConfig,
+    width: usize,
+    height: usize,
+    padded: Vec<u8>,
+    produced_output: bool,
+    started: std::time::Instant,
 }
 
 impl EncoderApi for HwRamEncoder {
@@ -162,10 +195,12 @@ impl EncoderApi for HwRamEncoder {
                 let mut bitrate =
                     Self::bitrate(&config.name, config.width, config.height, config.quality);
                 bitrate = Self::check_bitrate_range(&config, bitrate);
+                let width = round_up_even(config.width);
+                let height = round_up_even(config.height);
                 let encoder = NatEncoder::new(
                     &config.name,
-                    config.width,
-                    config.height,
+                    width,
+                    height,
                     bitrate,
                     DEFAULT_FPS as u32,
                 )
@@ -175,6 +210,11 @@ impl EncoderApi for HwRamEncoder {
                     format: DataFormat::H264,
                     bitrate,
                     config,
+                    width,
+                    height,
+                    padded: Vec::new(),
+                    produced_output: false,
+                    started: std::time::Instant::now(),
                 })
             }
             #[cfg(not(any(windows, target_os = "macos")))]
@@ -195,6 +235,7 @@ impl EncoderApi for HwRamEncoder {
             });
         }
         if frames.len() > 0 {
+            self.produced_output = true;
             let frames = EncodedVideoFrames {
                 frames: frames.into(),
                 ..Default::default()
@@ -205,14 +246,16 @@ impl EncoderApi for HwRamEncoder {
                 _ => bail!("unsupported format: {:?}", self.format),
             }
             Ok(vf)
+        } else if !self.produced_output && self.started.elapsed() < WARMUP_LIMIT {
+            Err(HwWarmup.into())
         } else {
             Err(anyhow!("no valid frame"))
         }
     }
 
     fn yuvfmt(&self) -> crate::EncodeYuvFormat {
-        let w = self.config.width;
-        let h = self.config.height;
+        let w = self.width;
+        let h = self.height;
         crate::EncodeYuvFormat {
             pixfmt: Pixfmt::NV12,
             w,
@@ -264,6 +307,15 @@ impl HwRamEncoder {
 
     #[cfg(any(windows, target_os = "macos"))]
     pub fn encode(&mut self, yuv: &[u8], ms: i64) -> ResultType<Vec<EncodeFrame>> {
+        let (src_w, src_h) = (self.config.width, self.config.height);
+        let yuv = if (self.width, self.height) != (src_w, src_h) && yuv.len() >= self.width * self.height {
+            self.padded.clear();
+            self.padded.extend_from_slice(yuv);
+            fill_padded_luma(&mut self.padded, src_w, src_h, self.width, self.height);
+            &self.padded[..]
+        } else {
+            yuv
+        };
         let frames = self
             .encoder
             .encode_nv12(yuv, ms)
@@ -562,6 +614,38 @@ impl HwCodecConfig {
     }
 }
 
+#[cfg(windows)]
+const ENCODER_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[cfg(windows)]
+fn nat_probe_hardware_h264() -> (Vec<String>, bool) {
+    let decoder_ok = crate::mediafoundation::h264_decoder_available();
+    let encoders = finish_within(
+        ENCODER_PROBE_LIMIT,
+        crate::mediafoundation::probe_hardware_h264_encoders,
+    )
+    .unwrap_or_else(|| {
+        log::warn!(
+            "hardware H264 probe did not finish in {} s, using software encoding",
+            ENCODER_PROBE_LIMIT.as_secs()
+        );
+        Vec::new()
+    });
+    (encoders, decoder_ok)
+}
+
+#[cfg(any(windows, test))]
+fn finish_within<T: Send + 'static>(
+    limit: std::time::Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    rx.recv_timeout(limit).ok()
+}
+
 pub fn check_available_hwcodec() -> String {
     #[cfg(any(windows, target_os = "macos"))]
     {
@@ -656,4 +740,51 @@ pub fn start_check_process() {
     ONCE.call_once(|| {
         std::thread::spawn(f);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::finish_within;
+    use std::time::Duration;
+
+    #[test]
+    fn finish_within_returns_the_result_of_quick_work() {
+        assert_eq!(finish_within(Duration::from_secs(5), || 7), Some(7));
+    }
+
+    #[test]
+    fn finish_within_gives_up_on_stalled_work() {
+        let stalled = || {
+            std::thread::sleep(Duration::from_secs(3));
+            7
+        };
+        assert_eq!(finish_within(Duration::from_millis(50), stalled), None);
+    }
+}
+
+#[cfg(test)]
+mod padding_tests {
+    use super::*;
+
+    #[test]
+    fn sizes_round_up_to_even() {
+        assert_eq!(round_up_even(1728), 1728);
+        assert_eq!(round_up_even(1117), 1118);
+        assert_eq!(round_up_even(1), 2);
+    }
+
+    #[test]
+    fn padded_luma_repeats_the_last_column_and_row() {
+        let (src_w, src_h, w, h) = (3, 3, 4, 4);
+        let mut yuv = vec![0u8; w * h + w * h / 2];
+        for row in 0..src_h {
+            for col in 0..src_w {
+                yuv[row * w + col] = (10 * row + col) as u8;
+            }
+        }
+        fill_padded_luma(&mut yuv, src_w, src_h, w, h);
+        assert_eq!(&yuv[0..4], &[0, 1, 2, 2]);
+        assert_eq!(&yuv[8..12], &[20, 21, 22, 22]);
+        assert_eq!(&yuv[12..16], &[20, 21, 22, 22]);
+    }
 }

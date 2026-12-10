@@ -23,7 +23,10 @@ import kotlin.math.sign
 
 object SystemInput {
 
-    const val INJECT_EVENTS_PERMISSION = "android.permission.INJECT_EVENTS"
+    private val INJECT_PERMISSIONS = listOf(
+        "android.permission.INJECT_EVENTS",
+        "android.permission.INJECT_EVENT"
+    )
 
     private const val logTag = "system input"
     private const val MODE_ASYNC = 0
@@ -51,16 +54,16 @@ object SystemInput {
         if (injectMethod != null || refused) {
             return
         }
-        if (context.checkSelfPermission(INJECT_EVENTS_PERMISSION) != PackageManager.PERMISSION_GRANTED) {
-            return
-        }
+        val granted = INJECT_PERMISSIONS.firstOrNull {
+            context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
+        } ?: return
         try {
             val manager = context.getSystemService(Context.INPUT_SERVICE) as InputManager
             injectMethod = InputManager::class.java.getMethod(
                 "injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType
             )
             inputManager = manager
-            Log.d(logTag, "input injection granted by the system")
+            Log.d(logTag, "input injection granted by the system: $granted")
         } catch (e: Exception) {
             Log.w(logTag, "input injection unavailable: $e")
             refused = true
@@ -322,6 +325,6 @@ object SystemInput {
         Log.e(logTag, reason)
         refused = true
         pointerIsDown = false
-        syncRemoteInputAvailable()
+        notifyRemoteInputState()
     }
 }

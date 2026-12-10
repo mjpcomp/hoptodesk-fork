@@ -295,7 +295,8 @@ Future<String> changeDirectAccessPort(
                         prefix: Text('$currentIP : '),
                         suffix: IconButton(
                             padding: EdgeInsets.zero,
-                            icon: const Icon(Icons.clear, size: 16),
+                            icon: Icon(Icons.clear,
+                                size: 16, semanticLabel: translate('Clear')),
                             onPressed: () => controller.clear())),
                     inputFormatters: [
                       FilteringTextInputFormatter.allow(RegExp(
@@ -342,7 +343,8 @@ Future<String> changeAutoDisconnectTimeout(String old) async {
                         isCollapsed: true,
                         suffix: IconButton(
                             padding: EdgeInsets.zero,
-                            icon: const Icon(Icons.clear, size: 16),
+                            icon: Icon(Icons.clear,
+                                size: 16, semanticLabel: translate('Clear')),
                             onPressed: () => controller.clear())),
                     inputFormatters: [
                       FilteringTextInputFormatter.allow(RegExp(
@@ -745,7 +747,9 @@ class _PasswordWidgetState extends State<PasswordWidget> {
         icon: Icon(
             // Based on passwordVisible state choose the icon
             _passwordVisible ? Icons.visibility : Icons.visibility_off,
-            color: MyTheme.lightTheme.primaryColor),
+            color: MyTheme.lightTheme.primaryColor,
+            semanticLabel: translate(
+                _passwordVisible ? 'Hide password' : 'Show password')),
         onPressed: () {
           // Update the state i.e. toggle the state of passwordVisible variable
           setState(() {
@@ -2171,7 +2175,9 @@ void setSharedAbPasswordDialog(String abName, Peer peer) {
                 suffixIcon: IconButton(
                   icon: Icon(
                       passwordVisible ? Icons.visibility : Icons.visibility_off,
-                      color: MyTheme.lightTheme.primaryColor),
+                      color: MyTheme.lightTheme.primaryColor,
+                      semanticLabel: translate(
+                          passwordVisible ? 'Hide password' : 'Show password')),
                   onPressed: () {
                     setState(() {
                       passwordVisible = !passwordVisible;

@@ -1142,7 +1142,18 @@ struct GpuCore {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: std::cell::RefCell<vello::Renderer>,
+    video_textures: std::cell::RefCell<super::video_texture::VideoTextures>,
     format: wgpu::TextureFormat,
+}
+
+impl GpuCore {
+    fn sync_video(&self, scene: &super::paint_backend::PaintScene) {
+        let mut textures = self.video_textures.borrow_mut();
+        if scene.videos().is_empty() && textures.is_empty() {
+            return;
+        }
+        textures.sync(&self.device, &self.queue, &mut self.renderer.borrow_mut(), scene.videos());
+    }
 }
 
 // CPU presentation (no usable GPU adapter, or WIREUI_FORCE_CPU=1): the
@@ -1207,8 +1218,9 @@ fn blit_to_window(window: &Window, mut frame: tiny_skia::Pixmap) {
 enum GpuBackend {
     Wgpu {
         core: std::rc::Rc<GpuCore>,
-        surface: wgpu::Surface<'static>,
+        surface: Option<wgpu::Surface<'static>>,
         config: wgpu::SurfaceConfiguration,
+        window: Arc<Window>,
     },
     Cpu(CpuCtx),
 }
@@ -1368,7 +1380,67 @@ fn os_workarea_physical() -> Option<(f64, f64, f64, f64)> {
 }
 
 fn paint_is_unseen(window: &Window) -> bool {
-    cfg!(any(target_os = "windows", target_os = "macos")) && window.is_minimized() == Some(true)
+    let minimized = cfg!(any(target_os = "windows", target_os = "macos"))
+        && window.is_minimized() == Some(true);
+    minimized || (release_hidden_surface() && display_is_off())
+}
+
+static RELEASE_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn release_hidden_surface() -> bool {
+    RELEASE_HIDDEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+const INTEL_VENDOR_ID: u32 = 0x8086;
+
+fn release_hidden_for(switch: Option<&str>, vendor: u32, windows: bool) -> bool {
+    match switch {
+        Some("1") => true,
+        Some("0") => false,
+        _ => windows && vendor == INTEL_VENDOR_ID,
+    }
+}
+
+static DISPLAY_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn display_is_off() -> bool {
+    DISPLAY_OFF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn backends_for_switch(value: Option<&str>, default: wgpu::Backends) -> wgpu::Backends {
+    match value {
+        Some("dx12") => wgpu::Backends::DX12,
+        Some("vulkan") => wgpu::Backends::VULKAN,
+        _ => default,
+    }
+}
+
+const MB: u64 = 1024 * 1024;
+
+fn memory_hints_for(value: Option<&str>, windows: bool) -> wgpu::MemoryHints {
+    let manual = value.and_then(|v| v.split_once('-')).and_then(|(a, b)| {
+        let (a, b) = (a.trim().parse::<u64>().ok()?, b.trim().parse::<u64>().ok()?);
+        (a > 0 && b >= a).then(|| wgpu::MemoryHints::Manual {
+            suballocated_device_memory_block_size: a * MB..b * MB,
+        })
+    });
+    match (value, manual) {
+        (_, Some(hints)) => hints,
+        (Some("performance"), _) => wgpu::MemoryHints::Performance,
+        (Some("usage"), _) => wgpu::MemoryHints::MemoryUsage,
+        _ if windows => wgpu::MemoryHints::MemoryUsage,
+        _ => wgpu::MemoryHints::Performance,
+    }
+}
+
+pub(crate) fn device_descriptor(label: &'static str) -> wgpu::DeviceDescriptor<'static> {
+    let switch = std::env::var("WIREUI_GPU_MEMORY").ok();
+    wgpu::DeviceDescriptor {
+        label: Some(label),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::default(),
+        memory_hints: memory_hints_for(switch.as_deref(), cfg!(target_os = "windows")),
+    }
 }
 
 fn window_instance() -> wgpu::Instance {
@@ -1376,6 +1448,8 @@ fn window_instance() -> wgpu::Instance {
     if cfg!(target_os = "windows") {
         desc.backends -= wgpu::Backends::GL;
     }
+    let switch = std::env::var("WIREUI_GPU_BACKEND").ok();
+    desc.backends = backends_for_switch(switch.as_deref(), desc.backends);
     wgpu::Instance::new(desc)
 }
 
@@ -1416,7 +1490,7 @@ fn adapter_is_suitable(a: &wgpu::Adapter) -> bool {
 
 fn intel_broadwell_on_dx12(info: &wgpu::AdapterInfo) -> bool {
     matches!(info.backend, wgpu::Backend::Dx12)
-        && info.vendor == 0x8086
+        && info.vendor == INTEL_VENDOR_ID
         && info.device >> 8 == 0x16
 }
 
@@ -1460,6 +1534,48 @@ fn spawn_gpu_prewarm() -> std::sync::mpsc::Receiver<GpuPrewarm> {
 
 impl Gpu {
     fn new(window: Arc<Window>, prewarm: std::sync::mpsc::Receiver<GpuPrewarm>) -> Result<Gpu, String> {
+        let gpu = Self::pick(window, prewarm)?;
+        gpu.adopt_release_hidden();
+        gpu.log_drawing();
+        Ok(gpu)
+    }
+
+    fn adopt_release_hidden(&self) {
+        if let GpuBackend::Wgpu { core, .. } = &self.backend {
+            let switch = std::env::var("WIREUI_GPU_RELEASE_HIDDEN").ok();
+            let vendor = core.adapter.get_info().vendor;
+            let on = release_hidden_for(switch.as_deref(), vendor, cfg!(target_os = "windows"));
+            RELEASE_HIDDEN.store(on, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn log_drawing(&self) {
+        match &self.backend {
+            GpuBackend::Wgpu { core, .. } => {
+                let info = core.adapter.get_info();
+                log::info!(
+                    "Window drawing: graphics card {} ({:?}, {:?}), driver {} {}, release when hidden {}",
+                    info.name,
+                    info.backend,
+                    info.device_type,
+                    info.driver,
+                    info.driver_info,
+                    release_hidden_surface()
+                );
+            }
+            GpuBackend::Cpu(_) => log::info!("Window drawing: processor"),
+        }
+    }
+
+    fn release_surface(&mut self) {
+        if let GpuBackend::Wgpu { surface, .. } = &mut self.backend {
+            if surface.take().is_some() {
+                log::info!("Window drawing: surface released while hidden");
+            }
+        }
+    }
+
+    fn pick(window: Arc<Window>, prewarm: std::sync::mpsc::Receiver<GpuPrewarm>) -> Result<Gpu, String> {
         match prewarm.recv() {
             Ok(GpuPrewarm::Ready { instance, adapter, device, queue, renderer, format }) => {
                 match Self::from_prewarm(window.clone(), instance, adapter, device, queue, renderer, format) {
@@ -1512,12 +1628,7 @@ impl Gpu {
         };
         let (device, queue) = match adapter
             .request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("wireui-window"),
-                    required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::default(),
-                    memory_hints: wgpu::MemoryHints::default(),
-                },
+                &device_descriptor("wireui-window"),
                 None,
             )
             .await
@@ -1545,7 +1656,7 @@ impl Gpu {
     ) -> Result<Gpu, String> {
         let size = window.inner_size();
         let surface = instance
-            .create_surface(window)
+            .create_surface(window.clone())
             .map_err(|e| format!("surface: {}", e))?;
         if !adapter.is_surface_supported(&surface) {
             return Err("prewarmed adapter cannot present to the window surface".into());
@@ -1574,10 +1685,11 @@ impl Gpu {
             device,
             queue,
             renderer: std::cell::RefCell::new(renderer),
+            video_textures: Default::default(),
             format,
         });
         Ok(Gpu {
-            backend: GpuBackend::Wgpu { core, surface, config },
+            backend: GpuBackend::Wgpu { core, surface: Some(surface), config, window },
         })
     }
 
@@ -1621,7 +1733,7 @@ impl Gpu {
         let size = window.inner_size();
         let instance = window_instance();
         let surface = instance
-            .create_surface(window)
+            .create_surface(window.clone())
             .map_err(|e| format!("surface: {}", e))?;
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
@@ -1634,12 +1746,7 @@ impl Gpu {
             .ok_or("no hardware gpu adapter; using cpu rendering")?;
         let (device, queue) = adapter
             .request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("wireui-window"),
-                    required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::default(),
-                    memory_hints: wgpu::MemoryHints::default(),
-                },
+                &device_descriptor("wireui-window"),
                 None,
             )
             .await
@@ -1663,10 +1770,11 @@ impl Gpu {
             device,
             queue,
             renderer: std::cell::RefCell::new(renderer),
+            video_textures: Default::default(),
             format,
         });
         Ok(Gpu {
-            backend: GpuBackend::Wgpu { core, surface, config },
+            backend: GpuBackend::Wgpu { core, surface: Some(surface), config, window },
         })
     }
 
@@ -1681,13 +1789,13 @@ impl Gpu {
         let size = window.inner_size();
         let surface = core
             .instance
-            .create_surface(window)
+            .create_surface(window.clone())
             .map_err(|e| format!("surface: {}", e))?;
         let caps = surface.get_capabilities(&core.adapter);
         let config = surface_config(core.format, &caps, size);
         surface.configure(&core.device, &config);
         Ok(Gpu {
-            backend: GpuBackend::Wgpu { core, surface, config },
+            backend: GpuBackend::Wgpu { core, surface: Some(surface), config, window },
         })
     }
 
@@ -1733,7 +1841,7 @@ impl Gpu {
             return;
         }
         match &mut self.backend {
-            GpuBackend::Wgpu { core, surface, config } => {
+            GpuBackend::Wgpu { core, surface, config, .. } => {
                 exit_to_cpu_if_gpu_faulted();
                 let max = core.device.limits().max_texture_dimension_2d;
                 let (w, h) = (w.min(max), h.min(max));
@@ -1742,7 +1850,9 @@ impl Gpu {
                 }
                 config.width = w;
                 config.height = h;
-                surface.configure(&core.device, config);
+                if let Some(surface) = surface.as_ref() {
+                    surface.configure(&core.device, config);
+                }
             }
             GpuBackend::Cpu(c) => {
                 c.width = w;
@@ -1782,11 +1892,12 @@ impl Gpu {
             return Some(pm.take());
         }
         exit_to_cpu_if_gpu_faulted();
-        let scene = scene.as_vello()?;
         let (core, ..) = match &self.backend {
             GpuBackend::Wgpu { core, .. } => (core, ()),
             GpuBackend::Cpu(_) => return None,
         };
+        core.sync_video(scene);
+        let scene = scene.as_vello()?;
         let device = &core.device;
         let queue = &core.queue;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -1871,11 +1982,29 @@ impl Gpu {
 
     fn present(&mut self, scene: &super::paint_backend::PaintScene) {
         match &mut self.backend {
-            GpuBackend::Wgpu { core, surface, config } => {
+            GpuBackend::Wgpu { core, surface, config, window } => {
                 exit_to_cpu_if_gpu_faulted();
-                let scene = match scene.as_vello() {
+                if cfg!(target_os = "windows") {
+                    core.device.poll(wgpu::Maintain::Poll);
+                }
+                let vello_scene = match scene.as_vello() {
                     Some(s) => s,
                     None => return,
+                };
+                if surface.is_none() {
+                    let Ok(fresh) = core.instance.create_surface(window.clone()) else {
+                        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            log::warn!("Window drawing: surface restore failed");
+                        }
+                        return;
+                    };
+                    fresh.configure(&core.device, config);
+                    log::info!("Window drawing: surface restored");
+                    *surface = Some(fresh);
+                }
+                let Some(surface) = surface.as_ref() else {
+                    return;
                 };
                 let surface_tex = match surface.get_current_texture() {
                     Ok(t) => t,
@@ -1887,12 +2016,13 @@ impl Gpu {
                         }
                     }
                 };
+                core.sync_video(scene);
                 core.renderer
                     .borrow_mut()
                     .render_to_surface(
                         &core.device,
                         &core.queue,
-                        scene,
+                        vello_scene,
                         &surface_tex,
                         &vello::RenderParams {
                             base_color: vello::peniko::Color::WHITE,
@@ -2230,6 +2360,8 @@ unsafe extern "system" fn engine_wndproc(
     }
     const WM_SETCURSOR: u32 = 0x0020;
     const WM_DROPFILES: u32 = 0x0233;
+    const WM_POWERBROADCAST: u32 = 0x0218;
+    const PBT_POWERSETTINGCHANGE: usize = 0x8013;
     const WM_POINTERUPDATE: u32 = 0x0245;
     const WM_POINTERUP: u32 = 0x0247;
     const HTCLIENT: isize = 1;
@@ -2241,6 +2373,9 @@ unsafe extern "system" fn engine_wndproc(
     if msg == WM_DROPFILES {
         read_dropped_files(wparam);
         return 0;
+    }
+    if msg == WM_POWERBROADCAST && wparam == PBT_POWERSETTINGCHANGE && lparam != 0 {
+        note_display_state(hwnd, lparam as *const PowerBroadcastSetting);
     }
     let is_main_window = hwnd as usize == crate::host::main_window_handle();
     if is_main_window && msg == WM_SETCURSOR && (lparam & 0xffff) == HTCLIENT {
@@ -2255,6 +2390,96 @@ unsafe extern "system" fn engine_wndproc(
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     CallWindowProcW(base, hwnd, msg, wparam, lparam)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[repr(C)]
+struct PowerGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const GUID_CONSOLE_DISPLAY_STATE: PowerGuid = PowerGuid {
+    data1: 0x6FE6_9556,
+    data2: 0x704A,
+    data3: 0x47A0,
+    data4: [0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47],
+};
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[repr(C)]
+struct PowerBroadcastSetting {
+    guid: PowerGuid,
+    data_length: u32,
+    data: [u8; 4],
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn display_off_from_setting(setting: &PowerBroadcastSetting) -> Option<bool> {
+    let g = &setting.guid;
+    let want = &GUID_CONSOLE_DISPLAY_STATE;
+    let same = g.data1 == want.data1
+        && g.data2 == want.data2
+        && g.data3 == want.data3
+        && g.data4 == want.data4;
+    if !same || setting.data_length < 4 {
+        return None;
+    }
+    Some(u32::from_le_bytes(setting.data) == 0)
+}
+
+#[cfg(windows)]
+unsafe fn note_display_state(hwnd: isize, setting: *const PowerBroadcastSetting) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn InvalidateRect(hwnd: isize, rect: *const std::ffi::c_void, erase: i32) -> i32;
+    }
+    let length = std::ptr::addr_of!((*setting).data_length).read_unaligned();
+    if length < 4 {
+        return;
+    }
+    let Some(off) = display_off_from_setting(&std::ptr::read_unaligned(setting)) else {
+        return;
+    };
+    let off = off && process_in_console_session();
+    if DISPLAY_OFF.swap(off, std::sync::atomic::Ordering::Relaxed) != off {
+        log::info!("Window drawing: display {}", if off { "off" } else { "on" });
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
+}
+
+#[cfg(windows)]
+fn process_in_console_session() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcessId() -> u32;
+        fn ProcessIdToSessionId(process_id: u32, session_id: *mut u32) -> i32;
+        fn WTSGetActiveConsoleSessionId() -> u32;
+    }
+    let mut session = 0u32;
+    unsafe {
+        ProcessIdToSessionId(GetCurrentProcessId(), &mut session) != 0
+            && session == WTSGetActiveConsoleSessionId()
+    }
+}
+
+#[cfg(windows)]
+fn watch_display_state(hwnd: isize) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterPowerSettingNotification(
+            recipient: isize,
+            setting: *const PowerGuid,
+            flags: u32,
+        ) -> *mut std::ffi::c_void;
+    }
+    const DEVICE_NOTIFY_WINDOW_HANDLE: u32 = 0;
+    unsafe {
+        RegisterPowerSettingNotification(hwnd, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
+    }
 }
 
 #[cfg(windows)]
@@ -2287,6 +2512,9 @@ fn subclass_window(window: &Window) {
     if previous != 0 && previous != installed {
         let ordering = std::sync::atomic::Ordering::Relaxed;
         let _ = BASE_WNDPROC.compare_exchange(0, previous, ordering, ordering);
+    }
+    if release_hidden_surface() {
+        watch_display_state(hwnd);
     }
 }
 
@@ -2974,12 +3202,7 @@ async fn probe_render_async() -> Result<(), String> {
         .ok_or("no hardware gpu adapter")?;
     let (device, queue) = adapter
         .request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("wireui-gpu-probe"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
-                memory_hints: wgpu::MemoryHints::default(),
-            },
+            &device_descriptor("wireui-gpu-probe"),
             None,
         )
         .await
@@ -3215,6 +3438,10 @@ pub fn run_window_source(
     // event-loop closure and the modal-drag + snapshot hooks (which run while
     // the closure is blocked inside script), hence Rc<RefCell<...>>.
     let gpu = Rc::new(std::cell::RefCell::new(Gpu::new(window.clone(), gpu_prewarm)?));
+    #[cfg(windows)]
+    if release_hidden_surface() {
+        watch_display_state(native_window_handle(&window) as isize);
+    }
     let text_system = Rc::new(std::cell::RefCell::new(TextSystem::new_with(
         os_system_fonts_ok(),
     )));
@@ -4963,19 +5190,23 @@ pub fn run_window_source(
                                 return;
                             }
                         }
-                        if kev.state == ElementState::Pressed
-                            && matches!(
-                                kev.logical_key,
-                                Key::Named(NamedKey::ArrowUp) | Key::Named(NamedKey::ArrowDown)
-                            )
-                        {
-                            let down = matches!(kev.logical_key, Key::Named(NamedKey::ArrowDown));
-                            if let Some(row) = host::grid_arrow_target(&engine, down) {
-                                host::dispatch_dom_event(&mut interp, &engine, "click", row).ok();
-                                host::scroll_into_view(&engine, row);
-                                host::drain_events(&mut interp, &engine);
-                                window.request_redraw();
-                                return;
+                        if kev.state == ElementState::Pressed {
+                            let grid_key = match kev.logical_key {
+                                Key::Named(NamedKey::ArrowUp) => Some(host::GridKey::Up),
+                                Key::Named(NamedKey::ArrowDown) => Some(host::GridKey::Down),
+                                Key::Named(NamedKey::PageUp) => Some(host::GridKey::PageUp),
+                                Key::Named(NamedKey::PageDown) => Some(host::GridKey::PageDown),
+                                Key::Named(NamedKey::Home) => Some(host::GridKey::Home),
+                                Key::Named(NamedKey::End) => Some(host::GridKey::End),
+                                Key::Named(NamedKey::Enter) => Some(host::GridKey::Open),
+                                Key::Named(NamedKey::Backspace) => Some(host::GridKey::Parent),
+                                _ => None,
+                            };
+                            if let Some(k) = grid_key {
+                                if host::grid_key(&mut interp, &engine, k) {
+                                    window.request_redraw();
+                                    return;
+                                }
                             }
                         }
                         if kev.state == ElementState::Pressed
@@ -5296,6 +5527,9 @@ pub fn run_window_source(
                     };
                     host::set_current_window_state(st);
                     let unseen = paint_is_unseen(&window);
+                    if unseen && release_hidden_surface() {
+                        gpu.borrow_mut().release_surface();
+                    }
                     if paint_skipped && !unseen {
                         paint_skipped = false;
                         window.request_redraw();
@@ -5514,6 +5748,71 @@ pub fn run_window_source(
 #[cfg(test)]
 mod tests {
     use super::intel_broadwell_on_dx12;
+    use super::{backends_for_switch, display_off_from_setting, memory_hints_for, release_hidden_for, PowerBroadcastSetting, PowerGuid, MB};
+
+    fn display_setting(data1: u32, state: u32) -> PowerBroadcastSetting {
+        PowerBroadcastSetting {
+            guid: PowerGuid {
+                data1,
+                data2: 0x704A,
+                data3: 0x47A0,
+                data4: [0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47],
+            },
+            data_length: 4,
+            data: state.to_le_bytes(),
+        }
+    }
+
+    #[test]
+    fn display_state_off_on_and_dimmed() {
+        assert_eq!(display_off_from_setting(&display_setting(0x6FE6_9556, 0)), Some(true));
+        assert_eq!(display_off_from_setting(&display_setting(0x6FE6_9556, 1)), Some(false));
+        assert_eq!(display_off_from_setting(&display_setting(0x6FE6_9556, 2)), Some(false));
+        assert_eq!(display_off_from_setting(&display_setting(0x1234_5678, 0)), None);
+        let mut short = display_setting(0x6FE6_9556, 0);
+        short.data_length = 1;
+        assert_eq!(display_off_from_setting(&short), None);
+    }
+
+    #[test]
+    fn backend_switch_picks_one_backend_or_keeps_default() {
+        let default = wgpu::Backends::VULKAN | wgpu::Backends::DX12;
+        assert_eq!(backends_for_switch(Some("dx12"), default), wgpu::Backends::DX12);
+        assert_eq!(backends_for_switch(Some("vulkan"), default), wgpu::Backends::VULKAN);
+        assert_eq!(backends_for_switch(Some("metal"), default), default);
+        assert_eq!(backends_for_switch(None, default), default);
+    }
+
+    #[test]
+    fn memory_switch_picks_hints_and_windows_defaults_to_small_blocks() {
+        let hints = |v: Option<&str>, windows: bool| format!("{:?}", memory_hints_for(v, windows));
+        let manual = |a: u64, b: u64| {
+            format!(
+                "{:?}",
+                wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: a * MB..b * MB }
+            )
+        };
+        assert_eq!(hints(None, true), "MemoryUsage");
+        assert_eq!(hints(None, false), "Performance");
+        assert_eq!(hints(Some("performance"), true), "Performance");
+        assert_eq!(hints(Some("usage"), false), "MemoryUsage");
+        assert_eq!(hints(Some("16-64"), false), manual(16, 64));
+        assert_eq!(hints(Some("64-16"), true), "MemoryUsage");
+        assert_eq!(hints(Some("0-8"), false), "Performance");
+        assert_eq!(hints(Some("big"), true), "MemoryUsage");
+    }
+
+    #[test]
+    fn release_hidden_defaults_on_for_intel_on_windows_only() {
+        assert!(release_hidden_for(None, 0x8086, true));
+        assert!(!release_hidden_for(None, 0x10DE, true));
+        assert!(!release_hidden_for(None, 0x1002, true));
+        assert!(!release_hidden_for(None, 0x8086, false));
+        assert!(!release_hidden_for(Some("0"), 0x8086, true));
+        assert!(release_hidden_for(Some("1"), 0x10DE, true));
+        assert!(release_hidden_for(Some("1"), 0x8086, false));
+        assert!(release_hidden_for(Some("yes"), 0x8086, true));
+    }
 
     fn adapter(vendor: u32, device: u32, backend: wgpu::Backend) -> wgpu::AdapterInfo {
         wgpu::AdapterInfo {

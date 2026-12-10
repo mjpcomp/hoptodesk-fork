@@ -7,7 +7,11 @@ use std::{
     iter::FromIterator,
     io::Write,
     process::{Child, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc::SyncSender,
+        Arc, Mutex, OnceLock,
+    },
 };
 use wireui::Value;
 #[cfg(windows)]
@@ -29,6 +33,7 @@ use std::net::ToSocketAddrs;
 mod cm;
 mod update_check;
 mod mcp_session;
+pub(crate) mod mcp_request;
 pub mod remote;
 mod terminal_emulator;
 
@@ -45,6 +50,38 @@ lazy_static::lazy_static! {
     pub static ref CUR_SESSION: Arc<Mutex<Option<Session<remote::RemoteUiHandler>>>> = Default::default();
     static ref CHILDREN : Children = Default::default();
     static ref CHILD_STDINS: Mutex<HashMap<(String, String), std::process::ChildStdin>> = Mutex::new(HashMap::new());
+}
+
+fn qr_png(data: &str, size: usize) -> Option<Vec<u8>> {
+    use image::ImageEncoder;
+    let qr = qrcodegen::QrCode::encode_text(data, qrcodegen::QrCodeEcc::Low).ok()?;
+    let modules = qr.size() as usize;
+    let point = size / (modules + 2);
+    if point == 0 {
+        return None;
+    }
+    let margin = (size - point * modules) / 2;
+    let mut pixels = vec![255u8; size * size];
+    for column in 0..modules {
+        for row in 0..modules {
+            if !qr.get_module(column as i32, row as i32) {
+                continue;
+            }
+            for y in row * point + margin..(row + 1) * point + margin {
+                let line = y * size;
+                pixels[line + column * point + margin..line + (column + 1) * point + margin].fill(0);
+            }
+        }
+    }
+    let mut png = Vec::with_capacity(4096);
+    image::codecs::png::PngEncoder::new_with_quality(
+        &mut png,
+        image::codecs::png::CompressionType::Best,
+        image::codecs::png::FilterType::NoFilter,
+    )
+    .write_image(&pixels, size as u32, size as u32, image::ExtendedColorType::L8)
+    .ok()?;
+    Some(png)
 }
 
 struct UIHostHandler;
@@ -114,6 +151,7 @@ pub fn start(args: &mut [String]) {
 			.unwrap_or(false)) {
         std::thread::spawn(move || check_zombie());
         std::thread::spawn(set_version);
+        start_system_checks();
         #[cfg(target_os = "macos")]
         std::thread::spawn(crate::server::start_ipc_url_server);
         frame.event_handler(UI {});
@@ -150,6 +188,7 @@ pub fn start(args: &mut [String]) {
             crate::platform::delegate::keep_dock_hidden();
             crate::platform::set_cm_window_over_fullscreen(frame.get_host().get_hwnd() as _);
             crate::platform::disable_app_nap();
+            crate::platform::keep_running_when_swap_runs_out();
         }
         page = "cm.html";
     } else if args[0] == "--ticket" {
@@ -277,9 +316,6 @@ pub fn start(args: &mut [String]) {
 		if id == hbb_common::brand::text("hoptodesk:///") || id.is_empty()  {
 			return;
 		}
-		if !tokenexp.is_empty() {
-			std::fs::write(&Config::path("LastToken.toml"), tokenexp.clone()).expect("Failed to write tokenexp to file");
-		}
 				
 		if args[0] == "--connect" { 
 			if let Some(full_arg) = args.get(1) {
@@ -344,6 +380,7 @@ pub fn start(args: &mut [String]) {
                 crate::platform::delegate::keep_dock_hidden();
             }
         }
+        tokenexp = crate::client::with_link_token(&id, tokenexp);
         let window_title = get_peer_option(id.clone(), "alias".to_owned());
         frame.set_title(if window_title.is_empty() { &id } else { &window_title });
         frame.register_behavior("native-remote", move || {
@@ -378,11 +415,6 @@ pub fn start(args: &mut [String]) {
                 crate::session_network::apply(crate::session_network::EU);
             }
 
-            if !tokenexp.is_empty() {
-                std::fs::write(&Config::path("LastToken.toml"), tokenexp.clone())
-                    .expect("Failed to write tokenexp to file");
-            }
-
             let trimmed_alias = alias.trim();
             if !trimmed_alias.is_empty() {
                 set_peer_option(id.clone(), "alias".to_owned(), trimmed_alias.to_owned());
@@ -408,7 +440,7 @@ pub fn start(args: &mut [String]) {
 
 		page = "remote.html";
 	} else {
-        log::error!("Wrong command: {:?}", args);
+        log::error!("Wrong command: {}", args[0].split(['=', '?']).next().unwrap_or_default());
         crate::core_main::exit_on_unknown_first_arg(&args[0]);
         return;
     }
@@ -501,14 +533,18 @@ impl UI {
     }
 
     fn temporary_password(&mut self) -> String {
-        if server_settings_locked() {
+        if server_settings_locked() && is_multi_session() {
             return String::new();
         }
         temporary_password()
     }
 
+    fn session_history(&self) -> String {
+        session_history()
+    }
+
     fn update_temporary_password(&self) {
-        if refused_while_locked() {
+        if is_multi_session() && refused_while_locked() {
             return;
         }
         update_temporary_password()
@@ -601,7 +637,11 @@ impl UI {
     }
 
     fn get_sound_inputs(&self) -> Value {
-        Value::from_iter(get_sound_inputs())
+        Value::from_iter(SOUND_INPUTS.read().unwrap_or_default())
+    }
+
+    fn system_checks_generation(&self) -> i32 {
+        SYSTEM_CHECKS_GENERATION.load(Ordering::Relaxed) as i32
     }
 
     fn get_microphone_access(&self) -> String {
@@ -766,8 +806,8 @@ impl UI {
 	fn perform_uninstall(&self) -> bool {
 		#[cfg(windows)]
 		{
-			match crate::platform::uninstall_me(true) {
-				Ok(_) => return true,
+			match crate::platform::uninstall_me() {
+				Ok(_) => std::process::exit(0),
 				Err(err) => {
 					log::error!("Failed to uninstall: {}", err);
 					return false;
@@ -890,7 +930,7 @@ impl UI {
     fn is_remote_printing_available(&self) -> bool {
         #[cfg(target_os = "windows")]
         {
-            crate::platform::is_remote_printing_available()
+            REMOTE_PRINTING_AVAILABLE.read().unwrap_or(false)
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -938,6 +978,22 @@ impl UI {
 
     fn set_multi_session(&self, enable: bool) {
         set_multi_session(enable);
+    }
+
+    fn offers_settings_admin_only(&self) -> bool {
+        offers_settings_admin_only()
+    }
+
+    fn settings_admin_only(&self) -> bool {
+        settings_admin_only()
+    }
+
+    fn settings_admin_only_by_policy(&self) -> bool {
+        settings_admin_only_by_policy()
+    }
+
+    fn set_settings_admin_only(&self, enable: bool) {
+        set_settings_admin_only(enable);
     }
 
     fn is_installed_lower_version(&self) -> bool {
@@ -1039,7 +1095,12 @@ impl UI {
     }
 
     fn send_wol(&mut self, id: String) {
-        crate::lan::send_wol(id)
+        let sent_on_lan = crate::lan::send_wol(id.clone());
+        crate::dashboard_devices::wake(id, sent_on_lan);
+    }
+
+    fn wake_result(&self) -> String {
+        crate::dashboard_devices::wake_result()
     }
 
     fn new_remote(&mut self, id: String, remote_type: String, force_relay: bool) {
@@ -1132,17 +1193,43 @@ impl UI {
     }
 
     fn open_url(&self, url: String) {
-        #[cfg(windows)]
-        let p = "explorer";
-        #[cfg(target_os = "macos")]
-        let p = "open";
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        let p = if std::path::Path::new("/usr/bin/firefox").exists() {
-            "firefox"
-        } else {
-            "xdg-open"
-        };
-        allow_err!(std::process::Command::new(p).arg(url).spawn());
+        open_in_browser(&url);
+    }
+
+    fn dashboard_devices_available(&self) -> bool {
+        crate::dashboard_devices::is_available()
+    }
+
+    fn dashboard_devices_tab_shown(&self) -> bool {
+        crate::dashboard_devices::tab_shown()
+    }
+
+    fn dashboard_devices_state(&self) -> String {
+        crate::dashboard_devices::state()
+    }
+
+    fn dashboard_devices_sign_in(&self) {
+        crate::dashboard_devices::start_sign_in();
+    }
+
+    fn dashboard_devices_cancel_sign_in(&self) {
+        crate::dashboard_devices::cancel_sign_in();
+    }
+
+    fn dashboard_devices_refresh(&self) {
+        crate::dashboard_devices::refresh();
+    }
+
+    fn dashboard_devices_connect(&self, id: String) {
+        crate::dashboard_devices::connect(id);
+    }
+
+    fn dashboard_devices_sign_out(&self) {
+        crate::dashboard_devices::sign_out();
+    }
+
+    fn dashboard_devices_clear_error(&self) {
+        crate::dashboard_devices::clear_error();
     }
 
     fn run_temp_update(&self) {
@@ -1151,8 +1238,10 @@ impl UI {
 			let exe_path = env::current_exe().expect("Failed to get current executable path").to_string_lossy().to_string();
 			std::fs::write(&Config::path("UpdatePath.toml"), exe_path.clone()).expect("Failed to write update path");
 
-			let mut tempexepath = std::env::temp_dir();
-			tempexepath.push(&*hbb_common::brand::text("HopToDesk-update.exe"));
+			let temp_dir = std::env::temp_dir();
+			let update_prefix = hbb_common::brand::text("HopToDesk-update").into_owned();
+			remove_old_updates(&temp_dir, &update_prefix);
+			let tempexepath = temp_dir.join(format!("{}-{}.exe", update_prefix, uuid::Uuid::new_v4().simple()));
 			log::info!("Saving update to: {:?}", tempexepath);
 			let random_value = rand::random::<u64>().to_string();
 			let url = if cfg!(target_arch = "aarch64") {
@@ -1195,9 +1284,11 @@ impl UI {
 					log::error!("Error downloading update: not an executable ({} bytes)", bytes.len());
 					return false;
 				}
-				let _ = std::fs::remove_file(tempexepath.clone());
-				if let Err(err) = std::fs::write(tempexepath.clone(), bytes) {
+				let saved = hbb_common::fs::create_private_file(&tempexepath)
+					.and_then(|mut file| file.write_all(&bytes));
+				if let Err(err) = saved {
 					log::error!("Error saving update: {}", err);
+					let _ = std::fs::remove_file(&tempexepath);
 					return false;
 				}
 				log::info!("Update saved.");
@@ -1206,6 +1297,14 @@ impl UI {
 			if !downloaded {
 				return;
 			}
+			let pinned_update = match crate::ipc::pin_signed_update(&tempexepath) {
+				Ok(file) => file,
+				Err(err) => {
+					log::error!("Update refused, the download is not a signed build of this app: {}", err);
+					let _ = std::fs::remove_file(&tempexepath);
+					return;
+				}
+			};
 		
 			log::info!("Running update: {:?}", tempexepath.clone());
 			let runuac = tempexepath.clone();
@@ -1225,6 +1324,7 @@ impl UI {
 					false
 				}
 			};
+			drop(pinned_update);
 			if !updater_started {
 				return;
 			}
@@ -1402,9 +1502,20 @@ impl UI {
         verify2fa(code)
     }
 
+    fn get_share_link(&self) -> String {
+        crate::share_link::for_this_device()
+    }
+
+    fn share_link_qr_src(&self) -> String {
+        let link = crate::share_link::for_this_device();
+        if link.is_empty() {
+            return String::new();
+        }
+        self.generate_2fa_img_src(link)
+    }
+
     fn generate_2fa_img_src(&self, data: String) -> String {
-        let v = qrcode_generator::to_png_to_vec(data, qrcode_generator::QrCodeEcc::Low, 200)
-            .unwrap_or_default();
+        let v = qr_png(&data, 200).unwrap_or_default();
         let s = hbb_common::sodiumoxide::base64::encode(
             v,
             hbb_common::sodiumoxide::base64::Variant::Original,
@@ -1587,6 +1698,7 @@ impl wireui::EventHandler for UI {
         fn get_local_ip();
         fn temporary_password();
         fn update_temporary_password();
+        fn session_history();
         fn permanent_password();
         fn set_permanent_password(String);
         fn guest_password();
@@ -1597,6 +1709,7 @@ impl wireui::EventHandler for UI {
         fn get_size();
         fn new_remote(String, String, bool);
         fn send_wol(String);
+        fn wake_result();
         fn remove_peer(String);
         fn remove_discovered(String);
         fn get_connect_status();
@@ -1629,6 +1742,10 @@ impl wireui::EventHandler for UI {
         fn server_settings_locked();
         fn take_server_setting_refused();
         fn set_multi_session(bool);
+        fn offers_settings_admin_only();
+        fn settings_admin_only();
+        fn settings_admin_only_by_policy();
+        fn set_settings_admin_only(bool);
         fn is_installed_lower_version();
         fn install_path();
         fn install_options();
@@ -1649,6 +1766,7 @@ impl wireui::EventHandler for UI {
         fn set_peer_option(String, String, String);
         fn test_if_valid_server(String);
         fn get_sound_inputs();
+        fn system_checks_generation();
         fn get_microphone_access();
         fn request_microphone_access();
         fn get_mac_permissions();
@@ -1664,6 +1782,15 @@ impl wireui::EventHandler for UI {
         fn get_software_store_path();
         fn get_software_ext();
         fn open_url(String);
+        fn dashboard_devices_available();
+        fn dashboard_devices_tab_shown();
+        fn dashboard_devices_state();
+        fn dashboard_devices_sign_in();
+        fn dashboard_devices_cancel_sign_in();
+        fn dashboard_devices_refresh();
+        fn dashboard_devices_connect(String);
+        fn dashboard_devices_sign_out();
+        fn dashboard_devices_clear_error();
         fn send_logs();
         fn save_logs();
         fn export_settings();
@@ -1693,6 +1820,8 @@ impl wireui::EventHandler for UI {
         fn has_valid_2fa();
         fn generate2fa();
         fn generate_2fa_img_src(String);
+        fn get_share_link();
+        fn share_link_qr_src();
         fn verify2fa(String);
         fn check_hwcodec();        
         fn update_notice(bool);
@@ -1793,6 +1922,20 @@ fn store_api_version(version: String) -> bool {
     true
 }
 
+#[cfg(windows)]
+fn remove_old_updates(dir: &std::path::Path, prefix: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_file = entry.file_type().map_or(false, |kind| kind.is_file());
+        if is_file && name.starts_with(prefix) && name.ends_with(".exe") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn update_package_url() -> String {
     const DOWNLOAD_PAGE: &str = "https://www.hoptodesk.com/download";
@@ -1847,7 +1990,7 @@ fn has_system_sound() -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn get_sound_inputs() -> Vec<String> {
+fn list_sound_inputs() -> Vec<String> {
     let mut out = Vec::new();
     if has_system_sound() {
         out.push(SYSTEM_SOUND.to_owned());
@@ -1872,7 +2015,7 @@ fn get_sound_inputs() -> Vec<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn get_sound_inputs() -> Vec<String> {
+fn list_sound_inputs() -> Vec<String> {
     let mut out = Vec::new();
     if has_system_sound() {
         out.push(SYSTEM_SOUND.to_owned());
@@ -1886,6 +2029,97 @@ fn get_sound_inputs() -> Vec<String> {
     out
 }
 
+const SLOW_SYSTEM_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
+static SYSTEM_CHECKS_GENERATION: AtomicUsize = AtomicUsize::new(0);
+
+static SOUND_INPUTS: BackgroundCheck<Vec<String>> =
+    BackgroundCheck::new("Audio input list", list_sound_inputs, true);
+
+#[cfg(target_os = "windows")]
+static REMOTE_PRINTING_AVAILABLE: BackgroundCheck<bool> = BackgroundCheck::new(
+    "Printer driver check",
+    crate::platform::is_remote_printing_available,
+    false,
+);
+
+struct BackgroundCheck<T: 'static> {
+    name: &'static str,
+    probe: fn() -> T,
+    refresh_on_read: bool,
+    value: Mutex<Option<T>>,
+    worker: OnceLock<Option<SyncSender<()>>>,
+}
+
+impl<T: Clone + PartialEq + Send + 'static> BackgroundCheck<T> {
+    const fn new(name: &'static str, probe: fn() -> T, refresh_on_read: bool) -> Self {
+        Self {
+            name,
+            probe,
+            refresh_on_read,
+            value: Mutex::new(None),
+            worker: OnceLock::new(),
+        }
+    }
+
+    fn read(&'static self) -> Option<T> {
+        let known = self.value.lock().unwrap().clone();
+        if known.is_none() || self.refresh_on_read {
+            self.start();
+        }
+        known
+    }
+
+    fn start(&'static self) {
+        if let Some(worker) = self.worker.get_or_init(|| self.spawn_worker()) {
+            let _ = worker.try_send(());
+        }
+    }
+
+    fn spawn_worker(&'static self) -> Option<SyncSender<()>> {
+        let (wake, requests) = std::sync::mpsc::sync_channel::<()>(1);
+        let spawned = std::thread::Builder::new()
+            .name(self.name.to_owned())
+            .spawn(move || {
+                let mut first_run = true;
+                for () in requests {
+                    self.run(first_run);
+                    first_run = false;
+                }
+            });
+        match spawned {
+            Ok(_) => Some(wake),
+            Err(err) => {
+                log::error!("{} could not start: {}", self.name, err);
+                None
+            }
+        }
+    }
+
+    fn run(&self, first_run: bool) {
+        if first_run {
+            log::info!("{} started", self.name);
+        }
+        let started = std::time::Instant::now();
+        let found = (self.probe)();
+        let took = started.elapsed();
+        if first_run || took >= SLOW_SYSTEM_CHECK {
+            log::info!("{} finished in {} ms", self.name, took.as_millis());
+        }
+        let mut value = self.value.lock().unwrap();
+        if value.as_ref() != Some(&found) {
+            *value = Some(found);
+            SYSTEM_CHECKS_GENERATION.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn start_system_checks() {
+    SOUND_INPUTS.start();
+    #[cfg(target_os = "windows")]
+    REMOTE_PRINTING_AVAILABLE.start();
+}
+
 // sacrifice some memory
 pub fn value_crash_workaround(values: &[Value]) -> Arc<Vec<Value>> {
     let persist = Arc::new(values.to_vec());
@@ -1894,8 +2128,45 @@ pub fn value_crash_workaround(values: &[Value]) -> Arc<Vec<Value>> {
 }
 
 #[inline]
+pub fn open_in_browser(url: &str) {
+    #[cfg(windows)]
+    {
+        if crate::platform::windows::open_in_default_app(url) {
+            return;
+        }
+        use std::os::windows::process::CommandExt;
+        let quoted_url = format!("\"{}\"", url.replace('"', "%22"));
+        allow_err!(std::process::Command::new("explorer").raw_arg(quoted_url).spawn());
+    }
+    #[cfg(target_os = "macos")]
+    let p = "open";
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    let p = if std::path::Path::new("/usr/bin/firefox").exists() {
+        "firefox"
+    } else {
+        "xdg-open"
+    };
+    #[cfg(not(windows))]
+    allow_err!(std::process::Command::new(p).arg(url).spawn());
+}
+
+pub fn connect_with_secrets(id: String, password: String, token: String, session_network: Option<&str>) {
+    let mut args = vec!["--connect".to_owned(), id.clone()];
+    if let Some(network) = session_network {
+        args.push(crate::session_network::ARG.to_owned());
+        args.push(network.to_owned());
+    }
+    let mut secrets: Vec<(&str, String)> = Vec::new();
+    if !password.is_empty() {
+        secrets.push((crate::common::ENV_PEER_PASSWORD, password));
+    }
+    if !token.is_empty() {
+        secrets.push((crate::common::ENV_PEER_TOKEN, token));
+    }
+    launch_remote(id, "connect".to_owned(), args, secrets);
+}
+
 pub fn new_remote(id: String, remote_type: String, force_relay: bool, self_id_opt: Option<String>, invite_password_opt: Option<String>, session_network: Option<&str>) {
-    let mut lock = CHILDREN.lock().unwrap();
     let mut args = vec![];
     let mut secrets: Vec<(&str, String)> = Vec::new();
     if remote_type == "invite" {
@@ -1925,6 +2196,11 @@ pub fn new_remote(id: String, remote_type: String, force_relay: bool, self_id_op
         args.push(crate::session_network::ARG.to_owned());
         args.push(network.to_owned());
     }
+    launch_remote(id, remote_type, args, secrets);
+}
+
+fn launch_remote(id: String, remote_type: String, args: Vec<String>, secrets: Vec<(&str, String)>) {
+    let mut lock = CHILDREN.lock().unwrap();
     let key = (id.clone(), remote_type.clone());
     if let Some(c) = lock.1.get_mut(&key) {
         if let Ok(Some(_)) = c.try_wait() {
@@ -2017,6 +2293,14 @@ pub fn send_to_child(peer_id: &str, msg: &str) -> bool {
     }
 }
 
+pub fn send_to_child_window(peer_id: &str, conn_type: &str, msg: &str) -> bool {
+    let mut stdins = CHILD_STDINS.lock().unwrap();
+    match stdins.get_mut(&(peer_id.to_owned(), conn_type.to_owned())) {
+        Some(stdin) => write_child_line(peer_id, stdin, msg),
+        None => false,
+    }
+}
+
 fn write_child_line(peer_id: &str, stdin: &mut std::process::ChildStdin, msg: &str) -> bool {
     if let Err(e) = writeln!(stdin, "{}", msg) {
         log::error!("Failed to send to child {}: {}", peer_id, e);
@@ -2059,5 +2343,21 @@ pub fn get_icon() -> String {
             .unwrap_or(include_bytes!("../res/icon.ico"));
         let base64_str = base64::encode(icon_data, base64::Variant::Original);
         format!("data:image/x-icon;base64,{}", base64_str)
+    }
+}
+#[cfg(test)]
+mod qr_tests {
+    #[test]
+    fn the_qr_code_is_a_square_png_with_a_white_border_and_a_dark_corner_mark() {
+        let png = super::qr_png("otpauth://totp/user@example?secret=JBSWY3DPEHPK3PXP", 200).unwrap();
+        let image = image::load_from_memory(&png).unwrap().to_luma8();
+        assert_eq!((image.width(), image.height()), (200, 200));
+        assert_eq!(image.get_pixel(0, 0).0, [255]);
+        let dark = image.pixels().filter(|pixel| pixel.0 == [0]).count();
+        assert!(dark > 200 * 200 / 5 && dark < 200 * 200 * 3 / 4);
+        let first_dark = image.pixels().position(|pixel| pixel.0 == [0]).unwrap() as u32;
+        let (x, y) = (first_dark % 200, first_dark / 200);
+        assert_eq!(x, y);
+        assert!((0..7).all(|step| image.get_pixel(x + step, y).0 == [0]));
     }
 }

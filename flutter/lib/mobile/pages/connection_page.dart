@@ -82,6 +82,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
     return GestureDetector(
       onTap: () => FocusScope.of(context).unfocus(),
       behavior: HitTestBehavior.translucent,
+      excludeFromSemantics: true,
       child: CustomScrollView(
         slivers: [
           SliverList(
@@ -312,14 +313,18 @@ class _ConnectionPageState extends State<ConnectionPage> {
                             _idController.clear();
                           });
                         },
-                        icon: Icon(Icons.clear, color: MyTheme.darkGray)),
+                        icon: Icon(Icons.clear,
+                            color: MyTheme.darkGray,
+                            semanticLabel: translate('Clear'))),
                   )),
               SizedBox(
                 width: 60,
                 height: 60,
                 child: IconButton(
-                  icon: const Icon(Icons.arrow_forward,
-                      color: MyTheme.darkGray, size: 45),
+                  icon: Icon(Icons.arrow_forward,
+                      color: MyTheme.darkGray,
+                      size: 45,
+                      semanticLabel: translate('Connect')),
                   onPressed: onConnect,
                 ),
               ),

@@ -12,6 +12,7 @@ import 'package:flutter_hbb/desktop/widgets/popup_menu.dart';
 import 'package:flutter_hbb/desktop/widgets/material_mod_popup_menu.dart'
     as mod_menu;
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
+import 'package:flutter_hbb/mobile/widgets/dashboard_devices.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 
@@ -58,13 +59,19 @@ class _PeerTabPageState extends State<PeerTabPage>
           menuPadding: _menuPadding(),
         ),
         bind.mainDiscover),
-    _TabEntry(
-        AddressBook(
-          menuPadding: _menuPadding(),
-        ),
-        ({dynamic hint}) => gFFI.abModel.pullAb(
-            force: hint == null ? ForcePullAb.listAndCurrent : null,
-            quiet: false)),
+    isMobile
+        ? _TabEntry(
+            DashboardDevicesView(
+                onSignedOut: () => gFFI.peerTabModel.dashboardTabChanged()),
+            ({dynamic hint}) =>
+                hint == null ? refreshDashboardDevices() : null)
+        : _TabEntry(
+            AddressBook(
+              menuPadding: _menuPadding(),
+            ),
+            ({dynamic hint}) => gFFI.abModel.pullAb(
+                force: hint == null ? ForcePullAb.listAndCurrent : null,
+                quiet: false)),
     _TabEntry(
       MyGroup(
         menuPadding: _menuPadding(),
@@ -166,8 +173,13 @@ class _PeerTabPageState extends State<PeerTabPage>
               child: Obx(() => Tooltip(
                     preferBelow: false,
                     message: model.tabTooltip(t),
+                    excludeFromSemantics: true,
                     onTriggered: isMobile ? mobileShowTabVisibilityMenu : null,
-                    child: InkWell(
+                    child: Semantics(
+                      button: true,
+                      selected: selected,
+                      label: model.tabTooltip(t),
+                      child: InkWell(
                       child: Container(
                         decoration: (hover.value
                             ? (selected ? decoBorder : deco)
@@ -183,7 +195,7 @@ class _PeerTabPageState extends State<PeerTabPage>
                                   k: kOptionPeerTabIndex, v: t.toString());
                             },
                       onHover: (value) => hover.value = value,
-                    ),
+                    )),
                   )));
         }).toList());
   }
@@ -222,7 +234,11 @@ class _PeerTabPageState extends State<PeerTabPage>
       offstage: model.currentTab != index.index,
       child: Tooltip(
         message: translate('Refresh'),
-        child: RefreshWidget(
+        excludeFromSemantics: true,
+        child: Semantics(
+          button: true,
+          label: translate('Refresh'),
+          child: RefreshWidget(
             onPressed: () {
               if (gFFI.peerTabModel.currentTab < entries.length) {
                 entries[gFFI.peerTabModel.currentTab].load();
@@ -236,6 +252,7 @@ class _PeerTabPageState extends State<PeerTabPage>
                   size: 18,
                   color: textColor,
                 ))),
+        ),
       ),
     );
   }
@@ -269,7 +286,7 @@ class _PeerTabPageState extends State<PeerTabPage>
     final model = gFFI.peerTabModel;
     final items = List<PopupMenuItem>.empty(growable: true);
     for (int i = 0; i < PeerTabModel.maxTabCount; i++) {
-      if (!model.isEnabled[i]) continue;
+      if (!model.isTabAvailable(i)) continue;
       items.add(PopupMenuItem(
         height: kMinInteractiveDimension * 0.8,
         onTap: isOptVisiableFixed
@@ -426,6 +443,12 @@ class _PeerTabPageState extends State<PeerTabPage>
                 break;
               default:
                 break;
+            }
+            final connectOnStartId =
+                bind.mainGetLocalOption(key: kOptionConnectOnStart);
+            if (peers.any((p) => p.id == connectOnStartId)) {
+              await bind.mainSetLocalOption(
+                  key: kOptionConnectOnStart, value: '');
             }
             gFFI.peerTabModel.setMultiSelectionMode(false);
             if (model.currentTab != 3) showToast(translate('Successful'));
@@ -633,15 +656,16 @@ class _PeerTabPageState extends State<PeerTabPage>
       const PeerSearchBar(),
       if (model.currentTab == PeerTabIndex.ab.index)
         _createRefresh(
-            index: PeerTabIndex.ab, loading: gFFI.abModel.currentAbLoading),
+            index: PeerTabIndex.ab, loading: dashboardDevicesLoading),
       if (model.currentTab == PeerTabIndex.group.index)
         _createRefresh(
             index: PeerTabIndex.group, loading: gFFI.groupModel.groupLoading),
     ];
     final List<Widget> dynamicActions = [
       if (model.currentTabCachedPeers.isNotEmpty) _createMultiSelection(),
-      if (model.currentTab != PeerTabIndex.recent.index) PeerSortDropdown(),
-      if (model.currentTab == PeerTabIndex.ab.index) _toggleTags()
+      if (model.currentTab != PeerTabIndex.recent.index &&
+          model.currentTab != PeerTabIndex.ab.index)
+        PeerSortDropdown(),
     ];
     final rightWidth = availableWidth -
         searchWidth -
@@ -763,9 +787,11 @@ class _PeerSearchBarState extends State<PeerSearchBar> {
                       },
                       icon: Tooltip(
                           message: translate('Close'),
+                          excludeFromSemantics: true,
                           child: Icon(
                             Icons.close,
                             color: Theme.of(context).hintColor,
+                            semanticLabel: translate('Close'),
                           )),
                     ),
                   ],
@@ -1022,7 +1048,11 @@ Widget _hoverAction(
   );
   return Tooltip(
     message: toolTip,
-    child: Obx(
+    excludeFromSemantics: true,
+    child: Semantics(
+      button: true,
+      label: toolTip,
+      child: Obx(
       () => Container(
           margin: EdgeInsets.symmetric(horizontal: 1),
           decoration:
@@ -1032,6 +1062,7 @@ Widget _hoverAction(
               onTap: onTap,
               onTapDown: onTapDown,
               child: Container(padding: padding, child: child))),
+      ),
     ),
   );
 }

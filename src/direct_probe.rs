@@ -543,7 +543,7 @@ async fn service_settings() -> Option<(bool, HashMap<String, String>)> {
     }
 }
 
-async fn viewer_settings() -> (bool, HashMap<String, String>) {
+pub async fn viewer_settings() -> (bool, HashMap<String, String>) {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if let Some(found) = service_settings().await {
         return found;

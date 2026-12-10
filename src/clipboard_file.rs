@@ -180,6 +180,13 @@ pub fn clip_2_msg(clip: ClipboardFile) -> Message {
     }
 }
 
+pub fn is_file_data_request(msg: &Cliprdr) -> bool {
+    matches!(
+        msg.union,
+        Some(cliprdr::Union::FormatDataRequest(_)) | Some(cliprdr::Union::FileContentsRequest(_))
+    )
+}
+
 pub fn msg_2_clip(msg: Cliprdr) -> Option<ClipboardFile> {
     match msg.union {
         Some(cliprdr::Union::Ready(_)) => Some(ClipboardFile::MonitorReady),

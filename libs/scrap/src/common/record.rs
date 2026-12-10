@@ -297,7 +297,9 @@ struct WebmRecorder {
     ctx2: RecorderContext2,
     key: bool,
     written: bool,
+    announced: bool,
     start: Instant,
+    started_at: chrono::DateTime<chrono::Local>,
     open_mark: Option<OpenMark>,
 }
 
@@ -345,7 +347,9 @@ impl RecorderApi for WebmRecorder {
             ctx2,
             key: false,
             written: false,
+            announced: false,
             start: Instant::now(),
+            started_at: chrono::Local::now(),
             open_mark,
         })
     }
@@ -360,11 +364,29 @@ impl RecorderApi for WebmRecorder {
                 .add_frame(&frame.data, pts as u64 * 1_000_000, frame.key);
             if ok {
                 self.written = true;
+                self.announce_outgoing();
             }
             ok
         } else {
             false
         }
+    }
+}
+
+impl WebmRecorder {
+    fn announce_outgoing(&mut self) {
+        if self.announced || self.ctx.server || self.start.elapsed().as_secs() < MIN_SECS {
+            return;
+        }
+        self.announced = true;
+        FINISHED_OUTGOING.lock().unwrap().push((
+            self.ctx.id.clone(),
+            RecordingFinished {
+                file_name: Listing::of(&self.ctx, &self.ctx2).file_name(),
+                session_start: self.started_at.to_rfc3339(),
+                ..Default::default()
+            },
+        ));
     }
 }
 
@@ -815,6 +837,71 @@ mod tests {
         let line: hbb_common::serde_json::Value = hbb_common::serde_json::from_str(text.trim()).unwrap();
         assert_eq!(line["file_name"], "incoming_100000001_forge.webm");
         assert_eq!(line["technician"], listing.technician);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_outgoing_recording_is_announced_once_then_finished() {
+        let dir = scratch("announce");
+        let mut r = Recorder::new(RecorderContext {
+            server: false,
+            id: "100000004".to_owned(),
+            dir: dir.to_string_lossy().to_string(),
+            display_idx: 0,
+            camera: false,
+            label: String::new(),
+            technician_id: String::new(),
+            technician_name: String::new(),
+            tx: None,
+        })
+        .unwrap();
+        r.write_frame(&vp9(100, true), 1920, 1080).unwrap();
+        let file = PathBuf::from(r.ctx2.as_ref().unwrap().filename.clone());
+        let name = file.file_name().unwrap().to_string_lossy().to_string();
+        let mine = |entries: Vec<RecordingFinished>| -> Vec<RecordingFinished> {
+            let (hit, rest): (Vec<_>, Vec<_>) = entries.into_iter().partition(|e| e.file_name == name);
+            FINISHED_OUTGOING.lock().unwrap().extend(rest.into_iter().map(|e| ("100000004".to_owned(), e)));
+            hit
+        };
+        assert!(mine(take_finished_outgoing("100000004")).is_empty(), "nothing is announced in the first second");
+
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        r.write_frame(&vp9(133, false), 1920, 1080).unwrap();
+        r.write_frame(&vp9(166, false), 1920, 1080).unwrap();
+        let announced = mine(take_finished_outgoing("100000004"));
+        assert_eq!(announced.len(), 1, "one announcement once the file is kept");
+        assert!(announced[0].session_end.is_empty() && announced[0].duration_seconds == 0 && announced[0].file_size == 0);
+        assert!(!announced[0].session_start.is_empty());
+
+        drop(r);
+        assert!(file.exists(), "an announced recording stays on disk");
+        let finished = mine(take_finished_outgoing("100000004"));
+        assert_eq!(finished.len(), 1, "the close adds the finished entry");
+        assert!(!finished[0].session_end.is_empty() && finished[0].duration_seconds >= 1 && finished[0].file_size > 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_incoming_recording_is_never_announced_to_a_peer() {
+        let dir = scratch("no-announce");
+        let mut r = Recorder::new(RecorderContext {
+            server: true,
+            id: "100000003".to_owned(),
+            dir: dir.to_string_lossy().to_string(),
+            display_idx: 0,
+            camera: false,
+            label: String::new(),
+            technician_id: String::new(),
+            technician_name: String::new(),
+            tx: None,
+        })
+        .unwrap();
+        r.write_frame(&vp9(100, true), 1920, 1080).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        r.write_frame(&vp9(133, false), 1920, 1080).unwrap();
+        assert!(take_finished_outgoing("100000003").is_empty());
+        drop(r);
+        assert!(take_finished_outgoing("100000003").is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 

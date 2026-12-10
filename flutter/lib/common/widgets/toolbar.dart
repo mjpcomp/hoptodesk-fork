@@ -123,7 +123,9 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
                 handleOsPasswordEditIcon(sessionId, ffi.dialogManager);
               }
             },
-            icon: Icon(Icons.edit, color: isMobile ? MyTheme.accent : null),
+            icon: Icon(Icons.edit,
+                color: isMobile ? MyTheme.accent : null,
+                semanticLabel: translate('Edit')),
           ),
         ),
         onPressed: () => pi.isHeadless
@@ -912,7 +914,8 @@ List<Widget> getVirtualDisplayMenuChildren(
                             sessionId: ffi.sessionId, index: 0, on: false);
                         clickCallBack?.call();
                       },
-                child: Icon(Icons.remove),
+                child: Icon(Icons.remove,
+                    semanticLabel: translate('Remove virtual display')),
               ),
               Text(count.toString()),
               TextButton(
@@ -923,7 +926,8 @@ List<Widget> getVirtualDisplayMenuChildren(
                             sessionId: ffi.sessionId, index: 0, on: true);
                         clickCallBack?.call();
                       },
-                child: Icon(Icons.add),
+                child: Icon(Icons.add,
+                    semanticLabel: translate('Add virtual display')),
               ),
             ],
           )),

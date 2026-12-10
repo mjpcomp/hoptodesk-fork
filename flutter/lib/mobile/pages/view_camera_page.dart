@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -56,9 +55,6 @@ class _ViewCameraPageState extends State<ViewCameraPage>
   bool _showBar = !isWebDesktop;
   bool _showGestureHelp = false;
   Orientation? _currentOrientation;
-  double _viewInsetsBottom = 0;
-
-  Timer? _timerDidChangeMetrics;
 
   final _blockableOverlayState = BlockableOverlayState();
 
@@ -91,6 +87,8 @@ class _ViewCameraPageState extends State<ViewCameraPage>
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
+      gFFI.invokeMethod("span_display_cutout", true);
+      gFFI.canvasModel.refreshAndroidCutoutSideInsets();
       gFFI.dialogManager
           .showLoading(translate('Connecting...'), onCancel: closeConnection);
     });
@@ -130,10 +128,10 @@ class _ViewCameraPageState extends State<ViewCameraPage>
     _physicalFocusNode.dispose();
     await gFFI.close();
     _timer?.cancel();
-    _timerDidChangeMetrics?.cancel();
     gFFI.dialogManager.dismissAll();
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
         overlays: SystemUiOverlay.values);
+    await gFFI.invokeMethod("span_display_cutout", false);
     if (!isWeb) {
       WakelockManager.disable(_wakelockKey);
     }
@@ -149,22 +147,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
 
   @override
   void didChangeMetrics() {
-    // If the soft keyboard is visible and the canvas has been changed(panned or scaled)
-    // Don't try reset the view style and focus the cursor.
-    if (gFFI.cursorModel.lastKeyboardIsVisible &&
-        gFFI.canvasModel.isMobileCanvasChanged) {
-      return;
-    }
-
-    final newBottom = MediaQueryData.fromView(ui.window).viewInsets.bottom;
-    _timerDidChangeMetrics?.cancel();
-    _timerDidChangeMetrics = Timer(Duration(milliseconds: 100), () async {
-      // We need this comparation because poping up the floating action will also trigger `didChangeMetrics()`.
-      if (newBottom != _viewInsetsBottom) {
-        gFFI.canvasModel.mobileFocusCanvasCursor();
-        _viewInsetsBottom = newBottom;
-      }
-    });
+    gFFI.canvasModel.onWindowMetricsChanged();
   }
 
   // to-do: It should be better to use transparent color instead of the bgColor.
@@ -209,6 +192,13 @@ class _ViewCameraPageState extends State<ViewCameraPage>
                         ? Icons.expand_more
                         : Icons.expand_less,
                     color: Colors.white,
+                    semanticLabel: translate(keyboardIsVisible
+                        ? 'Hide keyboard'
+                        : _showGestureHelp
+                            ? 'Close'
+                            : _showBar
+                                ? 'Hide Toolbar'
+                                : 'Show Toolbar'),
                   ),
                   backgroundColor: MyTheme.accent,
                   onPressed: () {
@@ -247,7 +237,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
                 OverlayEntry(builder: (context) {
                   return Container(
                     color: kColorCanvas,
-                    child: SafeArea(
+                    child: CanvasModel.canvasSafeArea(
                       child: OrientationBuilder(builder: (ctx, orientation) {
                         if (_currentOrientation != orientation) {
                           Timer(const Duration(milliseconds: 200), () {
@@ -303,14 +293,15 @@ class _ViewCameraPageState extends State<ViewCameraPage>
               children: <Widget>[
                     IconButton(
                       color: Colors.white,
-                      icon: Icon(Icons.clear),
+                      icon: Icon(Icons.clear, semanticLabel: translate('Close')),
                       onPressed: () {
                         clientClose(sessionId, gFFI.dialogManager);
                       },
                     ),
                     IconButton(
                       color: Colors.white,
-                      icon: Icon(Icons.tv),
+                      icon: Icon(Icons.tv,
+                          semanticLabel: translate('Display Settings')),
                       onPressed: () {
                         setState(() => _showEdit = false);
                         showOptions(context, widget.id, gFFI.dialogManager);
@@ -326,10 +317,16 @@ class _ViewCameraPageState extends State<ViewCameraPage>
                               hasData: (isSupportVoiceCall) => IconButton(
                                     color: Colors.white,
                                     icon: isAndroid && isSupportVoiceCall
-                                        ? SvgPicture.asset('assets/chat.svg',
-                                            colorFilter: ColorFilter.mode(
-                                                Colors.white, BlendMode.srcIn))
-                                        : Icon(Icons.message),
+                                        ? Semantics(
+                                            label: translate('Chat'),
+                                            child: SvgPicture.asset(
+                                                'assets/chat.svg',
+                                                excludeFromSemantics: true,
+                                                colorFilter: ColorFilter.mode(
+                                                    Colors.white,
+                                                    BlendMode.srcIn)))
+                                        : Icon(Icons.message,
+                                            semanticLabel: translate('Chat')),
                                     onPressed: () =>
                                         isAndroid && isSupportVoiceCall
                                             ? showChatOptions(widget.id)
@@ -339,7 +336,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
                   [
                     IconButton(
                       color: Colors.white,
-                      icon: Icon(Icons.more_vert),
+                      icon: Icon(Icons.more_vert, semanticLabel: translate('More')),
                       onPressed: () {
                         setState(() => _showEdit = false);
                         showActions(widget.id);
@@ -348,7 +345,8 @@ class _ViewCameraPageState extends State<ViewCameraPage>
                   ]),
           Obx(() => IconButton(
                 color: Colors.white,
-                icon: Icon(Icons.expand_more),
+                icon: Icon(Icons.expand_more,
+                    semanticLabel: translate('Hide Toolbar')),
                 onPressed: gFFI.ffiModel.waitForFirstImage.isTrue
                     ? null
                     : () {
@@ -368,7 +366,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
             ImagePaint(),
             Positioned(
               top: 10,
-              right: 10,
+              right: 10 + CanvasModel.canvasControlInsets(context).right,
               child: QualityMonitor(gFFI.qualityMonitorModel),
             ),
             SizedBox(
@@ -503,9 +501,11 @@ class _ViewCameraPageState extends State<ViewCameraPage>
           trailingIcon: Transform.scale(
             scale: (isDesktop || isWebDesktop) ? 0.8 : 1,
             child: IgnorePointer(
-              child: IconButton(
-                onPressed: null,
-                icon: icon,
+              child: ExcludeSemantics(
+                child: IconButton(
+                  onPressed: null,
+                  icon: icon,
+                ),
               ),
             ),
           ),

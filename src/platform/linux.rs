@@ -19,7 +19,7 @@ use hbb_common::{
     log,
     message_proto::{DisplayInfo, Resolution},
     regex::{Captures, Regex},
-    users::{get_user_by_name, os::unix::UserExt},
+    uzers::{get_user_by_name, os::unix::UserExt},
 };
 use libxdo_sys::{self, xdo_t, Window};
 use std::{
@@ -1203,13 +1203,34 @@ pub fn get_active_userid() -> String {
 }
 
 fn get_cm() -> bool {
-    let cm = format!(
-        "{} --cm",
-        std::env::current_exe()
-            .unwrap_or_default()
-            .to_string_lossy()
-    );
-    any_process(None, "cmdline", |cmdline| cmdline.contains(&cm))
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe = without_deleted_suffix(&exe.to_string_lossy()).to_owned();
+    let cm = format!("{} --cm", exe);
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        is_same_exe(&path, &exe)
+            && std::fs::read(path.join("cmdline")).map_or(false, |cmdline| {
+                String::from_utf8_lossy(&cmdline)
+                    .replace('\0', " ")
+                    .contains(&cm)
+            })
+    })
+}
+
+fn is_same_exe(proc_path: &std::path::Path, exe: &str) -> bool {
+    let Ok(link) = std::fs::read_link(proc_path.join("exe")) else {
+        return false;
+    };
+    without_deleted_suffix(&link.to_string_lossy()) == exe
+}
+
+fn without_deleted_suffix(path: &str) -> &str {
+    path.strip_suffix(" (deleted)").unwrap_or(path)
 }
 
 pub fn is_login_wayland() -> bool {

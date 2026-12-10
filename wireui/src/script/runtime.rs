@@ -4,23 +4,43 @@ use super::interp::{
 };
 use std::cell::RefCell;
 
-// Open a URL/file with the OS handler (Sciter.launch). Dependency-free: shell
-// out to the platform opener and never block the UI on it.
+#[cfg(target_os = "windows")]
 fn open_external(target: &str) {
-    let mut cmd = if cfg!(target_os = "macos") {
-        let mut c = std::process::Command::new("open");
-        c.arg(target);
-        c
-    } else if cfg!(target_os = "windows") {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", "", target]);
-        c
-    } else {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(target);
-        c
+    if shell_open(target) {
+        return;
+    }
+    use std::os::windows::process::CommandExt;
+    let quoted = format!("\"{}\"", target.replace('"', "%22"));
+    let _ = std::process::Command::new("explorer").raw_arg(quoted).spawn();
+}
+
+#[cfg(target_os = "windows")]
+fn shell_open(target: &str) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |s: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     };
-    let _ = cmd.spawn();
+    let (verb, file) = (wide("open"), wide(target));
+    let ret = unsafe {
+        winapi::um::shellapi::ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            winapi::um::winuser::SW_SHOWNORMAL,
+        )
+    };
+    ret as isize > 32
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_external(target: &str) {
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let _ = std::process::Command::new(opener).arg(target).spawn();
 }
 
 pub fn native_fn(

@@ -136,7 +136,9 @@ class _FileManagerPageState extends State<FileManagerPage> {
 		  leading: Row(children: [
             IconButton(
                 icon: Icon(
-                    widget.alongsideSession ? Icons.arrow_back : Icons.close),
+                    widget.alongsideSession ? Icons.arrow_back : Icons.close,
+                    semanticLabel: translate(
+                        widget.alongsideSession ? 'Back' : 'Close')),
                 onPressed: () => widget.alongsideSession
                     ? Navigator.pop(context)
                     : clientClose(_ffi.sessionId, _ffi.dialogManager)),
@@ -167,7 +169,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
           actions: [
             PopupMenuButton<String>(
                 tooltip: "",
-                icon: Icon(Icons.more_vert),
+                icon: Icon(Icons.more_vert, semanticLabel: translate('Menu')),
                 itemBuilder: (context) {
                   return [
                     PopupMenuItem(
@@ -323,11 +325,13 @@ class _FileManagerPageState extends State<FileManagerPage> {
               },
               actions: [
                 IconButton(
-                  icon: Icon(Icons.compare_arrows),
+                  icon: Icon(Icons.compare_arrows,
+                      semanticLabel: translate('Switch between local and remote')),
                   onPressed: () => setState(() => showLocal = !showLocal),
                 ),
                 IconButton(
-                  icon: Icon(Icons.delete_forever),
+                  icon: Icon(Icons.delete_forever,
+                      semanticLabel: translate('Delete')),
                   onPressed: selectedItems != null
                       ? () async {
                           if (selectedItems.items.isNotEmpty) {
@@ -352,11 +356,12 @@ class _FileManagerPageState extends State<FileManagerPage> {
               },
               actions: [
                 IconButton(
-                  icon: Icon(Icons.compare_arrows),
+                  icon: Icon(Icons.compare_arrows,
+                      semanticLabel: translate('Switch between local and remote')),
                   onPressed: () => setState(() => showLocal = !showLocal),
                 ),
                 IconButton(
-                  icon: Icon(Icons.paste),
+                  icon: Icon(Icons.paste, semanticLabel: translate('Paste')),
                   onPressed: () {
                     selectMode.value = SelectMode.none;
                     final otherSide = showLocal
@@ -532,7 +537,8 @@ class _FileManagerViewState extends State<FileManagerView> {
                             })
                         : PopupMenuButton<String>(
                             tooltip: "",
-                            icon: Icon(Icons.more_vert),
+                            icon: Icon(Icons.more_vert,
+                                semanticLabel: translate('More')),
                             itemBuilder: (context) {
                               return [
                                 PopupMenuItem(
@@ -650,16 +656,17 @@ class _FileManagerViewState extends State<FileManagerView> {
           Row(
             children: [
               IconButton(
-                icon: Icon(Icons.arrow_back),
+                icon: Icon(Icons.arrow_back, semanticLabel: translate('Back')),
                 onPressed: controller.goBack,
               ),
               IconButton(
-                icon: Icon(Icons.arrow_upward),
+                icon: Icon(Icons.arrow_upward,
+                    semanticLabel: translate('Parent directory')),
                 onPressed: controller.goToParentDirectory,
               ),
               PopupMenuButton<SortBy>(
                   tooltip: "",
-                  icon: Icon(Icons.sort),
+                  icon: Icon(Icons.sort, semanticLabel: translate('Sort by')),
                   itemBuilder: (context) {
                     return SortBy.values
                         .map((e) => PopupMenuItem(
@@ -702,7 +709,7 @@ class _FileManagerViewState extends State<FileManagerView> {
     final breadCrumbList = [
       BreadCrumbItem(
           content: IconButton(
-        icon: Icon(Icons.home_filled),
+        icon: Icon(Icons.home_filled, semanticLabel: translate('Home')),
         onPressed: onHome,
       ))
     ];
@@ -764,7 +771,8 @@ class BottomSheetBody extends StatelessWidget {
                   ),
                   Row(children: () {
                     _actions.add(IconButton(
-                      icon: Icon(Icons.cancel_outlined),
+                      icon: Icon(Icons.cancel_outlined,
+                          semanticLabel: translate('Cancel')),
                       onPressed: onCanceled,
                     ));
                     return _actions;

@@ -30,7 +30,7 @@ class ServerPage extends StatefulWidget implements PageShape {
   final appBarActions = [
     PopupMenuButton<String>(
         tooltip: "",
-        icon: const Icon(Icons.more_vert),
+        icon: Icon(Icons.more_vert, semanticLabel: translate('Menu')),
         itemBuilder: (context) {
           listTile(String text, bool checked) {
             return ListTile(
@@ -386,7 +386,8 @@ class ServerInfo extends StatelessWidget {
               ),
               IconButton(
                   visualDensity: VisualDensity.compact,
-                  icon: Icon(Icons.copy_outlined),
+                  icon: Icon(Icons.copy_outlined,
+                      semanticLabel: translate('Copy ID')),
                   onPressed: () {
                     copyToClipboard(model.serverId.value.text.trim());
                   })
@@ -411,11 +412,14 @@ class ServerInfo extends StatelessWidget {
                   ? Row(children: [
                       IconButton(
                           visualDensity: VisualDensity.compact,
-                          icon: const Icon(Icons.refresh),
+                          icon: Icon(Icons.refresh,
+                              semanticLabel:
+                                  translate('Refresh random password')),
                           onPressed: () => bind.mainUpdateTemporaryPassword()),
                       IconButton(
                           visualDensity: VisualDensity.compact,
-                          icon: Icon(Icons.copy_outlined),
+                          icon: Icon(Icons.copy_outlined,
+                              semanticLabel: translate('Copy password')),
                           onPressed: () {
                             copyToClipboard(
                                 model.serverPasswd.value.text.trim());
@@ -543,7 +547,9 @@ class ConnectionManager extends StatelessWidget {
                                     }
                                   },
                                   icon: unreadTopRightBuilder(
-                                      client.unreadChatMessageCount)))
+                                      client.unreadChatMessageCount,
+                                      icon: Icon(Icons.chat,
+                                          semanticLabel: translate('Chat')))))
                     ],
                   ),
                   client.authorized

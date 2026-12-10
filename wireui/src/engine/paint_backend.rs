@@ -144,6 +144,7 @@ fn decide_backend_headless() -> bool {
 
 pub struct PaintScene {
     pub(crate) inner: Inner,
+    pub(crate) videos: Vec<super::video_texture::VideoFrameRef>,
 }
 
 pub(crate) enum Inner {
@@ -270,7 +271,7 @@ impl PaintScene {
         } else {
             Inner::Vello(vello::Scene::new())
         };
-        PaintScene { inner }
+        PaintScene { inner, videos: Vec::new() }
     }
 
     pub fn as_vello(&self) -> Option<&vello::Scene> {
@@ -278,6 +279,14 @@ impl PaintScene {
             Inner::Vello(s) => Some(s),
             Inner::Cpu(_) => None,
         }
+    }
+
+    pub fn videos(&self) -> &[super::video_texture::VideoFrameRef] {
+        &self.videos
+    }
+
+    pub fn note_video(&mut self, frame: super::video_texture::VideoFrameRef) {
+        self.videos.push(frame);
     }
 
     pub fn as_cpu(&self) -> Option<&DisplayList> {
@@ -395,6 +404,7 @@ impl PaintScene {
     }
 
     pub fn append(&mut self, other: &PaintScene, transform: Option<Affine>) {
+        self.videos.extend(other.videos.iter().cloned());
         match (&mut self.inner, &other.inner) {
             (Inner::Vello(s), Inner::Vello(o)) => s.append(o, transform),
             (Inner::Cpu(l), Inner::Cpu(o)) => l.cmds.push(Cmd::Append {

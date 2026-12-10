@@ -381,8 +381,9 @@ class _PeerCardState extends State<_PeerCard>
     } else {
       return InkWell(
           canRequestFocus: !isAndroidTv,
-          child: const Padding(
-              padding: EdgeInsets.all(12), child: Icon(Icons.more_vert)),
+          child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Icon(Icons.more_vert, semanticLabel: translate('More'))),
           onTapDown: (e) {
             final x = e.globalPosition.dx;
             final y = e.globalPosition.dy;
@@ -581,7 +582,7 @@ abstract class BasePeerCard extends StatelessWidget {
                 child: Transform.scale(
                     scale: 0.8,
                     child: IconButton(
-                      icon: const Icon(Icons.edit),
+                      icon: Icon(Icons.edit, semanticLabel: translate('Edit')),
                       padding: EdgeInsets.zero,
                       onPressed: () {
                         if (Navigator.canPop(context)) {
@@ -626,6 +627,23 @@ abstract class BasePeerCard extends StatelessWidget {
       ),
       proc: () {
         bind.mainCreateShortcut(id: id);
+        showToast(translate('Successful'));
+      },
+      padding: menuPadding,
+      dismissOnClicked: true,
+    );
+  }
+
+  @protected
+  MenuEntryBase<String> _connectOnStartAction(String id) {
+    return MenuEntrySwitch<String>(
+      switchType: SwitchType.scheckbox,
+      text: translate('Connect when the app opens'),
+      getter: () async =>
+          bind.mainGetLocalOption(key: kOptionConnectOnStart) == id,
+      setter: (bool v) async {
+        await bind.mainSetLocalOption(
+            key: kOptionConnectOnStart, value: v ? id : '');
         showToast(translate('Successful'));
       },
       padding: menuPadding,
@@ -757,6 +775,9 @@ abstract class BasePeerCard extends StatelessWidget {
               break;
             case PeerTabIndex.group:
               break;
+          }
+          if (bind.mainGetLocalOption(key: kOptionConnectOnStart) == id) {
+            await bind.mainSetLocalOption(key: kOptionConnectOnStart, value: '');
           }
           if (tab != PeerTabIndex.ab) {
             showToast(translate('Successful'));
@@ -920,6 +941,9 @@ class RecentPeerCard extends BasePeerCard {
     if (isWindows) {
       menuItems.add(_createShortCutAction(peer.id));
     }
+    if (isMobile) {
+      menuItems.add(_connectOnStartAction(peer.id));
+    }
     menuItems.add(MenuEntryDivider());
     if (isMobile || isDesktop || isWebDesktop) {
       menuItems.add(_renameAction(peer.id));
@@ -974,6 +998,9 @@ class FavoritePeerCard extends BasePeerCard {
     }
     if (isWindows) {
       menuItems.add(_createShortCutAction(peer.id));
+    }
+    if (isMobile) {
+      menuItems.add(_connectOnStartAction(peer.id));
     }
     menuItems.add(MenuEntryDivider());
     if (isMobile || isDesktop || isWebDesktop) {
@@ -1031,6 +1058,9 @@ class DiscoveredPeerCard extends BasePeerCard {
     if (isWindows) {
       menuItems.add(_createShortCutAction(peer.id));
     }
+    if (isMobile) {
+      menuItems.add(_connectOnStartAction(peer.id));
+    }
 
     if (!favs.contains(peer.id)) {
       menuItems.add(_addFavAction(peer.id));
@@ -1078,6 +1108,9 @@ class AddressBookPeerCard extends BasePeerCard {
     }
     if (isWindows) {
       menuItems.add(_createShortCutAction(peer.id));
+    }
+    if (isMobile) {
+      menuItems.add(_connectOnStartAction(peer.id));
     }
     if (gFFI.abModel.current.canWrite()) {
       menuItems.add(MenuEntryDivider());
@@ -1210,6 +1243,9 @@ class MyGroupPeerCard extends BasePeerCard {
     if (isWindows) {
       menuItems.add(_createShortCutAction(peer.id));
     }
+    if (isMobile) {
+      menuItems.add(_connectOnStartAction(peer.id));
+    }
     // menuItems.add(MenuEntryDivider());
     // menuItems.add(_renameAction(peer.id));
     // if (await bind.mainPeerHasPassword(id: peer.id)) {
@@ -1317,9 +1353,13 @@ void _rdpDialog(String id) async {
                             labelText: isDesktop ? null : translate('Password'),
                             suffixIcon: IconButton(
                                 onPressed: () => secure.value = !secure.value,
-                                icon: Icon(secure.value
-                                    ? Icons.visibility_off
-                                    : Icons.visibility))),
+                                icon: Icon(
+                                    secure.value
+                                        ? Icons.visibility_off
+                                        : Icons.visibility,
+                                    semanticLabel: translate(secure.value
+                                        ? 'Show password'
+                                        : 'Hide password')))),
                         controller: passwordController,
                       )),
                 ),

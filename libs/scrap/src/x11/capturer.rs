@@ -23,17 +23,19 @@ impl Capturer {
 
         // Create a shared memory segment.
 
-        let shmid = unsafe {
-            libc::shmget(
-                libc::IPC_PRIVATE,
-                size,
-                // Everyone can do anything.
-                libc::IPC_CREAT | 0o777,
-            )
-        };
+        let x_server_user = x_server_user(display.server().raw());
+        let mode = if x_server_user.is_some() { 0o600 } else { 0o777 };
+        let shmid = unsafe { libc::shmget(libc::IPC_PRIVATE, size, libc::IPC_CREAT | mode) };
 
         if shmid == -1 {
             return Err(io::Error::last_os_error());
+        }
+
+        if let Some(uid) = x_server_user {
+            if let Err(err) = give_segment_to(shmid, uid) {
+                unsafe { libc::shmctl(shmid, libc::IPC_RMID, ptr::null_mut()) };
+                return Err(err);
+            }
         }
 
         // Attach the segment to a readable address.
@@ -99,6 +101,43 @@ impl Capturer {
         crate::would_block_if_equal(&mut self.saved_raw_data, result)?;
         Ok(result)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn x_server_user(server: *mut xcb_connection_t) -> Option<libc::uid_t> {
+    let socket = unsafe { xcb_get_file_descriptor(server) };
+    let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let read = unsafe {
+        libc::getsockopt(
+            socket,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut peer as *mut libc::ucred as *mut libc::c_void,
+            &mut length,
+        )
+    };
+    (read == 0 && peer.pid > 0).then_some(peer.uid)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn x_server_user(_server: *mut xcb_connection_t) -> Option<libc::uid_t> {
+    None
+}
+
+fn give_segment_to(shmid: i32, uid: libc::uid_t) -> io::Result<()> {
+    if uid == 0 || uid == unsafe { libc::geteuid() } {
+        return Ok(());
+    }
+    let mut segment: libc::shmid_ds = unsafe { std::mem::zeroed() };
+    if unsafe { libc::shmctl(shmid, libc::IPC_STAT, &mut segment) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    segment.shm_perm.uid = uid;
+    if unsafe { libc::shmctl(shmid, libc::IPC_SET, &mut segment) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 impl Drop for Capturer {

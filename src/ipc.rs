@@ -8,9 +8,11 @@ use serde_derive::{Deserialize, Serialize};
 use std::collections::HashMap;
 #[cfg(not(target_os = "ios"))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(any(windows, target_os = "android", target_os = "ios")))]
+use std::fs::File;
 #[cfg(not(windows))]
 #[cfg(not(target_os = "ios"))]
-use std::{fs::File, io::prelude::*};
+use std::io::prelude::*;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub use clipboard::ClipboardFile;
@@ -55,6 +57,16 @@ pub fn dir_is_private(path: &std::path::Path) -> bool {
 #[cfg(windows)]
 #[path = "ipc/signed_build.rs"]
 mod ipc_signed_build;
+
+#[cfg(windows)]
+pub fn pin_signed_update(path: &std::path::Path) -> ResultType<std::fs::File> {
+    ipc_signed_build::pin_same_app(path, false)
+}
+
+#[cfg(windows)]
+pub fn pin_signed_build(path: &std::path::Path) -> ResultType<std::fs::File> {
+    ipc_signed_build::pin_same_app(path, true)
+}
 
 #[cfg(all(target_os = "linux", feature = "drm"))]
 #[path = "ipc/drm.rs"]
@@ -171,6 +183,8 @@ pub struct ClipboardNonFile {
     // message.proto: ClipboardFormat
     pub format: i32,
     pub special_name: String,
+    #[serde(default)]
+    pub relays: u32,
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -280,6 +294,10 @@ pub enum Data {
         guest_timeout: u32,
         guest_auto_accept: bool,
         countdown_by_policy: bool,
+        #[serde(default)]
+        rights_locked: Vec<String>,
+        #[serde(default)]
+        technician: String,
     },
     ChatMessage {
         text: String,
@@ -309,6 +327,8 @@ pub enum Data {
     SessionIssue(String),
     Close,
     CloseWithReason(String),
+    #[cfg(windows)]
+    CloseForSessionChange,
     CloseIncoming {
         id: String,
     },
@@ -603,9 +623,18 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
                                         Data::PrivacyBacklight { blank: true, .. }
                                     );
                                     #[cfg(windows)]
-                                    let trusted = standing.trusted_now()
-                                        || (standing.shares_session
-                                            && matches!(data, Data::ControlledSessionCount(_)));
+                                    let trusted = !admin_only_withholds(&data, &standing)
+                                        && (standing.trusted_now()
+                                            || (standing.shares_session
+                                                && matches!(data, Data::ControlledSessionCount(_))));
+                                    #[cfg(windows)]
+                                    if trusted
+                                        && matches!(data, Data::SyncConfig(None))
+                                        && admin_only_applies(&standing)
+                                    {
+                                        allow_err!(stream.send(&config_without_secrets()).await);
+                                        continue;
+                                    }
                                     handle(data, &mut stream, trusted).await;
                                     #[cfg(target_os = "linux")]
                                     if is_blank_request {
@@ -785,6 +814,50 @@ impl PeerStanding {
     }
 }
 
+#[cfg(windows)]
+const SECRETS_KEPT_FROM_STANDARD_USERS: [&str; 5] = [
+    "permanent-password",
+    "guest-password",
+    "password-file-transfer",
+    "unlock-pin",
+    "trusted-devices",
+];
+
+#[cfg(windows)]
+fn admin_only_guards(data: &Data) -> bool {
+    match data {
+        Data::Config((name, Some(_))) => name != "temporary-password",
+        Data::Config((name, None)) => SECRETS_KEPT_FROM_STANDARD_USERS.contains(&name.as_str()),
+        Data::Options(Some(_))
+        | Data::SyncConfig(Some(_))
+        | Data::Socks(Some(_))
+        | Data::SiteSwitch(Some(_))
+        | Data::RemoveTrustedDevices(_)
+        | Data::ClearTrustedDevices => true,
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn admin_only_applies(standing: &PeerStanding) -> bool {
+    !standing.elevated
+        && crate::platform::is_root()
+        && (crate::platform::windows::settings_admin_only_enabled()
+            || Config::get_option(crate::dashboard::POLICY_SETTINGS_ADMIN_ONLY) == "Y")
+}
+
+#[cfg(windows)]
+fn admin_only_withholds(data: &Data, standing: &PeerStanding) -> bool {
+    admin_only_guards(data) && admin_only_applies(standing)
+}
+
+#[cfg(windows)]
+fn config_without_secrets() -> Data {
+    Data::SyncConfig(Some(
+        (Config::get().without_passwords(), Config2::get().without_unlock_pin()).into(),
+    ))
+}
+
 #[cfg(not(target_os = "ios"))]
 pub(crate) const OPTIONS_WITHOUT_SECRETS: &str = "options-without-secrets";
 
@@ -855,6 +928,15 @@ async fn handle(data: Data, stream: &mut Connection, trusted: bool) {
         refuse(data, stream).await;
         return;
     }
+    #[cfg(windows)]
+    let data = match data {
+        Data::CloseForSessionChange => {
+            log::info!("The Windows session changed, telling the dashboard before closing");
+            crate::dashboard::announce_restart(crate::dashboard::WINDOWS_SESSION_CHANGED).await;
+            Data::Close
+        }
+        data => data,
+    };
     match data {
         #[cfg(not(any(target_os = "android", target_os = "ios", feature = "flutter")))]
         Data::KvmLinkToken(target) => {
@@ -1012,6 +1094,8 @@ async fn handle(data: Data, stream: &mut Connection, trusted: bool) {
                     value = Some(Config::get_unlock_pin());
                 } else if name == "trusted-devices" {
                     value = Some(Config::get_trusted_devices_json());
+                } else if name == crate::session_history::IPC_NAME {
+                    value = Some(crate::session_history::read_json(31));
                 } else {
                     value = None;
                 }
@@ -1084,6 +1168,12 @@ async fn handle(data: Data, stream: &mut Connection, trusted: bool) {
                 let value = {
                     let mut value = value;
                     crate::dashboard::keep_service_owned_options(&mut value, &pre_opts);
+                    value
+                };
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                let value = {
+                    let mut value = value;
+                    crate::dashboard::keep_server_key(&mut value, &pre_opts);
                     value
                 };
                 let clears_dashboard_link = pre_opts
@@ -1747,15 +1837,7 @@ where
 
     pub async fn next(&mut self) -> ResultType<Option<Data>> {
         match self.inner.next().await {
-            Some(res) => {
-                let bytes = res?;
-                if let Ok(s) = std::str::from_utf8(&bytes) {
-                    if let Ok(data) = serde_json::from_str::<Data>(s) {
-                        return Ok(Some(data));
-                    }
-                }
-                return Ok(None);
-            }
+            Some(res) => Ok(decode_data(&res?)),
             _ => {
                 bail!("Connection lost");
             }
@@ -1774,6 +1856,59 @@ where
                 bail!("Connection lost");
             }
         }
+    }
+
+    pub fn split(self) -> (ConnectionReader<T>, ConnectionWriter<T>) {
+        let (sink, stream) = self.inner.split();
+        (
+            ConnectionReader { inner: stream },
+            ConnectionWriter { inner: sink },
+        )
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+fn decode_data(bytes: &[u8]) -> Option<Data> {
+    let s = std::str::from_utf8(bytes).ok()?;
+    serde_json::from_str::<Data>(s).ok()
+}
+
+#[cfg(not(target_os = "ios"))]
+pub struct ConnectionReader<T> {
+    inner: hbb_common::futures::stream::SplitStream<Framed<T, BytesCodec>>,
+}
+
+#[cfg(not(target_os = "ios"))]
+pub struct ConnectionWriter<T> {
+    inner: hbb_common::futures::stream::SplitSink<Framed<T, BytesCodec>, Bytes>,
+}
+
+#[cfg(not(target_os = "ios"))]
+impl<T> ConnectionReader<T>
+where
+    T: AsyncRead + AsyncWrite + std::marker::Unpin,
+{
+    pub async fn next(&mut self) -> ResultType<Option<Data>> {
+        match self.inner.next().await {
+            Some(res) => Ok(decode_data(&res?)),
+            None => bail!("Connection lost"),
+        }
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+impl<T> ConnectionWriter<T>
+where
+    T: AsyncRead + AsyncWrite + std::marker::Unpin,
+{
+    pub async fn send(&mut self, data: &Data) -> ResultType<()> {
+        self.inner.send(Bytes::from(serde_json::to_vec(data)?)).await?;
+        Ok(())
+    }
+
+    pub async fn send_raw(&mut self, data: Bytes) -> ResultType<()> {
+        self.inner.send(data).await?;
+        Ok(())
     }
 }
 

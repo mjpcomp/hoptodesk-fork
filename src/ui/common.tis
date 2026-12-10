@@ -558,6 +558,7 @@ class MultipleSessionComponent extends Reactor.Component {
 
 var _activePopup = null;
 var _popupAnchor = null;
+var popupStaysOpen = null;
 
 function popupMenuItems() {
     var items = [];
@@ -667,7 +668,8 @@ function popupMenuOpen() {
     return false;
 }
 
-self.on("click", "menu.context.osx-popup-active li", function() {
+self.on("click", "menu.context.osx-popup-active li", function(evt, el) {
+    if (popupStaysOpen && popupStaysOpen(el)) return;
     self.timer(1ms, closePopupMenu);
 });
 

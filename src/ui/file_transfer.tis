@@ -885,6 +885,7 @@ class FolderView : Reactor.Component {
       if (this.is_remote && !remote_home_dir) {
         remote_home_dir = data.fd.path;
       }
+      if (this.table && this.fd && this.fd.path != data.fd.path) this.table.resetCurrent();
       this.update(data);
       this.get_updated();
     }
@@ -1164,25 +1165,33 @@ function initializeFileTransfer()
   $(#file-transfer-wrapper).style.set { display: "block" };
 }
 
+function startMcpTransfer(jt, request) {
+  var parts = request.split("|");
+  if (parts.length < 4) return;
+  var is_remote = parts[1] == "1";
+  var path = parts[2];
+  var to = parts[3];
+  var view = is_remote ? file_transfer.remote_folder_view : file_transfer.local_folder_view;
+  var show_hidden = view ? view.show_hidden : false;
+  var id = handler.get_next_job_id();
+  jt.jobs.push({ type: "transfer", id: id, path: path, to: to,
+                 include_hidden: show_hidden, is_remote: is_remote, is_last: false });
+  jt.job_map[id] = jt.jobs[jt.jobs.length - 1];
+  handler.send_files(id, 0, path, to, 0, show_hidden, is_remote);
+  handler.mcp_transfer_started(parts[0], id);
+}
+
 function checkMcpFileTransfer() {
   try {
-    var payload = handler.get_mcp_transfer_file();
-    if (payload) {
-      var parts = payload.split("|");
-      if (parts.length >= 3) {
-        var is_remote = parts[0] == "1";
-        var path = parts[1];
-        var to = parts[2];
-        var jt = file_transfer.job_table;
-        var view = is_remote ? file_transfer.remote_folder_view : file_transfer.local_folder_view;
-        var show_hidden = view ? view.show_hidden : false;
-        var id = handler.get_next_job_id();
-        jt.jobs.push({ type: "transfer", id: id, path: path, to: to,
-                       include_hidden: show_hidden, is_remote: is_remote, is_last: false });
-        jt.job_map[id] = jt.jobs[jt.jobs.length - 1];
-        handler.send_files(id, 0, path, to, 0, show_hidden, is_remote);
-        jt.update();
+    var view = file_transfer ? file_transfer.remote_folder_view : null;
+    var jt = view && view.fd && view.fd.path ? file_transfer.job_table : null;
+    var requests = jt ? handler.take_mcp_transfers() : "";
+    if (requests) {
+      var list = requests.split("\n");
+      for (var i = 0; i < list.length; i++) {
+        try { startMcpTransfer(jt, list[i]); } catch(e) {}
       }
+      jt.update();
     }
   } catch(e) {}
   checkSendToDownloads();

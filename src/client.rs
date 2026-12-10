@@ -1534,6 +1534,10 @@ pub struct AudioHandler {
     output_lost: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(not(target_os = "linux"))]
     output_retry_at: Option<std::time::Instant>,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    output_device_name: Option<String>,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    output_checked_at: Option<std::time::Instant>,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1738,6 +1742,11 @@ impl AudioHandler {
         } else {
             build_output_stream(config)?;
         }
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            self.output_device_name = device.name().ok();
+            self.output_checked_at = Some(std::time::Instant::now());
+        }
 
         Ok(())
     }
@@ -1810,6 +1819,8 @@ impl AudioHandler {
     #[cfg(not(target_os = "linux"))]
     fn reopen_lost_output(&mut self) {
         use std::sync::atomic::Ordering;
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        self.check_default_output_changed();
         if !self.output_lost.load(Ordering::Relaxed)
             || self
                 .output_retry_at
@@ -1831,6 +1842,26 @@ impl AudioHandler {
             Err(err) => {
                 self.output_lost.store(true, Ordering::Relaxed);
                 log::debug!("Failed to reopen audio output: {}", err);
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn check_default_output_changed(&mut self) {
+        const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+        let Some(opened) = self.output_device_name.as_ref() else {
+            return;
+        };
+        if self.output_checked_at.map_or(false, |t| t.elapsed() < CHECK_EVERY) {
+            return;
+        }
+        self.output_checked_at = Some(std::time::Instant::now());
+        let current = AUDIO_HOST.default_output_device().and_then(|d| d.name().ok());
+        if let Some(current) = current {
+            if &current != opened {
+                log::info!("Default audio output changed, moving playback to {}", current);
+                self.output_lost.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.output_retry_at = None;
             }
         }
     }
@@ -2211,6 +2242,8 @@ impl LoginConfigHandler {
     ) {
         self.id = id.clone();
         self.conn_type = conn_type;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let tokenex = with_link_token(&id, tokenex);
         self.tokenex = tokenex;
         let config = self.load_config();
         self.remember = !config.password.is_empty();
@@ -3039,30 +3072,6 @@ impl LoginConfigHandler {
         } else {
             "".to_string()
         };
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        if tokenex.is_empty() {
-            if let Ok(meta) = fs::metadata(Config::path("LastToken.toml")) {
-                let fresh = meta
-                    .modified()
-                    .ok()
-                    .and_then(|m| m.elapsed().ok())
-                    .map(|age| age.as_secs() < 60)
-                    .unwrap_or(false);
-                if fresh {
-                    tokenex = std::fs::read_to_string(Config::path("LastToken.toml"))
-                        .unwrap_or_else(|err| {
-                            log::error!(
-                                "Error reading file: {:?}({})",
-                                Config::path("LastToken.toml").to_str(),
-                                err
-                            );
-                            String::new()
-                        });
-                } else {
-                    let _ = fs::remove_file(Config::path("LastToken.toml"));
-                }
-            }
-        }
 
         // A branded build can bake (and thus force) the name; otherwise the user's
         // own setting wins, so the Windows login name is never leaked by default.
@@ -4435,6 +4444,93 @@ fn decode_id_pk(signed: &[u8], key: &sign::PublicKey) -> ResultType<(String, [u8
 }
 
 
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const LAST_TOKEN_FILE: &str = "LastToken.toml";
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const LAST_TOKEN_MAX_AGE_SECS: u64 = 60;
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn save_last_token(id: &str, token: &str) {
+    if let Err(err) = fs::write(Config::path(LAST_TOKEN_FILE), format!("{}\n{}", id, token)) {
+        log::error!("Failed to save the connect token: {}", err);
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn claim_last_token(content: Option<&str>, id: &str) -> (String, bool) {
+    let Some(content) = content else {
+        return (String::new(), true);
+    };
+    match content.split_once('\n') {
+        Some((owner, token)) if owner == id => (token.to_owned(), true),
+        _ => (String::new(), false),
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn with_link_token(id: &str, tokenex: String) -> String {
+    if tokenex.len() == 32 || crate::desk::is_token(&tokenex) {
+        return tokenex;
+    }
+    let saved = take_last_token(id);
+    if saved.is_empty() {
+        tokenex
+    } else {
+        saved
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn take_last_token(id: &str) -> String {
+    let path = Config::path(LAST_TOKEN_FILE);
+    let Ok(meta) = fs::metadata(&path) else {
+        return String::new();
+    };
+    let fresh = meta
+        .modified()
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .map_or(false, |age| age.as_secs() < LAST_TOKEN_MAX_AGE_SECS);
+    let content = if fresh { fs::read_to_string(&path).ok() } else { None };
+    let (token, remove) = claim_last_token(content.as_deref(), id);
+    if remove {
+        match fs::remove_file(&path) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                log::error!("Failed to remove the connect token: {}", err)
+            }
+            _ => {}
+        }
+    }
+    token
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+mod last_token_tests {
+    use super::claim_last_token;
+
+    const TOKEN: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
+
+    #[test]
+    fn the_device_it_was_saved_for_takes_it_and_removes_it() {
+        let saved = format!("100000001\n{TOKEN}");
+        assert_eq!(claim_last_token(Some(&saved), "100000001"), (TOKEN.to_owned(), true));
+        assert_eq!(claim_last_token(Some("100000001\n"), "100000001"), (String::new(), true));
+    }
+
+    #[test]
+    fn another_device_gets_nothing_and_leaves_it() {
+        let saved = format!("100000001\n{TOKEN}");
+        assert_eq!(claim_last_token(Some(&saved), "100000002"), (String::new(), false));
+        assert_eq!(claim_last_token(Some(&saved), "10000000"), (String::new(), false));
+        assert_eq!(claim_last_token(Some(TOKEN), "100000001"), (String::new(), false));
+    }
+
+    #[test]
+    fn an_old_or_unreadable_file_is_removed() {
+        assert_eq!(claim_last_token(None, "100000001"), (String::new(), true));
+    }
+}
 
 #[cfg(test)]
 mod reconnect_text_tests {

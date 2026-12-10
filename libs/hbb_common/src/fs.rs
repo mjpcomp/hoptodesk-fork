@@ -46,6 +46,60 @@ fn random_suffix() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+pub const MAX_RESUME_OFFSET: u64 = u32::MAX as u64;
+
+pub fn check_resume_offset(offset: u64) -> ResultType<u32> {
+    if offset > MAX_RESUME_OFFSET {
+        bail!("resume offset {} is above the 4 GiB limit", offset);
+    }
+    Ok(offset as u32)
+}
+
+pub fn join_validated_path(base: &PathBuf, name: &str) -> ResultType<PathBuf> {
+    let mut current = base.clone();
+    let relative = Path::new(name);
+    let components: Vec<_> = relative.components().collect();
+    for component in components.iter().take(components.len().saturating_sub(1)) {
+        current.push(component);
+        if let Ok(metadata) = std::fs::symlink_metadata(&current) {
+            if metadata.file_type().is_symlink() {
+                bail!("{} is a symbolic link", current.display());
+            }
+        }
+    }
+    Ok(TransferJob::join(base, name))
+}
+
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+async fn open_write_no_follow(path: &Path, truncate: bool) -> ResultType<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(truncate);
+    #[cfg(unix)]
+    {
+        options.custom_flags(crate::libc::O_NOFOLLOW | crate::libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).await?;
+    if !file.metadata().await?.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    Ok(file)
+}
+
+async fn open_resume_staging(path: &Path, offset: u64) -> ResultType<File> {
+    let file = open_write_no_follow(path, false).await?;
+    let len = file.metadata().await?.len();
+    if len != offset {
+        bail!("staging file length {} does not match resume offset {}", len, offset);
+    }
+    Ok(file)
+}
+
 pub fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -670,6 +724,8 @@ pub struct TransferJob {
     require_overwrite_confirm: bool,
     #[serde(skip_serializing)]
     overwrite_confirmed_file: Option<i32>,
+    #[serde(skip_serializing)]
+    pending_resume_offset: Option<(i32, u32)>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
@@ -1042,12 +1098,26 @@ impl TransferJob {
                 }
                 // Empty directory marker — create dir and skip file handling
                 if self.files[file_num].name.ends_with('/') {
-                    let dir_path = Self::join(p, &self.files[file_num].name);
+                    let dir_path = join_validated_path(p, &self.files[file_num].name)?;
+                    if let Some(DataStream::FileStream(file)) = self.data_stream.as_mut() {
+                        file.sync_all().await?;
+                    }
+                    if self.data_stream.take().is_some() {
+                        self.modify_time();
+                    }
                     std::fs::create_dir_all(&dir_path).ok();
                     self.file_num = block.file_num;
                     return Ok(());
                 }
                 if file_num != self.file_num as usize || self.data_stream.is_none() {
+                    if let Some((num, offset)) = self.pending_resume_offset {
+                        if num == block.file_num {
+                            bail!(
+                                "confirmed resume offset {} was not applied, refusing to overwrite the staging file",
+                                offset
+                            );
+                        }
+                    }
                     self.modify_time();
                     if let Some(DataStream::FileStream(file)) = self.data_stream.as_mut() {
                         file.sync_all().await?;
@@ -1062,11 +1132,12 @@ impl TransferJob {
                         }
                     }
                     self.file_num = block.file_num;
+                    self.pending_resume_offset = None;
                     let entry = &self.files[file_num];
                     let (path, digest_path) = if self.r#type == JobType::Printer {
                         (p.to_string_lossy().to_string(), None)
                     } else {
-                        let path = Self::join(p, &entry.name);
+                        let path = join_validated_path(p, &entry.name)?;
                         if let Some(pp) = path.parent() {
                             std::fs::create_dir_all(pp).ok();
                         }
@@ -1077,13 +1148,20 @@ impl TransferJob {
                         )
                     };
                     if let Some(dp) = digest_path.as_ref() {
-                        if Path::new(dp).exists() {
+                        if std::fs::symlink_metadata(dp).is_ok() {
                             std::fs::remove_file(dp)?;
                         }
                     }
-                    self.data_stream = Some(DataStream::FileStream(File::create(&path).await?));
+                    self.data_stream = Some(DataStream::FileStream(
+                        open_write_no_follow(Path::new(&path), true).await?,
+                    ));
                     if let Some(dp) = digest_path.as_ref() {
-                        std::fs::write(dp, json!(self.digest).to_string()).ok();
+                        if let Ok(mut digest_file) = open_write_no_follow(Path::new(dp), true).await {
+                            digest_file
+                                .write_all(json!(self.digest).to_string().as_bytes())
+                                .await
+                                .ok();
+                        }
                     }
                 }
             }
@@ -1381,16 +1459,14 @@ impl TransferJob {
             let digest_path = format!("{}.digest", &file_path);
 
             let mut f = if Path::new(&download_path).exists() && Path::new(&digest_path).exists() {
-                // If both download and digest files exist, seek (writer) to the offset
-                match OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .open(&download_path)
-                    .await
-                {
+                if let Err(e) = join_validated_path(p, &entry.name) {
+                    log::warn!("Failed to resume file {}: {}", download_path, e);
+                    return;
+                }
+                match open_resume_staging(Path::new(&download_path), offset).await {
                     Ok(f) => f,
                     Err(e) => {
-                        log::warn!("Failed to open file {}: {}", download_path, e);
+                        log::warn!("Failed to resume file {}: {}", download_path, e);
                         return;
                     }
                 }
@@ -1415,6 +1491,7 @@ impl TransferJob {
                 self.data_stream = Some(DataStream::FileStream(f));
                 self.transferred += offset;
                 self.finished_size += offset;
+                self.pending_resume_offset = None;
             }
         }
     }
@@ -1438,6 +1515,7 @@ impl TransferJob {
                     self.set_file_confirmed(true);
                     // If offset is greater than 0, we need to seek to the offset
                     if offset > 0 {
+                        self.pending_resume_offset = Some((r.file_num, offset));
                         self.set_stream_offset(r.file_num as usize, offset as u64)
                             .await;
                     }
@@ -1901,5 +1979,234 @@ mod private_temp_dir_tests {
         assert!(!owned_private_dir(&link));
         std::fs::remove_file(&link).ok();
         std::fs::remove_dir(&target).ok();
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{}-{}", name, random_suffix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn receiver_job(id: i32, dir: &Path) -> TransferJob {
+        receiver_job_named(id, dir, "file.txt")
+    }
+
+    fn receiver_job_named(id: i32, dir: &Path, name: &str) -> TransferJob {
+        receiver_job_with(id, dir, &[name])
+    }
+
+    fn receiver_job_with(id: i32, dir: &Path, names: &[&str]) -> TransferJob {
+        let entries = names
+            .iter()
+            .map(|name| FileEntry {
+                name: (*name).to_owned(),
+                size: 100,
+                ..Default::default()
+            })
+            .collect();
+        TransferJob::new_write(
+            id,
+            JobType::Generic,
+            "/remote".to_owned(),
+            DataSource::FilePath(dir.to_path_buf()),
+            0,
+            false,
+            false,
+            entries,
+            false,
+        )
+    }
+
+    fn resume_request(id: i32, offset: u32) -> FileTransferSendConfirmRequest {
+        FileTransferSendConfirmRequest {
+            id,
+            file_num: 0,
+            union: Some(file_transfer_send_confirm_request::Union::OffsetBlk(offset)),
+            ..Default::default()
+        }
+    }
+
+    fn block(id: i32, data: &[u8]) -> FileTransferBlock {
+        block_for(id, 0, data)
+    }
+
+    fn block_for(id: i32, file_num: i32, data: &[u8]) -> FileTransferBlock {
+        FileTransferBlock {
+            id,
+            file_num,
+            data: data.to_vec().into(),
+            ..Default::default()
+        }
+    }
+
+    async fn flush_open_file(job: &mut TransferJob) {
+        if let Some(DataStream::FileStream(file)) = job.data_stream.as_mut() {
+            file.sync_all().await.unwrap();
+        }
+    }
+
+    fn staging_files_left(dir: &Path) -> Vec<String> {
+        let mut left = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(current) = pending.pop() {
+            for entry in std::fs::read_dir(&current).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    let name = get_string(&path);
+                    if name.ends_with(".download") || name.ends_with(".digest") {
+                        left.push(name);
+                    }
+                }
+            }
+        }
+        left
+    }
+
+    #[tokio::test]
+    async fn file_before_an_empty_folder_gets_its_final_name() {
+        let dir = temp_dir("hoptodesk-empty-folder-middle");
+        let mut job = receiver_job_with(8, &dir, &["big.bin", "empty/", "sub/a.txt"]);
+        job.write(block_for(8, 0, b"big")).await.unwrap();
+        job.write(block_for(8, 1, b"")).await.unwrap();
+        job.write(block_for(8, 2, b"small")).await.unwrap();
+        flush_open_file(&mut job).await;
+        job.modify_time();
+        drop(job);
+        assert_eq!(std::fs::read(dir.join("big.bin")).unwrap(), b"big");
+        assert_eq!(std::fs::read(dir.join("sub").join("a.txt")).unwrap(), b"small");
+        assert!(dir.join("empty").is_dir());
+        assert!(staging_files_left(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn file_before_a_trailing_empty_folder_gets_its_final_name() {
+        let dir = temp_dir("hoptodesk-empty-folder-last");
+        let mut job = receiver_job_with(9, &dir, &["a.txt", "zz/"]);
+        job.write(block_for(9, 0, b"small")).await.unwrap();
+        job.write(block_for(9, 1, b"")).await.unwrap();
+        job.modify_time();
+        drop(job);
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"small");
+        assert!(dir.join("zz").is_dir());
+        assert!(staging_files_left(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn resume_offset_above_u32_is_refused() {
+        assert_eq!(check_resume_offset(7).unwrap(), 7);
+        assert_eq!(check_resume_offset(MAX_RESUME_OFFSET).unwrap(), u32::MAX);
+        assert!(check_resume_offset(MAX_RESUME_OFFSET + 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn write_keeps_staging_data_when_resume_offset_was_not_applied() {
+        let dir = temp_dir("hoptodesk-resume-mismatch");
+        let staging = dir.join("file.txt.download");
+        std::fs::write(&staging, b"partial").unwrap();
+        std::fs::write(dir.join("file.txt.digest"), "{}").unwrap();
+        let mut job = receiver_job(1, &dir);
+        assert!(job.confirm(&resume_request(1, 1000)).await);
+        assert!(job.write(block(1, b"tail")).await.is_err());
+        assert_eq!(std::fs::read(&staging).unwrap(), b"partial");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn write_resumes_at_confirmed_offset() {
+        let dir = temp_dir("hoptodesk-resume-ok");
+        let staging = dir.join("file.txt.download");
+        std::fs::write(&staging, b"prefix-").unwrap();
+        std::fs::write(dir.join("file.txt.digest"), "{}").unwrap();
+        let mut job = receiver_job(2, &dir);
+        assert!(job.confirm(&resume_request(2, 7)).await);
+        job.write(block(2, b"tail")).await.unwrap();
+        flush_open_file(&mut job).await;
+        drop(job);
+        assert_eq!(std::fs::read(&staging).unwrap(), b"prefix-tail");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resume_does_not_write_through_symlinked_staging_file() {
+        let dir = temp_dir("hoptodesk-resume-symlink");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"victim").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join("file.txt.download")).unwrap();
+        std::fs::write(dir.join("file.txt.digest"), "{}").unwrap();
+        let mut job = receiver_job(3, &dir);
+        assert!(job.confirm(&resume_request(3, 6)).await);
+        assert!(job.write(block(3, b"tail")).await.is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staging_open_refuses_symlink() {
+        let dir = temp_dir("hoptodesk-staging-symlink");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"victim").unwrap();
+        let link = dir.join("file.txt.download");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(open_write_no_follow(&link, true).await.is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn digest_write_does_not_follow_a_dangling_symlink() {
+        let dir = temp_dir("hoptodesk-digest-symlink");
+        let outside = temp_dir("hoptodesk-digest-outside");
+        let planted = outside.join("planted.txt");
+        std::os::unix::fs::symlink(&planted, dir.join("file.txt.digest")).unwrap();
+        let mut job = receiver_job(4, &dir);
+        job.write(block(4, b"data")).await.unwrap();
+        drop(job);
+        assert!(!planted.exists());
+        assert!(!std::fs::symlink_metadata(dir.join("file.txt.digest"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resume_refuses_a_symlinked_parent_folder() {
+        let dir = temp_dir("hoptodesk-resume-parent");
+        let outside = temp_dir("hoptodesk-resume-parent-outside");
+        std::fs::write(outside.join("file.txt.download"), b"prefix-").unwrap();
+        std::fs::write(outside.join("file.txt.digest"), "{}").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("sub")).unwrap();
+        let mut job = receiver_job_named(5, &dir, "sub/file.txt");
+        assert!(job.confirm(&resume_request(5, 7)).await);
+        assert!(job.write(block(5, b"tail")).await.is_err());
+        assert_eq!(std::fs::read(outside.join("file.txt.download")).unwrap(), b"prefix-");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_parent_folder_is_refused() {
+        let dir = temp_dir("hoptodesk-parent-symlink");
+        let outside = temp_dir("hoptodesk-parent-outside");
+        std::os::unix::fs::symlink(&outside, dir.join("sub")).unwrap();
+        assert!(join_validated_path(&dir, "sub/file.txt").is_err());
+        assert!(join_validated_path(&dir, "other/file.txt").is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&outside).ok();
     }
 }

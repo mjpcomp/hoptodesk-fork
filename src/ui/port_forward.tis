@@ -330,19 +330,7 @@ function initializePortForward()
 }
 function checkMcpOpenTunnel() {
   try {
-    var payload = handler.get_mcp_open_tunnel();
-    if (payload) {
-      var parts = payload.split("|");
-      if (parts.length >= 3) {
-        var port = parts[0].toInteger();
-        var remote_host = parts[1];
-        var remote_port = parts[2].toInteger();
-        if (port > 0 && remote_port > 0) {
-          handler.add_port_forward(port, remote_host, remote_port);
-          if (pfComponent) pfComponent.update();
-        }
-      }
-    }
+    if (handler.check_mcp_tunnels() && pfComponent) pfComponent.update();
   } catch(e) {}
   self.timer(300ms, checkMcpOpenTunnel);
 }

@@ -121,6 +121,7 @@ impl RefreshPlan {
 pub(super) struct FrameEncodeResult {
     pub(super) send_conn_ids: HashSet<i32>,
     pub(super) vpx_no_output: bool,
+    pub(super) hw_warmup: bool,
 }
 
 pub(super) struct StaticRefresh<'a> {

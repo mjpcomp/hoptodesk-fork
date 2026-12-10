@@ -6,6 +6,7 @@ use hbb_common::{
     tokio::{self, select, time::Duration},
     ResultType,
 };
+use crate::server::session_rights::SessionRights;
 use sha2::{Sha256, Digest};
 use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Mutex};
 
@@ -25,24 +26,38 @@ const WS_CONNECT_TIMEOUT_SECS: u64 = 30;
 const LINK_RETRY_INTERVAL_SECS: u64 = 300;
 const DEVICE_NAME_MAX_LENGTH: usize = 64;
 const LINK_POLL_INTERVAL_SECS: u64 = 30;
-const KEY_SCHEME: u8 = if cfg!(any(target_os = "macos", target_os = "linux", target_os = "freebsd")) { 1 } else { 2 };
 
 static DASHBOARD_RUNNING: AtomicBool = AtomicBool::new(false);
 static DASHBOARD_START_REQUESTS: AtomicU64 = AtomicU64::new(0);
 static LAST_LINK_ATTEMPT: Mutex<Option<(std::time::Instant, String)>> = Mutex::new(None);
 static IN_SESSION: AtomicBool = AtomicBool::new(false);
 static REGISTER_ACKED: AtomicBool = AtomicBool::new(false);
+static REGISTER_WITH_NEW_KEY: AtomicBool = AtomicBool::new(false);
 static BACKGROUND_MCP_TX: Mutex<Option<tokio::sync::mpsc::UnboundedSender<(String, serde_json::Value)>>> =
     Mutex::new(None);
 static SESSION_META: Mutex<(String, String, String, String)> =
     Mutex::new((String::new(), String::new(), String::new(), String::new()));
 static TICKET_REPLY_COUNTER: AtomicU64 = AtomicU64::new(0);
 static TICKET_STATUS_COUNTER: AtomicU64 = AtomicU64::new(0);
+static RESTART_NOTICE_SENT: Mutex<Option<tokio::sync::oneshot::Sender<()>>> = Mutex::new(None);
+#[cfg(windows)]
+pub const PREVIOUS_EXIT_ARG: &str = "--after-exit";
+#[cfg(windows)]
+lazy_static::lazy_static! {
+    static ref PREVIOUS_SERVER_EXIT: Mutex<Option<u32>> = Mutex::new(previous_server_exit(std::env::args()));
+}
+
+#[cfg(windows)]
+fn previous_server_exit(mut args: impl Iterator<Item = String>) -> Option<u32> {
+    args.find(|arg| arg == PREVIOUS_EXIT_ARG)?;
+    args.next()?.parse().ok()
+}
 
 lazy_static::lazy_static! {
     static ref SESSION_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::new();
     static ref LINK_CHANGED: tokio::sync::Notify = tokio::sync::Notify::new();
     static ref SITE_SWITCHED_OFF: tokio::sync::Notify = tokio::sync::Notify::new();
+    static ref RESTART_NOTICE: tokio::sync::Notify = tokio::sync::Notify::new();
     static ref NETWORK_APPLY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::new(());
 }
 
@@ -295,20 +310,27 @@ fn follows_service() -> bool {
         && !crate::common::is_server_running()
         && crate::platform::is_installed()
         && crate::platform::is_self_service_running();
-    #[cfg(not(windows))]
-    false
-}
-
-fn leaves_remote_commands_to_server() -> bool {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     return !crate::is_server()
         && !crate::common::is_server_running()
         && crate::platform::is_installed();
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    follows_service()
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    false
 }
 
-#[cfg(windows)]
+fn key_scheme() -> u8 {
+    #[cfg(target_os = "macos")]
+    if crate::platform::is_root() {
+        return 1;
+    }
+    if cfg!(target_os = "freebsd") {
+        1
+    } else {
+        2
+    }
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 const SERVICE_LINK_OPTIONS: [&str; 8] = [
     "dashboard_user_id",
     "dashboard_device_id",
@@ -319,6 +341,42 @@ const SERVICE_LINK_OPTIONS: [&str; 8] = [
     "dashboard-region-pinned",
     "last_enrolled_invite_code",
 ];
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn leave_link_to_server() {
+    let keys: Vec<&str> = SERVICE_LINK_OPTIONS
+        .iter()
+        .chain(crate::core_main::SERVICE_ONLY_OPTIONS.iter())
+        .copied()
+        .collect();
+    Config::set_options_owned_elsewhere(&keys);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn take_over_link() {
+    Config::reload_options_owned_elsewhere();
+    Config::set_options_owned_elsewhere(&[]);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn keep_server_key(
+    incoming: &mut std::collections::HashMap<String, String>,
+    current: &std::collections::HashMap<String, String>,
+) {
+    for key in crate::core_main::SERVICE_ONLY_OPTIONS {
+        if let Some(value) = current.get(key) {
+            if incoming.get(key) != Some(value) {
+                log::warn!("IPC: kept the service value of {}", key);
+                incoming.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn mirror_service_link() {
+    Config::reload_options_owned_elsewhere();
+}
 
 #[cfg(windows)]
 async fn mirror_service_link() {
@@ -381,7 +439,7 @@ pub async fn load_service_link() {
 }
 
 async fn device_key(follower: bool) -> String {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     if follower {
         mirror_service_link().await;
     }
@@ -518,6 +576,10 @@ fn clear_dashboard_link() {
     for key in ["dashboard_user_id", "dashboard_device_name", "invite_code"] {
         Config::set_option(key.to_owned(), String::new());
     }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if follows_service() {
+        return;
+    }
     remove_enrollment_artifacts();
 }
 
@@ -606,6 +668,14 @@ const OPTION_DIRECT_CONNECTIONS: &str = "allow-direct-connections";
 pub const POLICY_SKIP_FILE_TRANSFER_APPROVAL: &str = "policy-skip-file-transfer-approval";
 pub const POLICY_SKIP_TERMINAL_APPROVAL: &str = "policy-skip-terminal-approval";
 pub const POLICY_RECORDING_RETENTION: &str = "policy-recording-retention-days";
+pub const POLICY_SETTINGS_ADMIN_ONLY: &str = "policy-settings-admin-only";
+const POLICY_SESSION_RIGHTS_STRICTEST: &str = "policy-session-rights-strictest";
+const STRICTEST_RIGHTS_FRESH: Duration = Duration::from_secs(30);
+const STRICTEST_RIGHTS_WAIT: Duration = Duration::from_secs(4);
+
+lazy_static::lazy_static! {
+    static ref STRICTEST_RIGHTS: Mutex<Option<(std::time::Instant, Option<SessionRights>)>> = Mutex::new(None);
+}
 
 pub fn log_file_transfer(transfer_type: &'static str, path: &str, files: Vec<(String, i64)>, peer_name: String) {
     let duid = get_dashboard_user_id();
@@ -767,6 +837,12 @@ fn apply_device_policy(data: &serde_json::Value) {
         set_policy_option(option, if data[field].as_bool() == Some(true) { "Y" } else { "" });
     }
 
+    set_policy_option(
+        POLICY_SETTINGS_ADMIN_ONLY,
+        if data["settings_admin_only"].as_bool() == Some(true) { "Y" } else { "" },
+    );
+    store_strictest_rights(&data["session_rights_strictest"]);
+
     let had_retention = !Config::get_option(POLICY_RECORDING_RETENTION).is_empty();
     let retention = data["recording_retention_days"].as_u64().unwrap_or(0);
     set_policy_option(
@@ -843,7 +919,7 @@ fn ticket_request(token: &str, device_id: &str) -> serde_json::Value {
     body
 }
 
-pub async fn check_easy_access(token: &str) -> Option<bool> {
+pub async fn check_easy_access(token: &str) -> Option<(bool, Option<SessionRights>)> {
     let device_id = Config::get_id();
     if device_id.is_empty() {
         return None;
@@ -860,10 +936,19 @@ pub async fn check_easy_access(token: &str) -> Option<bool> {
         return None;
     }
     let value: serde_json::Value = resp.json().await.ok()?;
-    value["ok"].as_bool()
+    Some((value["ok"].as_bool()?, SessionRights::parse(&value["session_rights"])))
 }
 
-pub async fn verify_easy_access(token: &str) -> Option<(String, String)> {
+pub struct VerifiedTicket {
+    pub authorized_by: String,
+    pub name: String,
+    pub email: String,
+    pub purpose: String,
+    pub from_link: bool,
+    pub rights: Option<SessionRights>,
+}
+
+pub async fn verify_easy_access(token: &str) -> Option<VerifiedTicket> {
     let device_id = Config::get_id();
     let account = ticket_account();
     if device_id.is_empty() || account.is_empty() {
@@ -899,12 +984,58 @@ pub async fn verify_easy_access(token: &str) -> Option<(String, String)> {
         log::warn!("verifyEasyAccess: token was issued by another account");
         return None;
     }
-    let authorized_by = value["authorized_by"]["email"]
-        .as_str()
-        .or_else(|| value["authorized_by"]["name"].as_str())
-        .unwrap_or("dashboard user")
-        .to_string();
-    Some((authorized_by, value["purpose"].as_str().unwrap_or("").to_string()))
+    let text = |field: &str| value["authorized_by"][field].as_str().unwrap_or("").trim().to_string();
+    let (name, email) = (text("name"), text("email"));
+    let authorized_by = [&email, &name]
+        .iter()
+        .find(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "dashboard user".to_string());
+    Some(VerifiedTicket {
+        authorized_by,
+        name,
+        email,
+        purpose: value["purpose"].as_str().unwrap_or("").to_string(),
+        from_link: value.get("purpose").is_none(),
+        rights: SessionRights::parse(&value["session_rights"]),
+    })
+}
+
+fn store_strictest_rights(value: &serde_json::Value) {
+    let text = if value.is_object() { value.to_string() } else { String::new() };
+    set_policy_option(POLICY_SESSION_RIGHTS_STRICTEST, &text);
+    *STRICTEST_RIGHTS.lock().unwrap() = None;
+}
+
+pub fn stored_strictest_rights() -> Option<SessionRights> {
+    if !is_linked() || cfg!(any(target_os = "android", target_os = "ios")) {
+        return None;
+    }
+    SessionRights::parse_stored(&Config::get_option(POLICY_SESSION_RIGHTS_STRICTEST))
+}
+
+pub async fn strictest_session_rights() -> Option<SessionRights> {
+    if !is_linked() || cfg!(any(target_os = "android", target_os = "ios")) {
+        return None;
+    }
+    if let Some((at, rights)) = *STRICTEST_RIGHTS.lock().unwrap() {
+        if at.elapsed() < STRICTEST_RIGHTS_FRESH {
+            return rights;
+        }
+    }
+    let answer = tokio::time::timeout(STRICTEST_RIGHTS_WAIT, device_call("deviceSessionRights", serde_json::json!({})))
+        .await
+        .ok()
+        .flatten()
+        .filter(|value| value["ok"].as_bool() == Some(true));
+    let Some(value) = answer else {
+        log::info!("Session rights: the dashboard did not answer, using the stored rule");
+        return stored_strictest_rights();
+    };
+    store_strictest_rights(&value["session_rights"]);
+    let rights = SessionRights::parse(&value["session_rights"]);
+    *STRICTEST_RIGHTS.lock().unwrap() = Some((std::time::Instant::now(), rights));
+    rights
 }
 
 async fn device_call(action: &str, extra: serde_json::Value) -> Option<serde_json::Value> {
@@ -962,7 +1093,7 @@ pub fn desk_link_ended(peer: String, seconds: u64) {
 
 pub const DEVICE_LIMIT_ERROR_PREFIX: &str = "device_limit";
 pub fn upgrade_url() -> String {
-    format!("{}/pro#billing", web_base_url())
+    format!("{}/pro?offer=trial-app", web_base_url())
 }
 
 pub fn is_device_limit_error(e: &hbb_common::anyhow::Error) -> bool {
@@ -1768,6 +1899,12 @@ pub fn site_switched_off() {
 #[tokio::main(flavor = "current_thread")]
 async fn run_dashboard() {
     crate::site_switch::wait_while_off_async().await;
+    #[cfg(target_os = "linux")]
+    crate::server::wait_for_first_root_sync().await;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if follows_service() {
+        mirror_service_link().await;
+    }
     if !is_linked() {
         release_device_policy();
         if !follows_service() {
@@ -1782,29 +1919,36 @@ async fn run_dashboard() {
 
     refresh_dashboard_endpoints().await;
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     let mut last_wake: Option<tokio::time::Instant> = None;
     loop {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         if follows_service() {
             let local_invite = get_invite_code();
             mirror_service_link().await;
             if is_linked() {
+                #[cfg(windows)]
                 std::fs::remove_file(Config::path("InviteCode.toml")).ok();
                 break;
             }
             let wake_due = last_wake.map_or(true, |t| t.elapsed().as_secs() >= LINK_RETRY_INTERVAL_SECS);
             if wake_due && (!local_invite.is_empty() || !get_prefilled_enrollment_token().is_empty()) {
+                #[cfg(windows)]
                 let woke = if !local_invite.is_empty() {
                     crate::ipc::notify_dashboard_relink_invite(&local_invite).await.is_ok()
                 } else {
                     crate::ipc::notify_dashboard_relinked().await.is_ok()
                 };
+                #[cfg(not(windows))]
+                let woke = crate::ipc::notify_dashboard_relinked().await.is_ok();
                 if woke {
                     last_wake = Some(tokio::time::Instant::now());
                 }
             }
-            hbb_common::sleep(LINK_POLL_INTERVAL_SECS as _).await;
+            select! {
+                _ = hbb_common::sleep(LINK_POLL_INTERVAL_SECS as _) => {}
+                _ = LINK_CHANGED.notified() => {}
+            }
             continue;
         }
         let invite_code = get_invite_code();
@@ -2038,7 +2182,7 @@ async fn dashboard_ws_loop(dashboard_user_id: &str) -> ResultType<()> {
         "device_id": device_id,
         "dashboard_user_id": dashboard_user_id,
         "key_capable": !follower,
-        "key_scheme": KEY_SCHEME,
+        "key_scheme": key_scheme(),
         "device_key": device_key,
         "timezone": timezone,
         "requested_name": pending_device_name(),
@@ -2050,6 +2194,7 @@ async fn dashboard_ws_loop(dashboard_user_id: &str) -> ResultType<()> {
         "wol_enabled": wol_enabled,
         "two_fa": !Config::get_option("2fa").is_empty(),
         "desk_capable": cfg!(not(any(target_os = "android", target_os = "ios"))),
+        "session_rights_capable": cfg!(not(any(target_os = "android", target_os = "ios"))),
         "set_password": true,
         "system": last_system.clone()
     });
@@ -2058,6 +2203,7 @@ async fn dashboard_ws_loop(dashboard_user_id: &str) -> ResultType<()> {
 
     hbb_common::sleep(0.5).await;
     REGISTER_ACKED.store(false, Ordering::Relaxed);
+    REGISTER_WITH_NEW_KEY.store(false, Ordering::Relaxed);
     send_socketio_event(&mut sender, "register", &register_data).await?;
 
     let mut heartbeat_timer =
@@ -2098,6 +2244,10 @@ async fn dashboard_ws_loop(dashboard_user_id: &str) -> ResultType<()> {
                         }
                         if let Some((resp_event, resp_data)) = handle_incoming_message(&text, &mcp_tx)? {
                             send_socketio_event(&mut sender, &resp_event, &resp_data).await?;
+                        }
+                        if REGISTER_WITH_NEW_KEY.swap(false, Ordering::Relaxed) {
+                            register_data["device_key"] = serde_json::json!(get_device_key());
+                            send_socketio_event(&mut sender, "register", &register_data).await?;
                         }
                     }
                     Some(Ok(WsMessage::Close(_))) => {
@@ -2192,6 +2342,10 @@ async fn dashboard_ws_loop(dashboard_user_id: &str) -> ResultType<()> {
             }
             _ = SESSION_NOTIFY.notified() => {
                 report_session_transition(&mut sender, &device_id, &mut was_in_session).await?;
+            }
+            _ = RESTART_NOTICE.notified() => {
+                report_session_transition(&mut sender, &device_id, &mut was_in_session).await?;
+                send_socketio_event(&mut sender, "host_restarting", &serde_json::json!({ "device_id": device_id })).await?;
             }
             _ = LINK_CHANGED.notified() => {
                 if get_dashboard_user_id() != dashboard_user_id {
@@ -3221,6 +3375,11 @@ fn handle_incoming_message(
                 match event {
                     "registered" => {
                         REGISTER_ACKED.store(true, Ordering::Relaxed);
+                        #[cfg(windows)]
+                        if let Some(code) = *PREVIOUS_SERVER_EXIT.lock().unwrap() {
+                            log::info!("Reporting that the previous --server exited with code {:#x}", code);
+                            _mcp_tx.send(("app_restarted".to_string(), serde_json::json!({ "exit_code": code }))).ok();
+                        }
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         crate::local_activity::CHANGED.notify_one();
                         if let Some(data) = arr.get(1) {
@@ -3232,6 +3391,7 @@ fn handle_incoming_message(
                             }
                             if store_device_key(&data["device_key"]) {
                                 refresh_sentinel_key();
+                                REGISTER_WITH_NEW_KEY.store(true, Ordering::Relaxed);
                             }
                             if !data["account_access_only"].is_null() {
                                 let locked = data["account_access_only"].as_i64() == Some(1)
@@ -3279,6 +3439,15 @@ fn handle_incoming_message(
                         }
                     }
                     "heartbeat_ack" | "recording:ack" => {}
+                    "app_restarted_ack" => {
+                        #[cfg(windows)]
+                        PREVIOUS_SERVER_EXIT.lock().unwrap().take();
+                    }
+                    "host_restarting_ack" => {
+                        if let Some(sent) = RESTART_NOTICE_SENT.lock().unwrap().take() {
+                            sent.send(()).ok();
+                        }
+                    }
                     "error" => {
                         if let Some(data) = arr.get(1) {
                             if data["code"].as_str() == Some("unknown_account")
@@ -3369,7 +3538,7 @@ fn handle_incoming_message(
                                     if let Ok(mac_addr) = target_mac.parse() {
                                         let interfaces = default_net::get_interfaces();
                                         for iface in &interfaces {
-                                            for ipv4 in &iface.ipv4 {
+                                            for ipv4 in iface.ipv4.iter().filter(|a| crate::lan::can_send_wol_from(&a.addr)) {
                                                 log::info!("Sending WoL magic packet via {}", ipv4.addr);
                                                 allow_err!(wol::send_wol(mac_addr, None, Some(std::net::IpAddr::V4(ipv4.addr))));
                                             }
@@ -3384,7 +3553,7 @@ fn handle_incoming_message(
                     "mcp:request" => {
                         if let Some(data) = arr.get(1) {
                             let request_id = data["request_id"].as_str().unwrap_or("").to_string();
-                            if leaves_remote_commands_to_server() {
+                            if follows_service() {
                                 log::info!("Dashboard: MCP request (id={}) left to the service process", request_id);
                                 return Ok(None);
                             }
@@ -3475,6 +3644,30 @@ fn get_timezone() -> String {
 }
 
 static SESSION_END_REASON: Mutex<String> = Mutex::new(String::new());
+
+#[cfg(windows)]
+pub const WINDOWS_SESSION_CHANGED: &str = "the Windows session changed";
+#[cfg(windows)]
+const RESTART_NOTICE_WAIT: Duration = Duration::from_millis(1000);
+
+#[cfg(windows)]
+pub async fn announce_restart(reason: &str) {
+    if !REGISTER_ACKED.load(Ordering::Relaxed) {
+        return;
+    }
+    if IN_SESSION.load(Ordering::Relaxed) {
+        set_session_end_reason(reason);
+        set_in_session(false, "", "", "", "");
+    }
+    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+    *RESTART_NOTICE_SENT.lock().unwrap() = Some(sent_tx);
+    RESTART_NOTICE.notify_one();
+    let started = std::time::Instant::now();
+    match tokio::time::timeout(RESTART_NOTICE_WAIT, sent_rx).await {
+        Ok(Ok(())) => log::info!("Dashboard confirmed the restart notice in {} ms", started.elapsed().as_millis()),
+        _ => log::warn!("Dashboard did not confirm the restart notice"),
+    }
+}
 
 pub fn set_session_end_reason(reason: &str) {
     *SESSION_END_REASON.lock().unwrap() = reason.to_owned();
@@ -4229,6 +4422,13 @@ pub async fn fetch_avatar_identity(token: &str) -> Option<AvatarIdentity> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrade_link_names_the_app_and_has_one_query_value() {
+        let url = upgrade_url();
+        assert!(url.ends_with("/pro?offer=trial-app"), "{url}");
+        assert!(!url.contains('&'), "{url}");
+    }
 
     #[test]
     fn device_name_fits_the_dashboard_limit() {

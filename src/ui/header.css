@@ -109,17 +109,17 @@ button:disabled {
   opacity: 0.3;
 }
 
-.drop-history {
+.row-list {
   max-height: 220px;
   overflow-y: auto;
 }
 
-.drop-row {
+.list-row {
   padding: 6px 0;
   border-bottom: 1px solid rgba(128,128,128,0.25);
 }
 
-.drop-when {
+.list-sub {
   font-size: 0.9em;
   opacity: 0.7;
 }

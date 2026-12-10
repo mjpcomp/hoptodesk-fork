@@ -12,7 +12,9 @@ import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/desktop/widgets/refresh_wrapper.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/main.dart';
+import 'package:flutter_hbb/mobile/widgets/dashboard_devices.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
+import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/platform_channel.dart';
@@ -835,23 +837,24 @@ class OverlayDialogManager {
 
     dialog.entry = OverlayEntry(builder: (context) {
       bool innerClicked = false;
-      return Listener(
-          onPointerUp: (_) {
-            if (!innerClicked && clickMaskDismiss) {
-              close();
-            }
-            innerClicked = false;
-          },
-          child: Container(
-              color: Theme.of(context).brightness == Brightness.light
-                  ? Colors.black12
-                  : Colors.black45,
-              child: StatefulBuilder(builder: (context, setState) {
-                return Listener(
-                  onPointerUp: (_) => innerClicked = true,
-                  child: builder(setState, close, overlayState.context),
-                );
-              })));
+      return BlockSemantics(
+          child: Listener(
+              onPointerUp: (_) {
+                if (!innerClicked && clickMaskDismiss) {
+                  close();
+                }
+                innerClicked = false;
+              },
+              child: Container(
+                  color: Theme.of(context).brightness == Brightness.light
+                      ? Colors.black12
+                      : Colors.black45,
+                  child: StatefulBuilder(builder: (context, setState) {
+                    return Listener(
+                      onPointerUp: (_) => innerClicked = true,
+                      child: builder(setState, close, overlayState.context),
+                    );
+                  }))));
     });
     overlayState.insert(dialog.entry!);
     BackButtonInterceptor.add((stopDefaultButtonEvent, routeInfo) {
@@ -2096,7 +2099,7 @@ var webInitialLink = "";
   // check cold boot
   try {
     final initialLink = await getInitialLink();
-    print("initialLink: $initialLink");
+    print("initialLink received: ${initialLink?.isNotEmpty == true}");
     if (initialLink == null || initialLink.isEmpty) {
       return false;
     }
@@ -2106,8 +2109,10 @@ var webInitialLink = "";
     } else {
       return handleUriLink(uriString: initialLink);
     }
-  } catch (err) {
-    debugPrintStack(label: "$err");
+  } catch (err, stackTrace) {
+    debugPrintStack(
+        label: "Failed to get initial link (${err.runtimeType})",
+        stackTrace: stackTrace);
     return false;
   }
 }*/
@@ -2134,7 +2139,7 @@ StreamSubscription? listenUniLinks({handleByFlutter = true}) {
       print("uni listen error: uri is empty.");
     }
   }, onError: (err) {
-    print("uni links error: $err");
+    print("Failed to receive a URI link (${err.runtimeType})");
   });
   return sub;
 }
@@ -2329,6 +2334,11 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
           }
         });
       }
+    }
+    return null;
+  } else if (uri.authority == "oauth" && uri.path == "/callback") {
+    if (isMobile && finishDashboardSignIn(uri)) {
+      gFFI.peerTabModel.setCurrentTab(PeerTabIndex.ab.index);
     }
     return null;
   } else if (uri.authority == "password") {

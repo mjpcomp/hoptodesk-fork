@@ -58,7 +58,9 @@ impl InvokeUiCM for CmUiHandler {
                 client.secured,
                 client.guest_timeout as i32,
                 client.guest_auto_accept,
-                client.countdown_by_policy
+                client.countdown_by_policy,
+                client.rights_locked.join(","),
+                crate::common::plain_ui_text(&client.technician, 64)
             ),
         );
     }

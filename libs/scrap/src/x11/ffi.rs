@@ -12,6 +12,8 @@ extern "C" {
 
     pub fn xcb_connection_has_error(c: *mut xcb_connection_t) -> i32;
 
+    pub fn xcb_get_file_descriptor(c: *mut xcb_connection_t) -> i32;
+
     pub fn xcb_get_setup(c: *mut xcb_connection_t) -> *const xcb_setup_t;
 
     pub fn xcb_setup_roots_iterator(r: *const xcb_setup_t) -> xcb_screen_iterator_t;

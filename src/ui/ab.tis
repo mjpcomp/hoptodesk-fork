@@ -505,6 +505,7 @@ class SessionList: Reactor.Component {
             createNewConnect(id, "terminal");
         } else if (action == "wol") {
             handler.send_wol(id);
+            showWakeResult(40);
         } else if (action == "remove") {
             if (this.type == "ab") {
                 for (var i = 0; i < ab.peers.length; ++i) {
@@ -604,8 +605,24 @@ class SessionList: Reactor.Component {
     }
 }
 
+function showWakeResult(tries, whenOnline = null) {
+    var tip = handler.wake_result();
+    if (tip) {
+        if (tip == "wol_already_online_tip" && whenOnline) {
+            whenOnline();
+            return;
+        }
+        var ok = tip == "wol_sent_tip" || tip == "wol_already_online_tip";
+        msgbox(ok ? "custom-nocancel" : "custom-error", translate("WOL"), translate(tip));
+        return;
+    }
+    if (tries > 0) self.timer(500ms, function() { showWakeResult(tries - 1, whenOnline); });
+}
+
 function getSessionsType() {
-    return handler.get_local_option("show-sessions-type");
+    var type = handler.get_local_option("show-sessions-type");
+    if (type == "dash" && !handler.dashboard_devices_tab_shown()) return "";
+    return type;
 }
 
 class Favorites: Reactor.Component {
@@ -626,12 +643,14 @@ class MultipleSessions: Reactor.Component {
                         <span class={!type ? 'active' : 'inactive'}>{translate('Recent Sessions')}</span>
                         <span #fav class={type == "fav" ? 'active' : 'inactive'}>{translate('Favorites')}</span>
                         <span #lan class={type == "lan" ? 'active' : 'inactive'}>{translate('Discovered')}</span>
+                        {handler.dashboard_devices_tab_shown() && <span #dash class={type == "dash" ? 'active' : 'inactive'}>{translate('Dashboard Devices')}</span>}
                     </div>
                     <SearchBar type={type} />
                 </div>
                 {!this.hidden &&
                 ((type == "fav" && <Favorites />) ||
                 (type == "lan" && <LanPeers />) ||
+                (type == "dash" && <DashboardDevices />) ||
                 (type == "ab" && <AddressBook />) ||
                 <SessionList sessions={handler.get_recent_sessions()} />)}
             </div>;
@@ -703,6 +722,189 @@ class LanPeers: Reactor.Component {
             sessions = JSON.parse(handler.get_lan_peers());
         } catch (_) {}
         return <SessionList sessions={sessions} type="lan" />;
+    }
+}
+
+var dashboardCollapsed = {};
+var dashboardWatching = false;
+
+function dashboardDevicesState() {
+    try {
+        return JSON.parse(handler.dashboard_devices_state());
+    } catch (_) {
+        return {};
+    }
+}
+
+function dashboardDeviceOffline(id) {
+    for (var d in (dashboardDevicesState().devices || [])) {
+        if (d.id == id) return !d.online;
+    }
+    return false;
+}
+
+function watchDashboardDevices() {
+    if (dashboardWatching) return;
+    dashboardWatching = true;
+    self.timer(1s, function() {
+        dashboardWatching = false;
+        if (getSessionsType() != "dash") return;
+        var p = (app || {}).multipleSessions;
+        if (p && !popupMenuOpen()) p.update();
+        else watchDashboardDevices();
+    });
+}
+
+function dashboardPlatform(os) {
+    os = (os || "").toLowerCase();
+    if (os.indexOf("mac") == 0 || os.indexOf("darwin") == 0) return "mac os";
+    if (os.indexOf("linux") == 0) return "linux";
+    if (os.indexOf("android") == 0) return "android";
+    return "windows";
+}
+
+class DashboardDevices: Reactor.Component {
+    function render() {
+        var state = dashboardDevicesState();
+        if (state.signed_in && !state.loaded && !state.busy && !state.error) {
+            handler.dashboard_devices_refresh();
+            state.busy = true;
+        }
+        if (state.busy || state.pending) watchDashboardDevices();
+        var error = state.error ? <div .dashboard-error>{translate(state.error)}</div> : "";
+        if (!state.signed_in) return this.renderSignedOut(state, error);
+        return <div .dashboard-devices>
+            <div .dashboard-account>
+                <span .dashboard-email .ellipsis>{state.email}</span>
+                {state.busy ? <span .dashboard-busy>{translate("Loading...")}</span> : <span .link #dashboard-refresh>{translate("Refresh")}</span>}
+                <span .link #dashboard-sign-out>{translate("Logout")}</span>
+            </div>
+            {error}
+            {this.renderGroups(state)}
+        </div>;
+    }
+
+    function renderSignedOut(state, error) {
+        if (state.pending) {
+            return <div .dashboard-signed-out>
+                <div>{translate("dashboard_finish_sign_in_tip")}</div>
+                <div .dashboard-actions><button .button .outline #dashboard-cancel>{translate("Cancel")}</button></div>
+            </div>;
+        }
+        return <div .dashboard-signed-out>
+            <div>{translate("dashboard_devices_tip")}</div>
+            {error}
+            <div .dashboard-actions>
+                <button .button #dashboard-sign-in disabled={state.busy}>{translate("Login")}</button>
+                {state.sign_up_url && <button .button .outline #dashboard-sign-up>{translate("Create a free dashboard")}</button>}
+            </div>
+        </div>;
+    }
+
+    function renderGroups(state) {
+        var pattern = searchPatterns["dash"] || "";
+        var groups = {};
+        var names = [];
+        for (var d in (state.devices || [])) {
+            var label = (d.name || d.computer_name || "").toLowerCase();
+            if (pattern && label.indexOf(pattern) < 0 && d.id.indexOf(pattern.replace(/ /g, "")) < 0) continue;
+            var g = d.group || "";
+            if (!groups[g]) {
+                groups[g] = [];
+                names.push(g);
+            }
+            groups[g].push(d);
+        }
+        if (names.length == 0) {
+            if (state.busy || !state.loaded) return "";
+            return <div .dashboard-signed-out><div>{translate(pattern ? "No results" : "dashboard_no_devices_tip")}</div></div>;
+        }
+        names.sort(function(a, b) {
+            if (!a) return 1;
+            if (!b) return -1;
+            return a.toLowerCase() < b.toLowerCase() ? -1 : 1;
+        });
+        var me = this;
+        return <div .dashboard-groups>
+            {names.map(function(g) { return me.renderGroup(g, groups[g], pattern); })}
+        </div>;
+    }
+
+    function renderGroup(name, devices, pattern) {
+        var open = pattern || !dashboardCollapsed[name];
+        var me = this;
+        return <div .dashboard-group>
+            <div .dashboard-group-head group={name}>
+                <span .dashboard-caret>{open ? "-" : "+"}</span>
+                <span .ellipsis>{name || translate("No group")}</span>
+                <span .dashboard-count>{devices.length}</span>
+            </div>
+            {open && devices.map(function(d) { return me.renderDevice(d); })}
+        </div>;
+    }
+
+    function renderDevice(d) {
+        var title = d.name || d.computer_name || formatId(d.id);
+        return <div .remote-session-list .dashboard-device id={d.id} title={"ID: " + formatId(d.id)} style="background: color(bottombox); border-radius: 15px; height: 60px !important;">
+            <div .platform>{platformSvg(dashboardPlatform(d.os), "white")}</div>
+            <div .name>
+                <div>
+                    <div .ellipsis>{title}</div>
+                    <div .username .ellipsis>{formatId(d.id)}</div>
+                </div>
+            </div>
+            <div class={d.online ? "dashboard-dot online" : "dashboard-dot"} />
+        </div>;
+    }
+
+    event click $(button#dashboard-sign-in) {
+        handler.dashboard_devices_clear_error();
+        handler.dashboard_devices_sign_in();
+        this.update();
+        watchDashboardDevices();
+    }
+
+    event click $(button#dashboard-sign-up) {
+        handler.open_url(dashboardDevicesState().sign_up_url || "");
+    }
+
+    event click $(button#dashboard-cancel) {
+        handler.dashboard_devices_cancel_sign_in();
+        this.update();
+    }
+
+    event click $(span#dashboard-refresh) {
+        handler.dashboard_devices_clear_error();
+        handler.dashboard_devices_refresh();
+        this.update();
+    }
+
+    event click $(span#dashboard-sign-out) {
+        handler.dashboard_devices_sign_out();
+        this.update();
+        app.multipleSessions.update();
+    }
+
+    event click $(div.dashboard-group-head) (_, el) {
+        var name = el.attributes["group"] || "";
+        dashboardCollapsed[name] = !dashboardCollapsed[name];
+        this.update();
+    }
+
+    event dblclick $(div.dashboard-device) (_, el) {
+        var me = this;
+        var id = el.id;
+        var connect = function() {
+            handler.dashboard_devices_connect(id);
+            me.update();
+            watchDashboardDevices();
+        };
+        if (dashboardDeviceOffline(id)) {
+            handler.send_wol(id);
+            showWakeResult(40, connect);
+            return;
+        }
+        connect();
     }
 }
 

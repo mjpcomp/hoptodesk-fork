@@ -43,15 +43,6 @@ static GRAB_EVER_CAPTURED: std::sync::atomic::AtomicBool =
 static SESSION_WANTS_KEYS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-// Polled every 100ms: how many polls ago the foreground was last ours.
-#[allow(dead_code)]
-static FOREGROUND_OURS_POLLS_AGO: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(u64::MAX);
-
-#[allow(dead_code)]
-static POINTER_OVER_OURS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 #[allow(dead_code)]
 pub fn grab_has_captured() -> bool {
     GRAB_EVER_CAPTURED.load(std::sync::atomic::Ordering::SeqCst)
@@ -123,9 +114,7 @@ pub mod client {
             }
             GrabState::Wait => {
                 #[cfg(target_os = "windows")]
-                if crate::platform::windows::is_foreground_window_ours()
-                    || crate::platform::windows::is_pointer_over_our_window()
-                {
+                if crate::platform::windows::is_foreground_window_ours() {
                     return;
                 }
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -417,8 +406,7 @@ impl TextPackets {
 #[cfg(target_os = "windows")]
 fn session_window_captures_keys() -> bool {
     SESSION_WANTS_KEYS.load(Ordering::Relaxed)
-        && (POINTER_OVER_OURS.load(Ordering::Relaxed)
-            || FOREGROUND_OURS_POLLS_AGO.load(Ordering::Relaxed) <= 5)
+        && crate::platform::windows::is_foreground_window_ours()
 }
 
 #[cfg(target_os = "windows")]
@@ -446,22 +434,8 @@ pub fn start_grab_loop() {
     }
     std::env::set_var("KEYBOARD_ONLY", "y");
     #[cfg(target_os = "windows")]
-    std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let another_instance_in_front = crate::platform::windows::is_foreground_another_instance();
-        if crate::platform::windows::is_foreground_window_ours() {
-            FOREGROUND_OURS_POLLS_AGO.store(0, Ordering::Relaxed);
-        } else if another_instance_in_front {
-            FOREGROUND_OURS_POLLS_AGO.store(u64::MAX, Ordering::Relaxed);
-        } else {
-            let prev = FOREGROUND_OURS_POLLS_AGO.load(Ordering::Relaxed);
-            FOREGROUND_OURS_POLLS_AGO.store(prev.saturating_add(1), Ordering::Relaxed);
-        }
-        POINTER_OVER_OURS.store(
-            crate::platform::windows::is_pointer_over_our_window() && !another_instance_in_front,
-            Ordering::Relaxed,
-        );
-        release_keys_held_after_capture_ended();
+    std::thread::spawn(|| {
+        crate::platform::windows::watch_foreground(release_keys_held_after_capture_ended);
     });
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     std::thread::spawn(move || {
@@ -496,11 +470,6 @@ pub fn start_grab_loop() {
             let _scan_code = event.position_code;
             let _code = event.platform_code as KeyCode;
 
-            // Foreground ownership is polled on its own thread; reading it
-            // here is a plain atomic load rather than a Win32 call per event.
-            // The session window's focus flaps several times a second, and keys
-            // landing in a gap leak to the local machine. Keep capturing for a
-            // short grace period after the foreground was last ours.
             #[cfg(target_os = "windows")]
             let want_keys = session_window_captures_keys();
             #[cfg(not(target_os = "windows"))]
@@ -745,6 +714,9 @@ pub fn release_remote_keys_quietly() {
 fn release_keys(keyboard_mode: &str, kvm: bool) {
     // todo!: client quit suddenly, how to release keys?
     let to_release = std::mem::take(&mut *TO_RELEASE.lock().unwrap());
+    if !kvm {
+        mask_lone_win_release(&to_release);
+    }
     for (key, mut event) in to_release.into_iter() {
         event.event_type = EventType::KeyRelease(key);
         if kvm {
@@ -760,6 +732,54 @@ fn release_keys(keyboard_mode: &str, kvm: bool) {
             event.event_type = EventType::KeyRelease(key);
             client::process_event(keyboard_mode, &event, None);
         }
+    }
+}
+
+fn current_session_swaps_modifiers() -> bool {
+    #[cfg(not(feature = "flutter"))]
+    if let Some(session) = CUR_SESSION.lock().unwrap().as_ref() {
+        return session.should_swap_modifiers();
+    }
+    #[cfg(feature = "flutter")]
+    if let Some(session) = SESSIONS
+        .read()
+        .unwrap()
+        .get(&*CUR_SESSION_ID.read().unwrap())
+    {
+        return session.should_swap_modifiers();
+    }
+    false
+}
+
+fn mask_lone_win_release(to_release: &HashMap<Key, Event>) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if client::ANNOTATION_KEY_PAUSE.load(Ordering::SeqCst)
+        || client::DIALOG_KEY_PAUSE.load(Ordering::SeqCst)
+    {
+        return;
+    }
+    if get_peer_platform() != "Windows" {
+        return;
+    }
+    let (peer_win_keys, peer_ctrl, peer_win) = if current_session_swaps_modifiers() {
+        ([Key::ControlLeft, Key::ControlRight], ControlKey::Meta, ControlKey::Control)
+    } else {
+        ([Key::MetaLeft, Key::MetaRight], ControlKey::Control, ControlKey::Meta)
+    };
+    if !peer_win_keys.iter().any(|key| to_release.contains_key(key))
+        || to_release
+            .keys()
+            .any(|key| is_modifier(key) && !peer_win_keys.contains(key))
+    {
+        return;
+    }
+    for down in [true, false] {
+        let mut key_event = KeyEvent::new();
+        key_event.set_control_key(peer_ctrl);
+        key_event.modifiers.push(peer_win.into());
+        key_event.down = down;
+        key_event.mode = KeyboardMode::Legacy.into();
+        send_key_event(&key_event);
     }
 }
 
@@ -989,24 +1009,52 @@ fn local_shortcut_name(key: Key) -> Option<&'static str> {
     }
 }
 
-fn is_local_shortcut_chord() -> bool {
+fn is_local_shortcut_chord(shift: bool) -> bool {
     let keys = MODIFIERS_STATE.lock().unwrap();
     let pressed = |k: Key| keys.get(&k).copied().unwrap_or(false);
     let alt = pressed(Key::Alt) || (cfg!(target_os = "macos") && pressed(Key::AltGr));
     (pressed(Key::ControlLeft) || pressed(Key::ControlRight))
         && alt
-        && (pressed(Key::ShiftLeft) || pressed(Key::ShiftRight))
+        && (pressed(Key::ShiftLeft) || pressed(Key::ShiftRight)) == shift
         && !pressed(Key::MetaLeft)
         && !pressed(Key::MetaRight)
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios", feature = "flutter")))]
+fn take_ctrl_alt_end(event: &Event) -> bool {
+    if event.event_type != EventType::KeyPress(Key::End) {
+        return false;
+    }
+    if SWALLOWED_SHORTCUT_KEYS.lock().unwrap().contains(&Key::End) {
+        return true;
+    }
+    if !is_local_shortcut_chord(false) {
+        return false;
+    }
+    let peer_takes_it = CUR_SESSION
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map_or(false, |session| session.peer_takes_ctrl_alt_del());
+    if !peer_takes_it {
+        return false;
+    }
+    SWALLOWED_SHORTCUT_KEYS.lock().unwrap().insert(Key::End);
+    client::ctrl_alt_del();
+    true
+}
+
 fn handle_local_shortcut(event: &Event) -> bool {
+    #[cfg(not(any(target_os = "android", target_os = "ios", feature = "flutter")))]
+    if take_ctrl_alt_end(event) {
+        return true;
+    }
     match event.event_type {
         EventType::KeyPress(key) => {
             let Some(name) = local_shortcut_name(key) else {
                 return false;
             };
-            if !is_local_shortcut_chord() {
+            if !is_local_shortcut_chord(true) {
                 return false;
             }
             SWALLOWED_SHORTCUT_KEYS.lock().unwrap().insert(key);

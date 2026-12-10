@@ -104,8 +104,17 @@ pub fn is_kde_session() -> bool {
 
 #[inline]
 pub fn is_gdm_user(username: &str) -> bool {
-    username == "gdm" || username == "sddm"
-    // || username == "lightgdm"
+    username == "gdm" || username == "sddm" || is_gdm_greeter_user(username)
+}
+
+fn is_gdm_greeter_user(username: &str) -> bool {
+    match username.strip_prefix("gdm-greeter") {
+        Some("") => true,
+        Some(seat) => seat
+            .strip_prefix('-')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+        None => false,
+    }
 }
 
 #[inline]
@@ -267,6 +276,12 @@ pub fn is_active(sid: &str) -> bool {
 }
 
 pub fn is_active_and_seat0(sid: &str) -> bool {
+    if !sid.is_empty() && sid.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        if let Ok(state) = std::fs::read_to_string(format!("/run/systemd/sessions/{sid}")) {
+            return state.lines().any(|l| l == "STATE=active")
+                && state.lines().any(|l| l == "SEAT=seat0");
+        }
+    }
     if let Ok(output) = run_loginctl(Some(vec!["show-session", sid])) {
         String::from_utf8_lossy(&output.stdout).contains("State=active")
             && String::from_utf8_lossy(&output.stdout).contains("Seat=seat0")
@@ -482,6 +497,16 @@ fn collect_wayland_displays(conn: &Connection) -> ResultType<Vec<WaylandDisplayI
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_gdm_user() {
+        for name in ["gdm", "sddm", "gdm-greeter", "gdm-greeter-2", "gdm-greeter-14"] {
+            assert!(is_gdm_user(name), "{name}");
+        }
+        for name in ["", "tester", "gdm-greeter-", "gdm-greeter-x", "gdm-greeterx", "gdm2", "root"] {
+            assert!(!is_gdm_user(name), "{name}");
+        }
+    }
 
     #[test]
     fn test_run_cmds_trim_newline() {

@@ -101,6 +101,8 @@ pub mod display_service;
 pub mod portable_service;
 #[cfg(windows)]
 pub mod session_agent;
+pub mod session_people;
+pub mod session_rights;
 #[cfg(any(windows, target_os = "macos", target_os = "linux", target_os = "freebsd"))]
 pub mod printer_service;
 mod service;
@@ -206,6 +208,7 @@ pub async fn accept(listener: TcpListener, server: ServerPtr, secure: bool, dire
             secure,
             direct,
             false,
+            None,
         )
         .await?;
     }
@@ -376,6 +379,7 @@ pub async fn create_tcp_connection(
     secure: bool,
     direct: bool,
     relayed: bool,
+    lane_dial: Option<SocketAddr>,
 ) -> ResultType<()> {
     log::info!("Creating tcp connection from addr: {:?}", addr);
     let mut stream = stream;
@@ -469,9 +473,10 @@ pub async fn create_tcp_connection(
             .spawn()
             .ok();
         log::info!("wake up macos");
+        crate::platform::keep_running_when_swap_runs_out();
     }
     crate::rendezvous_mediator::note_relay_handshake_success();
-    Connection::start(addr, stream, id, Arc::downgrade(&server), security_numbers, relayed).await;
+    Connection::start(addr, stream, id, Arc::downgrade(&server), security_numbers, relayed, lane_dial).await;
     Ok(())
 }
 
@@ -551,6 +556,9 @@ impl Server {
         }
         self.connections.remove(&conn.id());
         *CONN_COUNT.lock().unwrap() = self.connections.len();
+        if self.connections.is_empty() {
+            video_service::forget_told_displays();
+        }
         #[cfg(target_os = "macos")]
         self.update_enable_retina();
     }
@@ -786,6 +794,8 @@ pub async fn start_server(is_server: bool, no_server: bool) {
             }
         }
         crate::common::set_server_running(true);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        crate::dashboard::take_over_link();
         if !cfg!(windows) || crate::is_server() {
             std::thread::spawn(move || {
                 if let Err(err) = crate::ipc::start("") {
@@ -905,15 +915,46 @@ pub async fn start_ipc_url_server() {
     }
 }
 
+#[cfg(target_os = "linux")]
+static FIRST_ROOT_SYNC_DONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+const FIRST_ROOT_SYNC_WAIT_STEPS: u32 = 150;
+
+#[cfg(target_os = "linux")]
+fn mark_first_root_sync_done() {
+    FIRST_ROOT_SYNC_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(target_os = "linux")]
+pub async fn wait_for_first_root_sync() {
+    if !crate::is_server() || crate::platform::is_root() || !crate::platform::is_installed() {
+        return;
+    }
+    for _ in 0..FIRST_ROOT_SYNC_WAIT_STEPS {
+        if FIRST_ROOT_SYNC_DONE.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        hbb_common::sleep(0.1).await;
+    }
+    log::warn!("Dashboard: the service's settings did not arrive, linking with this user's own");
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd"))]
 async fn sync_and_watch_config_dir() {
     use hbb_common::config::Config2;
-    if crate::platform::is_root() {
+    let pushes_only = cfg!(target_os = "linux") && crate::platform::is_root();
+    if crate::platform::is_root() && !pushes_only {
         return;
+    }
+    #[cfg(target_os = "linux")]
+    if pushes_only {
+        mark_first_root_sync_done();
     }
 
     let mut cfg0 = (Config::get(), Config2::get());
-    let mut synced = false;
+    let mut synced = pushes_only;
     let tries = if crate::is_server() { 30 } else { 3 };
     log::debug!("#tries of ipc service connection: {}", tries);
     use hbb_common::sleep;
@@ -951,6 +992,12 @@ async fn sync_and_watch_config_dir() {
                         };
                     }
                 }
+                #[cfg(target_os = "linux")]
+                if !synced {
+                    continue;
+                }
+                #[cfg(target_os = "linux")]
+                mark_first_root_sync_done();
 
                 loop {
                     sleep(CONFIG_SYNC_INTERVAL_SECS).await;
@@ -984,6 +1031,8 @@ async fn sync_and_watch_config_dir() {
         }
     }
     log::warn!("skipped config sync");
+    #[cfg(target_os = "linux")]
+    mark_first_root_sync_done();
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

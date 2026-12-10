@@ -39,7 +39,7 @@ late List<String> kBootArgs;
 Future<void> main(List<String> args) async {
   earlyAssert();
   WidgetsFlutterBinding.ensureInitialized();
-  debugPrint("launch args: $args");
+  debugPrint("launch with ${args.length} args");
   kBootArgs = List.from(args);
 
   if (!isDesktop) {
@@ -179,20 +179,25 @@ void runMobileApp() async {
     initialUri = await getInitialUri();
   } catch (_) {}
   runApp(App());
+  final connectOnStartId = bind.mainGetLocalOption(key: kOptionConnectOnStart);
   if (initialUri != null) {
     final uri = initialUri;
     Future.delayed(const Duration(milliseconds: 800), () {
-      _handleUriWhenAppReady(uri, 100);
+      _runWhenAppReady(() => handleUriLink(uri: uri), 100);
+    });
+  } else if (connectOnStartId.isNotEmpty) {
+    Future.delayed(const Duration(milliseconds: 800), () {
+      _runWhenAppReady(() => connect(Get.context!, connectOnStartId), 100);
     });
   }
 }
 
-void _handleUriWhenAppReady(Uri uri, int triesLeft) {
+void _runWhenAppReady(void Function() action, int triesLeft) {
   if (Get.context != null) {
-    handleUriLink(uri: uri);
+    action();
   } else if (triesLeft > 0) {
     Future.delayed(const Duration(milliseconds: 200), () {
-      _handleUriWhenAppReady(uri, triesLeft - 1);
+      _runWhenAppReady(action, triesLeft - 1);
     });
   }
 }

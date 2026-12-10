@@ -586,6 +586,7 @@ pub async fn update_get_sync_displays_on_login() -> ResultType<(Vec<DisplayInfo>
     Ok((sync_displays, primary_display_idx))
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(super) fn primary_of(displays: &[DisplayInfo]) -> usize {
     displays
         .iter()
@@ -593,6 +594,7 @@ pub(super) fn primary_of(displays: &[DisplayInfo]) -> usize {
         .unwrap_or(0)
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(super) fn existing_displays(requested: &[usize], display_count: usize) -> Vec<usize> {
     requested
         .iter()

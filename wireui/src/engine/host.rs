@@ -1223,9 +1223,14 @@ impl NativeObj for ElementNative {
                     .into_iter()
                     .filter(|k| e.doc.arena.get(*k).map_or(false, |n| n.tag == "tr"))
                     .collect();
-                for tr in trs {
-                    if let Some(n) = e.doc.arena.get_mut(tr) {
+                for tr in &trs {
+                    if let Some(n) = e.doc.arena.get_mut(*tr) {
                         n.states.current = false;
+                    }
+                }
+                for slot in [&SELECT_CURSOR, &SELECT_ANCHOR] {
+                    if slot.with(|c| c.get()).map_or(false, |k| trs.contains(&k)) {
+                        slot.with(|c| c.set(None));
                     }
                 }
                 Some(Ok(SV::Undefined))
@@ -3042,24 +3047,199 @@ thread_local! {
         const { std::cell::Cell::new((false, false, false, false)) };
     static SELECT_ANCHOR: std::cell::Cell<Option<NodeKey>> = const { std::cell::Cell::new(None) };
     static SELECT_CURSOR: std::cell::Cell<Option<NodeKey>> = const { std::cell::Cell::new(None) };
+    static LAST_GRID: std::cell::RefCell<Option<(NodeKey, Option<String>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridKey {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Open,
+    Parent,
+}
+
+fn text_field_has_focus(e: &Engine) -> bool {
+    focused_element(e)
+        .and_then(|f| e.doc.arena.get(f))
+        .map_or(false, is_text_editable)
+}
+
+fn grid_rows(doc: &Document, tbody: NodeKey) -> Vec<NodeKey> {
+    doc.arena
+        .get(tbody)
+        .map(|n| {
+            n.children
+                .iter()
+                .copied()
+                .filter(|&r| doc.arena.get(r).map_or(false, |x| x.tag == "tr"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn is_grid_body(doc: &Document, tbody: NodeKey) -> bool {
+    let Some(n) = doc.arena.get(tbody) else {
+        return false;
+    };
+    n.tag == "tbody"
+        && n.parent
+            .and_then(|p| doc.arena.get(p))
+            .map_or(false, |t| t.tag == "table" && t.has_class("has_current"))
+        && node_in_subtree(doc, doc.root, tbody)
+}
+
+fn cursor_in_body(doc: &Document) -> Option<(NodeKey, NodeKey)> {
+    let cursor = SELECT_CURSOR.with(|c| c.get())?;
+    let tbody = doc.arena.get(cursor)?.parent?;
+    if doc.arena.get(tbody)?.tag != "tbody" || !node_in_subtree(doc, doc.root, tbody) {
+        return None;
+    }
+    doc.arena.get(tbody)?.children.contains(&cursor).then_some((tbody, cursor))
+}
+
+fn table_body(doc: &Document, table: NodeKey) -> Option<NodeKey> {
+    doc.arena
+        .get(table)?
+        .children
+        .iter()
+        .copied()
+        .find(|&c| doc.arena.get(c).map_or(false, |x| x.tag == "tbody"))
+}
+
+fn remember_grid(doc: &Document, tbody: NodeKey) {
+    let Some(table) = doc.arena.get(tbody).and_then(|n| n.parent) else {
+        return;
+    };
+    let id = doc.arena.get(table).and_then(|t| t.attr("id")).map(String::from);
+    LAST_GRID.with(|c| *c.borrow_mut() = Some((table, id)));
+}
+
+fn last_grid_body(doc: &Document) -> Option<NodeKey> {
+    let (table, id) = LAST_GRID.with(|c| c.borrow().clone())?;
+    let alive = doc.arena.get(table).map_or(false, |n| n.tag == "table")
+        && node_in_subtree(doc, doc.root, table);
+    let table = if alive {
+        table
+    } else {
+        let id = id?;
+        doc.descendants(doc.root).into_iter().find(|&k| {
+            doc.arena
+                .get(k)
+                .map_or(false, |n| n.tag == "table" && n.attr("id") == Some(id.as_str()))
+        })?
+    };
+    table_body(doc, table).filter(|&b| is_grid_body(doc, b))
+}
+
+fn hovered_grid_body(e: &Engine) -> Option<NodeKey> {
+    for &k in &e.hover_chain {
+        let Some(n) = e.doc.arena.get(k) else {
+            continue;
+        };
+        let body = match n.tag.as_str() {
+            "tbody" => Some(k),
+            "table" => table_body(&e.doc, k),
+            _ => None,
+        };
+        if let Some(b) = body {
+            return is_grid_body(&e.doc, b).then_some(b);
+        }
+    }
+    None
+}
+
+fn keyboard_grid(e: &Engine) -> Option<(NodeKey, Option<NodeKey>)> {
+    if let Some((tbody, cursor)) = cursor_in_body(&e.doc) {
+        return Some((tbody, Some(cursor)));
+    }
+    let tbody = hovered_grid_body(e).or_else(|| last_grid_body(&e.doc))?;
+    let current = grid_rows(&e.doc, tbody)
+        .into_iter()
+        .find(|&r| e.doc.arena.get(r).map_or(false, |n| n.states.current));
+    Some((tbody, current))
+}
+
+fn grid_page_rows(e: &Engine, tbody: NodeKey, rows: &[NodeKey]) -> usize {
+    let body_h = e.last_rects.get(&tbody).map_or(0.0, |r| r.3);
+    let row_h = rows
+        .iter()
+        .filter_map(|r| e.last_rects.get(r))
+        .map(|r| r.3)
+        .find(|h| *h > 0.0)
+        .unwrap_or(0.0);
+    if body_h <= 0.0 || row_h <= 0.0 {
+        return 10;
+    }
+    ((body_h / row_h).floor() as usize).saturating_sub(1).max(1)
+}
+
+pub fn grid_key_target(engine: &EngineRef, key: GridKey) -> Option<NodeKey> {
+    let e = engine.try_borrow().ok()?;
+    if text_field_has_focus(&e) {
+        return None;
+    }
+    let (tbody, at) = keyboard_grid(&e)?;
+    if !matches!(key, GridKey::Up | GridKey::Down) && !is_grid_body(&e.doc, tbody) {
+        return None;
+    }
+    if crate::engine::dialog::active(&e).map_or(false, |d| !node_in_subtree(&e.doc, d, tbody)) {
+        return None;
+    }
+    let rows = grid_rows(&e.doc, tbody);
+    if rows.is_empty() {
+        return None;
+    }
+    let idx = at.and_then(|r| rows.iter().position(|&x| x == r));
+    let last = rows.len() - 1;
+    let next = match (key, idx) {
+        (GridKey::Open, _) => {
+            let row = at?;
+            return e.doc.arena.get(row)?.states.current.then_some(row);
+        }
+        (GridKey::Parent, _) => {
+            return rows
+                .iter()
+                .copied()
+                .find(|&r| row_name(&e.doc, r).trim() == "..");
+        }
+        (GridKey::Home, _) => 0,
+        (GridKey::End, _) => last,
+        (_, None) => 0,
+        (GridKey::Down, Some(i)) => (i + 1).min(last),
+        (GridKey::Up, Some(i)) => i.saturating_sub(1),
+        (GridKey::PageDown, Some(i)) => (i + grid_page_rows(&e, tbody, &rows)).min(last),
+        (GridKey::PageUp, Some(i)) => i.saturating_sub(grid_page_rows(&e, tbody, &rows)),
+    };
+    if idx == Some(next) {
+        return None;
+    }
+    rows.get(next).copied()
+}
+
+pub fn grid_key(interp: &mut Interp, engine: &EngineRef, key: GridKey) -> bool {
+    let Some(row) = grid_key_target(engine, key) else {
+        return false;
+    };
+    let event = if matches!(key, GridKey::Open | GridKey::Parent) {
+        "dblclick"
+    } else {
+        "click"
+    };
+    dispatch_dom_event(interp, engine, event, row).ok();
+    if event == "click" {
+        scroll_into_view(engine, row);
+    }
+    drain_events(interp, engine);
+    true
 }
 
 pub fn grid_arrow_target(engine: &EngineRef, down: bool) -> Option<NodeKey> {
-    let e = engine.try_borrow().ok()?;
-    if let Some(f) = focused_element(&e) {
-        if e.doc.arena.get(f).map_or(false, is_text_editable) {
-            return None;
-        }
-    }
-    let cursor = SELECT_CURSOR.with(|c| c.get())?;
-    let tbody = e.doc.arena.get(cursor).and_then(|n| n.parent)?;
-    let rows = match e.doc.arena.get(tbody) {
-        Some(n) if n.tag == "tbody" => n.children.clone(),
-        _ => return None,
-    };
-    let at = rows.iter().position(|&r| r == cursor)?;
-    let next = if down { at.checked_add(1)? } else { at.checked_sub(1)? };
-    rows.get(next).copied()
+    grid_key_target(engine, if down { GridKey::Down } else { GridKey::Up })
 }
 pub fn set_key_mods(m: (bool, bool, bool, bool)) {
     SELECT_KEY_MODS.with(|c| c.set(m));
@@ -3132,17 +3312,8 @@ pub fn grid_typeahead_target_at(engine: &EngineRef, ch: char, now_ms: f64) -> Op
             return None;
         }
     }
-    let cursor = SELECT_CURSOR.with(|c| c.get())?;
-    let tbody = e.doc.arena.get(cursor).and_then(|n| n.parent)?;
-    let rows: Vec<NodeKey> = match e.doc.arena.get(tbody) {
-        Some(n) if n.tag == "tbody" => n
-            .children
-            .iter()
-            .copied()
-            .filter(|&r| e.doc.arena.get(r).map_or(false, |x| x.tag == "tr"))
-            .collect(),
-        _ => return None,
-    };
+    let (tbody, cursor) = keyboard_grid(&e)?;
+    let rows = grid_rows(&e.doc, tbody);
     if rows.is_empty() {
         return None;
     }
@@ -3161,7 +3332,9 @@ pub fn grid_typeahead_target_at(engine: &EngineRef, ch: char, now_ms: f64) -> Op
     if prefix == " " {
         return None;
     }
-    let at = rows.iter().position(|&r| r == cursor).unwrap_or(0);
+    let at = cursor
+        .and_then(|c| rows.iter().position(|&r| r == c))
+        .unwrap_or(0);
     let start = if cycle { at + 1 } else { at };
     for n in 0..rows.len() {
         let row = rows[(start + n) % rows.len()];
@@ -4481,6 +4654,7 @@ pub fn dispatch_dom_event_with(
                         SELECT_ANCHOR.with(|c| c.set(Some(tr)));
                     }
                     SELECT_CURSOR.with(|c| c.set(Some(tr)));
+                    remember_grid(&e.doc, tbody);
                 }
                 let handler_name = if event_name == "dblclick" {
                     "onRowDoubleClick"

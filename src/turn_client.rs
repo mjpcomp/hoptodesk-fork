@@ -486,6 +486,11 @@ async fn establish_over_relay(
     }
     match turn_client.wait_new_connection().await {
         Ok(stream) => {
+            if let Some(source) = turn_client.client.take_connection_receiver().await {
+                if crate::lanes::built_in() {
+                    crate::lanes::keep_viewer_source(turn_client.local_addr, source);
+                }
+            }
             sender
                 .send(WsMessage::Text(
                     rendezvous_messages::RelayReady::new(peer_id).to_json(),

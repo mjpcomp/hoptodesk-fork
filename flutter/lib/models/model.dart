@@ -1549,6 +1549,15 @@ class ViewStyle {
   }
 }
 
+class _CanvasPlacement {
+  final double x;
+  final double y;
+  final double scale;
+  final Size size;
+  final ViewStyle viewStyle;
+  _CanvasPlacement(this.x, this.y, this.scale, this.size, this.viewStyle);
+}
+
 class CanvasModel with ChangeNotifier {
   // image offset of canvas
   double _x = 0;
@@ -1572,10 +1581,11 @@ class CanvasModel with ChangeNotifier {
   ScrollStyle _scrollStyle = ScrollStyle.scrollauto;
   ViewStyle _lastViewStyle = ViewStyle.defaultViewStyle();
 
-  Timer? _timerMobileFocusCanvasCursor;
-  Timer? _timerMobileRestoreCanvasOffset;
-  Offset? _offsetBeforeMobileSoftKeyboard;
-  double? _scaleBeforeMobileSoftKeyboard;
+  static const _softKeyboardSettleDelay = Duration(milliseconds: 150);
+  Timer? _timerSoftKeyboardSettle;
+  _CanvasPlacement? _placementBeforeSoftKeyboard;
+  bool _softKeyboardShownSincePlacement = false;
+  bool _softKeyboardVisible = false;
 
   // `isMobileCanvasChanged` is used to avoid canvas reset when changing the input method
   // after showing the soft keyboard.
@@ -1622,18 +1632,80 @@ class CanvasModel with ChangeNotifier {
   static double get bottomToEdge =>
       isDesktop ? windowBorderWidth + kDragToResizeAreaPadding.bottom : 0;
 
-  Size getSize() {
+  static final androidCutoutSideInsets = ValueNotifier(EdgeInsets.zero);
+
+  static EdgeInsets canvasSpannedInsets(MediaQueryData data) {
+    final padding = data.padding;
+    if (isIOS) {
+      return EdgeInsets.only(left: padding.left, right: padding.right);
+    }
+    if (!isAndroid) return EdgeInsets.zero;
+    final cutout = androidCutoutSideInsets.value;
+    return EdgeInsets.only(
+      left: _insetWithinCutout(padding.left, cutout.left),
+      right: _insetWithinCutout(padding.right, cutout.right),
+    );
+  }
+
+  static double _insetWithinCutout(double inset, double cutoutDepth) =>
+      cutoutDepth > 0 && inset <= cutoutDepth + 1 ? inset : 0;
+
+  static EdgeInsets canvasControlInsets(BuildContext context) =>
+      canvasSpannedInsets(MediaQuery.of(context));
+
+  static Offset canvasOriginInWindow(MediaQueryData data) {
+    final spannedInsets = canvasSpannedInsets(data);
+    return Offset(data.padding.left - spannedInsets.left, data.padding.top);
+  }
+
+  static Widget canvasSafeArea({required Widget child}) =>
+      ValueListenableBuilder<EdgeInsets>(
+        valueListenable: androidCutoutSideInsets,
+        builder: (context, _, canvas) {
+          final spannedInsets = canvasSpannedInsets(MediaQuery.of(context));
+          return SafeArea(
+            left: spannedInsets.left == 0,
+            right: spannedInsets.right == 0,
+            child: canvas!,
+          );
+        },
+        child: child,
+      );
+
+  Future<void> refreshAndroidCutoutSideInsets() async {
+    if (!isAndroid) return;
+    final sides = await platformFFI.invokeMethod('get_cutout_side_insets');
+    if (sides is! List || sides.length != 2) return;
+    final ratio = ui.window.devicePixelRatio;
+    final insets = EdgeInsets.only(
+        left: (sides[0] as num) / ratio, right: (sides[1] as num) / ratio);
+    if (insets == androidCutoutSideInsets.value) return;
+    androidCutoutSideInsets.value = insets;
+    updateViewStyle();
+  }
+
+  Size getSize() => _canvasSize(aboveSoftKeyboard: true);
+
+  Size _fitSize() => _canvasSize(aboveSoftKeyboard: false);
+
+  Size _canvasSize({required bool aboveSoftKeyboard}) {
     final mediaData = MediaQueryData.fromView(ui.window);
     final size = mediaData.size;
     // If minimized, w or h may be negative here.
     double w = size.width - leftToEdge - rightToEdge;
     double h = size.height - topToEdge - bottomToEdge;
     if (isMobile) {
-      w = w - mediaData.padding.left - mediaData.padding.right;
-      h = h -
-          mediaData.viewInsets.bottom -
-          (parent.target?.cursorModel.keyHelpToolsRectToAdjustCanvas?.bottom ??
-              0);
+      final spannedInsets = canvasSpannedInsets(mediaData);
+      w = w -
+          (mediaData.padding.left - spannedInsets.left) -
+          (mediaData.padding.right - spannedInsets.right);
+      if (aboveSoftKeyboard) {
+        h = h -
+            mediaData.viewInsets.bottom -
+            (parent.target?.cursorModel.keyHelpToolsRectToAdjustCanvas
+                    ?.bottom ??
+                0);
+      }
       final isPortrait = size.height > size.width;
       if (isPortrait) {
         h = h - mediaData.padding.top;
@@ -1651,7 +1723,8 @@ class CanvasModel with ChangeNotifier {
 
   updateSize() => _size = getSize();
   
-  updateViewStyle({refreshMousePos = true, notify = true}) async {
+  updateViewStyle(
+      {refreshMousePos = true, notify = true, force = false}) async {
     final style = await bind.sessionGetViewStyle(sessionId: sessionId);
     if (style == null) {
       return;
@@ -1660,14 +1733,15 @@ class CanvasModel with ChangeNotifier {
     updateSize();
     final displayWidth = getDisplayWidth();
     final displayHeight = getDisplayHeight();
+    final fitSize = _fitSize();
     final viewStyle = ViewStyle(
       style: style,
-      width: size.width,
-      height: size.height,
+      width: fitSize.width,
+      height: fitSize.height,
       displayWidth: displayWidth,
       displayHeight: displayHeight,
     );
-    if (_lastViewStyle == viewStyle) {
+    if (!force && _lastViewStyle == viewStyle) {
       return;
     }
     if (_lastViewStyle.style != viewStyle.style) {
@@ -1864,10 +1938,10 @@ class CanvasModel with ChangeNotifier {
     _y = 0;
     _scale = 1.0;
     _lastViewStyle = ViewStyle.defaultViewStyle();
-    _timerMobileFocusCanvasCursor?.cancel();
-    _timerMobileRestoreCanvasOffset?.cancel();
-    _offsetBeforeMobileSoftKeyboard = null;
-    _scaleBeforeMobileSoftKeyboard = null;
+    _timerSoftKeyboardSettle?.cancel();
+    _placementBeforeSoftKeyboard = null;
+    _softKeyboardShownSincePlacement = false;
+    _softKeyboardVisible = false;
   }
 
   updateScrollPercent() {
@@ -1886,39 +1960,82 @@ class CanvasModel with ChangeNotifier {
     setScrollPercent(percentX, percentY);
   }
 
-  void mobileFocusCanvasCursor() {
-    _timerMobileFocusCanvasCursor?.cancel();
-    _timerMobileFocusCanvasCursor =
-        Timer(Duration(milliseconds: 100), () async {
-      updateSize();
-      _resetCanvasOffset(getDisplayWidth(), getDisplayHeight());
-      notifyListeners();
-    });
-  }
-
-  void saveMobileOffsetBeforeSoftKeyboard() {
-    _timerMobileRestoreCanvasOffset?.cancel();
-    _offsetBeforeMobileSoftKeyboard = Offset(_x, _y);
-    _scaleBeforeMobileSoftKeyboard = _scale;
-  }
-
-  void restoreMobileOffsetAfterSoftKeyboard() {
-    _timerMobileRestoreCanvasOffset?.cancel();
-    _timerMobileFocusCanvasCursor?.cancel();
-    final targetOffset = _offsetBeforeMobileSoftKeyboard;
-    final targetScale = _scaleBeforeMobileSoftKeyboard;
-    if (targetOffset == null || targetScale == null) {
+  void rememberPlacementBeforeSoftKeyboard() {
+    if (!isMobile) return;
+    if (_placementBeforeSoftKeyboard != null &&
+        _softKeyboardShownSincePlacement) {
       return;
     }
-    _timerMobileRestoreCanvasOffset = Timer(Duration(milliseconds: 100), () {
-      updateSize();
-      _x = targetOffset.dx;
-      _y = targetOffset.dy;
-      _scale = targetScale;
-      _offsetBeforeMobileSoftKeyboard = null;
-      _scaleBeforeMobileSoftKeyboard = null;
+    _placementBeforeSoftKeyboard =
+        _CanvasPlacement(_x, _y, _scale, _size, _lastViewStyle);
+    _softKeyboardShownSincePlacement = false;
+    isMobileCanvasChanged = false;
+  }
+
+  void _noteSoftKeyboardShown() {
+    if (_placementBeforeSoftKeyboard == null ||
+        (!_softKeyboardShownSincePlacement && isMobileCanvasChanged)) {
+      rememberPlacementBeforeSoftKeyboard();
+    }
+    _softKeyboardShownSincePlacement = true;
+  }
+
+  void onSoftKeyboardVisibilityChanged(bool visible) {
+    if (!isMobile) return;
+    _softKeyboardVisible = visible;
+    if (visible) _noteSoftKeyboardShown();
+    _scheduleSoftKeyboardSettle();
+  }
+
+  void onWindowMetricsChanged() {
+    refreshAndroidCutoutSideInsets();
+    if (!isMobile) return;
+    if (_softKeyboardHeight > 0) _noteSoftKeyboardShown();
+    _scheduleSoftKeyboardSettle();
+  }
+
+  void onKeyHelpToolsChanged() => _scheduleSoftKeyboardSettle();
+
+  double get _softKeyboardHeight =>
+      MediaQueryData.fromView(ui.window).viewInsets.bottom;
+
+  void _scheduleSoftKeyboardSettle() {
+    if (_placementBeforeSoftKeyboard == null) return;
+    _timerSoftKeyboardSettle?.cancel();
+    _timerSoftKeyboardSettle =
+        Timer(_softKeyboardSettleDelay, _placeAfterSoftKeyboardSettled);
+  }
+
+  void _placeAfterSoftKeyboardSettled() {
+    final before = _placementBeforeSoftKeyboard;
+    if (before == null || !_softKeyboardShownSincePlacement) return;
+    updateSize();
+    if (_softKeyboardVisible || _softKeyboardHeight > 0) {
+      if (!isMobileCanvasChanged) {
+        _resetCanvasOffset(getDisplayWidth(), getDisplayHeight());
+      }
       notifyListeners();
-    });
+      return;
+    }
+    _placementBeforeSoftKeyboard = null;
+    _softKeyboardShownSincePlacement = false;
+    final fitSize = _fitSize();
+    final viewStyle = ViewStyle(
+      style: _lastViewStyle.style,
+      width: fitSize.width,
+      height: fitSize.height,
+      displayWidth: getDisplayWidth(),
+      displayHeight: getDisplayHeight(),
+    );
+    if (before.viewStyle != viewStyle || before.size != _size) {
+      updateViewStyle(force: true);
+      return;
+    }
+    _lastViewStyle = viewStyle;
+    _x = before.x;
+    _y = before.y;
+    _scale = before.scale;
+    notifyListeners();
   }
 
   // mobile only
@@ -2147,6 +2264,8 @@ class CursorModel with ChangeNotifier {
   Rect? get keyHelpToolsRectToAdjustCanvas =>
       _lastKeyboardIsVisible ? _keyHelpToolsRect : null;
   keyHelpToolsVisibilityChanged(Rect? r, bool keyboardIsVisible) {
+    final changed =
+        r != _keyHelpToolsRect || keyboardIsVisible != _lastKeyboardIsVisible;
     _keyHelpToolsRect = r;
     if (r == null) {
       _lastIsBlocked = false;
@@ -2156,16 +2275,10 @@ class CursorModel with ChangeNotifier {
       // `lastIsBlocked` will be set when the cursor is moving or touch somewhere else.
       _lastIsBlocked = true;
     }
-    if (isMobile && _lastKeyboardIsVisible != keyboardIsVisible) {
-      if (keyboardIsVisible) {
-        parent.target?.canvasModel.saveMobileOffsetBeforeSoftKeyboard();
-        parent.target?.canvasModel.mobileFocusCanvasCursor();
-        parent.target?.canvasModel.isMobileCanvasChanged = false;
-      } else {
-        parent.target?.canvasModel.restoreMobileOffsetAfterSoftKeyboard();
-      }
-    }
     _lastKeyboardIsVisible = keyboardIsVisible;
+    if (isMobile && changed) {
+      parent.target?.canvasModel.onKeyHelpToolsChanged();
+    }
   }
 
   get lastIsBlocked => _lastIsBlocked;
@@ -2237,13 +2350,13 @@ class CursorModel with ChangeNotifier {
     if (!(parent.target?.ffiModel.touchMode ?? false)) {
       return false;
     }
-    if (_keyHelpToolsRect == null) {
+    final keyHelpToolsRect = _keyHelpToolsRect;
+    if (keyHelpToolsRect == null) {
       return false;
     }
-    if (isPointInRect(Offset(x, y), _keyHelpToolsRect!)) {
-      return true;
-    }
-    return false;
+    final canvasOrigin =
+        CanvasModel.canvasOriginInWindow(MediaQueryData.fromView(ui.window));
+    return isPointInRect(Offset(x, y) + canvasOrigin, keyHelpToolsRect);
   }
 
   // For touch mode

@@ -70,6 +70,15 @@ fn is_known_first_arg(arg: &str) -> bool {
     FIRST_ARG_COMMANDS.contains(&arg)
 }
 
+fn is_link_arg(arg: &str) -> bool {
+    arg.split_once("://").map_or(false, |(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
+}
+
 pub fn exit_on_unknown_first_arg(arg: &str) {
     if is_known_first_arg(arg) {
         return;
@@ -300,9 +309,10 @@ pub fn core_main() -> Option<Vec<String>> {
         }
         return None;
     }
-    if cfg!(any(target_os = "linux", target_os = "freebsd"))
-        && args.first().map_or(false, |arg| arg.contains("://"))
-    {
+    if args.first().map_or(false, |arg| {
+        (cfg!(any(target_os = "linux", target_os = "freebsd")) && arg.contains("://"))
+            || (cfg!(windows) && is_link_arg(arg))
+    }) {
         args.insert(0, "--connect".to_owned());
     }
     let mut log_name = "".to_owned();
@@ -327,6 +337,16 @@ pub fn core_main() -> Option<Vec<String>> {
     if crate::platform::is_installed() && !crate::platform::is_root() {
         Config::keep_options_in_memory(&SERVICE_ONLY_OPTIONS);
         std::fs::remove_file(Config::path("Enrolled.key")).ok();
+        if args.first().map_or(true, |arg| arg == "--tray") {
+            crate::platform::windows::clear_user_link_shadow();
+        }
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::platform::is_installed()
+        && !crate::is_server()
+        && args.first().map(String::as_str) != Some("--service")
+    {
+        crate::dashboard::leave_link_to_server();
     }
 
     // linux uni (url) go here.
@@ -389,9 +409,7 @@ pub fn core_main() -> Option<Vec<String>> {
                     match supplied {
                         Some(code) => {
                             if crate::dashboard::verify_uninstall_code(&code) {
-                                if let Err(err) = platform::uninstall_me(true) {
-                                    log::error!("Failed to uninstall: {}", err);
-                                }
+                                uninstall_or_exit();
                             } else {
                                 crate::dashboard::queue_tamper_attempt("uninstall");
                                 log::error!("Uninstall refused: incorrect code");
@@ -404,9 +422,7 @@ pub fn core_main() -> Option<Vec<String>> {
                         }
                     }
                 }
-                if let Err(err) = platform::uninstall_me(true) {
-                    log::error!("Failed to uninstall: {}", err);
-                }
+                uninstall_or_exit();
                 return None;
             } else if args[0] == "--uninstall-htd-idd" {
                 if let Err(err) = crate::virtual_display_manager::htd_idd::uninstall_driver() {
@@ -650,7 +666,7 @@ pub fn core_main() -> Option<Vec<String>> {
 					}
 					if let Some(tokenex) = parts.next() {
 						if !tokenex.is_empty() {
-							fs::write(&Config::path("LastToken.toml"), tokenex).expect("Failed to write tokenex to file");
+							crate::client::save_last_token(&new_args[1], tokenex);
 						}
 					}
 					if let Some(name) = parts.next() {
@@ -768,26 +784,11 @@ pub fn core_main() -> Option<Vec<String>> {
 		            let (subkey, mut path, _start_menu, _) = crate::platform::windows::get_install_info();
 		            path.push_str(&hbb_common::brand::text("\\HopToDesk.exe"));
 		            let tray_was_running = crate::platform::windows::installed_tray_running();
-		            
-		            for cmd in &[
-		                ("sc", &*hbb_common::brand::text("stop HopToDesk")),
-		                ("taskkill", &format!("/F /IM {:?}.exe", hbb_common::brand::text("HopToDesk"))),
-		                ("reg", &format!("add {} /f /v DisplayVersion /t REG_SZ /d \"{}\"", subkey, crate::VERSION)),
-		                ("reg", &format!("add {} /f /v Version /t REG_SZ /d \"{}\"", subkey, crate::VERSION))
-		            ] {
-		                let _ = crate::platform::windows::run_uac_hide(cmd.0, cmd.1);
+		            match crate::platform::windows::update_installed_exe(&exe_path, &path, &subkey) {
+		                Ok(()) => log::info!("Updated {} to {}", path, crate::VERSION),
+		                Err(err) => log::error!("Update failed, kept the installed version: {}", err),
 		            }
-		
-		            std::thread::sleep(std::time::Duration::from_secs(10));
-		            
-		            if let Err(err) = fs::remove_file(&path) {
-		                log::error!("Failed to remove file: {}. Error: {}", path, err);
-		            }
-		
-		            if let Err(err) = fs::copy(&exe_path, &path) {
-		                log::error!("Failed to copy file to path: {}. Error: {}", path, err);
-		            }
-		
+
 		            if let Err(err) = crate::platform::windows::write_send_menu(&path) {
 		                log::error!("Failed to write the send menu: {}", err);
 		            }
@@ -806,17 +807,9 @@ pub fn core_main() -> Option<Vec<String>> {
 							err
 						);
 					} else {
-						std::thread::sleep(std::time::Duration::from_secs(2));
-						if let Err(err) = fs::remove_file(&lastpath) {
-							log::error!("Failed to remove file: {}. Error: {}", lastpath, err);
-						} else {
-							log::info!("Removed old version {}", lastpath);
-						}
-		
-						if let Err(err) = fs::copy(&exe_path, &lastpath) {
-							log::error!("Failed to copy file to last path: {}. Error: {}", lastpath, err);
-						} else {
-							log::info!("Copied new version from {:?} to {:?}", exe_path, lastpath);
+						match crate::platform::windows::replace_installed_exe(&exe_path, &lastpath) {
+							Ok(()) => log::info!("Copied new version from {:?} to {:?}", exe_path, lastpath),
+							Err(err) => log::error!("Update failed, kept the old version: {}", err),
 						}
 						log::info!("Running new version {}", lastpath);
 						let _ = crate::platform::windows::run_uac(&lastpath, "");
@@ -876,6 +869,8 @@ pub fn core_main() -> Option<Vec<String>> {
                 log::info!("exit --server, another server holds the ipc socket");
                 return None;
             }
+            #[cfg(target_os = "macos")]
+            crate::platform::keep_running_when_swap_runs_out();
             // Start dashboard WebSocket alongside the signal server
             std::thread::spawn(|| crate::dashboard::start());
             #[cfg(not(feature = "flutter"))]
@@ -979,6 +974,14 @@ pub fn core_main() -> Option<Vec<String>> {
         } else if args[0] == "--check-hwcodec-config" {
             #[cfg(feature = "nativecodec")]
             crate::ipc::hwcodec_process();
+            log::logger().flush();
+            #[cfg(windows)]
+            unsafe {
+                winapi::um::processthreadsapi::TerminateProcess(
+                    winapi::um::processthreadsapi::GetCurrentProcess(),
+                    0,
+                );
+            }
             return None;
         } else if args[0] == "--bench-codec" {
             #[cfg(all(any(windows, target_os = "macos"), feature = "nativecodec"))]
@@ -1024,6 +1027,14 @@ pub fn core_main() -> Option<Vec<String>> {
     return Some(flutter_args);
     #[cfg(not(feature = "flutter"))]
     return Some(args);
+}
+
+#[cfg(windows)]
+fn uninstall_or_exit() {
+    if let Err(err) = crate::platform::uninstall_me() {
+        log::error!("Failed to uninstall: {}", err);
+        std::process::exit(1);
+    }
 }
 
 pub(crate) const SERVICE_ONLY_OPTIONS: [&str; 2] = ["dashboard-device-key", "dashboard-log-token"];
@@ -1094,6 +1105,17 @@ pub(crate) fn is_root() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_scheme_link_counts_as_a_link() {
+        assert!(super::is_link_arg("hoptodesk://connect/100000001/secret"));
+        assert!(super::is_link_arg("linktestadmin://connect/100000001"));
+        assert!(!super::is_link_arg("--connect"));
+        assert!(!super::is_link_arg("--settings-file=https://example.com/a.toml"));
+        assert!(!super::is_link_arg("C:\\Users\\example\\a://b"));
+        assert!(!super::is_link_arg("://connect/100000001"));
+        assert!(!super::is_link_arg("100000001"));
+    }
+
     #[test]
     fn every_dispatched_first_arg_is_a_known_command() {
         for source in [include_str!("core_main.rs"), include_str!("ui.rs")] {

@@ -222,6 +222,10 @@ impl FramedStream {
         ))
     }
 
+    pub fn into_byte_stream(self) -> DynTcpStream {
+        self.0.into_inner()
+    }
+
     pub fn move_reads_to(&mut self, reader: impl AsyncRead + Send + Sync + Unpin + 'static) {
         self.0.get_mut().1 = Some(Box::new(reader));
     }

@@ -41,6 +41,20 @@ use std::{
     },
 };
 
+#[cfg(target_os = "android")]
+const OPTION_INPUT_OFF_AFTER_SESSION: &str = "android-input-off-after-session";
+
+#[cfg(target_os = "android")]
+fn is_controlling_client(c: &Client) -> bool {
+    c.authorized
+        && !c.disconnected
+        && !c.is_file_transfer
+        && !c.is_terminal
+        && !c.is_view_camera
+        && !c.is_invite
+        && c.port_forward.is_empty()
+}
+
 #[derive(Serialize, Clone)]
 pub struct Client {
     pub id: i32,
@@ -64,6 +78,8 @@ pub struct Client {
     pub guest_timeout: u32,
     pub guest_auto_accept: bool,
     pub countdown_by_policy: bool,
+    pub rights_locked: Vec<String>,
+    pub technician: String,
     pub from_switch: bool,
     pub is_invite: bool,
     pub in_voice_call: bool,
@@ -167,6 +183,13 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
     }
     
     fn remove_connection(&self, id: i32, close: bool) {
+        #[cfg(target_os = "android")]
+        let was_controlling = CLIENTS
+            .read()
+            .unwrap()
+            .get(&id)
+            .map(is_controlling_client)
+            .unwrap_or(false);
         if close {
             CLIENTS.write().unwrap().remove(&id);
         } else {
@@ -195,6 +218,20 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
                 scrap::android::call_main_service_set_by_name("stop_capture", None, None)
             {
                 log::debug!("stop_capture err:{}", e);
+            }
+        }
+
+        #[cfg(target_os = "android")]
+        if was_controlling
+            && hbb_common::config::LocalConfig::get_option(OPTION_INPUT_OFF_AFTER_SESSION) == "Y"
+            && !CLIENTS.read().unwrap().values().any(is_controlling_client)
+        {
+            if let Err(e) = scrap::android::call_main_service_set_by_name(
+                "stop_input_after_session",
+                None,
+                None,
+            ) {
+                log::debug!("stop_input_after_session err:{}", e);
             }
         }
 
@@ -405,6 +442,16 @@ pub fn switch_permission_all(name: String, enabled: bool) {
     }
 }
 
+pub fn connected_peer_ids() -> Vec<String> {
+    CLIENTS
+        .read()
+        .unwrap()
+        .values()
+        .filter(|c| !c.disconnected)
+        .map(|c| c.peer_id.clone())
+        .collect()
+}
+
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[inline]
 pub fn get_clients_state() -> String {
@@ -486,7 +533,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                     match res {
                         Ok(Some(data)) => {
                             match data {
-                                Data::Login{id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, restart, recording, block_input, from_switch, is_invite, password_to_connect_to_inviter, security_numbers, secured, avatar_image, guest_timeout, guest_auto_accept, countdown_by_policy} => {
+                                Data::Login{id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, restart, recording, block_input, from_switch, is_invite, password_to_connect_to_inviter, security_numbers, secured, avatar_image, guest_timeout, guest_auto_accept, countdown_by_policy, rights_locked, technician} => {
                                     // Create the client struct from the login data.
                                     let client = crate::ui_cm_interface::Client {
                                         id, authorized, disconnected: false, is_file_transfer, is_view_camera, is_terminal,
@@ -494,6 +541,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                         keyboard, clipboard, audio, file, restart, recording, block_input,
                                         camera: is_view_camera,
                                         secured, guest_timeout, guest_auto_accept, countdown_by_policy,
+                                        rights_locked, technician,
                                         from_switch, is_invite, in_voice_call: false, incoming_voice_call: false,
                                         incoming_link_dashboard: false, link_dashboard_account_name: String::new(),
                                         link_dashboard_existing_account_name: String::new(),
@@ -629,6 +677,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                 Data::ClipboardNonFile(_) => {
                                     match crate::clipboard::check_clipboard_cm() {
                                         Ok(multi_clipoards) => {
+                                            let relays = multi_clipoards.relays;
                                             let mut raw_contents = bytes::BytesMut::new();
                                             let mut main_data = vec![];
                                             for c in multi_clipoards.clipboards.into_iter() {
@@ -651,6 +700,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                                     height: c.height,
                                                     format: c.format.value(),
                                                     special_name: c.special_name,
+                                                    relays,
                                                 });
                                             }
                                             allow_err!(self.stream.send(&Data::ClipboardNonFile(Some(("".to_owned(), main_data)))).await);
@@ -858,6 +908,8 @@ pub async fn start_listen<T: InvokeUiCM>(
                 guest_timeout,
                 guest_auto_accept,
                 countdown_by_policy,
+                rights_locked,
+                technician,
                 ..
             }) => {
                 current_id = id;
@@ -883,6 +935,8 @@ pub async fn start_listen<T: InvokeUiCM>(
                     guest_timeout,
                     guest_auto_accept,
                     countdown_by_policy,
+                    rights_locked,
+                    technician,
                     from_switch,
                     is_invite,
                     in_voice_call: false,

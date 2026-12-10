@@ -56,6 +56,7 @@ mod tray;
 mod whiteboard;
 
 pub mod dashboard;
+pub mod dashboard_devices;
 pub mod desk;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod hardware;
@@ -67,7 +68,9 @@ pub mod mcp_android;
 mod rendezvous_messages;
 mod turn_client;
 pub mod session_network;
+pub mod share_link;
 mod direct_probe;
+mod lanes;
 mod direct_rate;
 mod tunnel_mux;
 mod port_map;
@@ -76,6 +79,7 @@ mod ui_interface;
 mod ui_session_interface;
 mod view_style;
 pub mod drop_history;
+pub mod session_history;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod support_logs;
 #[cfg(not(target_os = "ios"))]
@@ -90,6 +94,9 @@ pub mod privacy_mode;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod mcp_server;
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod mcp_tools;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod local_activity;

@@ -1127,12 +1127,29 @@ fn paint_video(scene: &mut Scene, ctx: &PaintCtx, key: NodeKey, dest: Rect) {
         let image = match cached {
             Some(img) => img,
             None => {
-                let blob = peniko::Blob::new(std::sync::Arc::new(f.rgba[..expected].to_vec()));
+                let data: std::sync::Arc<Vec<u8>> = if f.rgba.len() == expected {
+                    f.rgba.clone()
+                } else {
+                    std::sync::Arc::new(f.rgba[..expected].to_vec())
+                };
+                let blob = match f.image_id {
+                    Some(id) => peniko::Blob::from_raw_parts(data, id),
+                    None => {
+                        let blob = peniko::Blob::new(data);
+                        f.image_id = Some(blob.id());
+                        blob
+                    }
+                };
                 let img = peniko::Image::new(blob, peniko::Format::Rgba8, w, h);
                 f.cached_image = Some((f.version, img.clone()));
                 img
             }
         };
+        scene.note_video(super::video_texture::VideoFrameRef {
+            sink: std::sync::Arc::downgrade(sink),
+            image: image.clone(),
+            version: f.version,
+        });
         (w, h, image)
     };
     // letterbox: scale to fit the destination box preserving aspect
@@ -1579,6 +1596,7 @@ async fn render_async(
         img.save(out_path).map_err(|e| format!("save: {}", e))?;
         return Ok(());
     }
+    let frames = scene.videos();
     let scene = scene.as_vello().ok_or("no scene backend")?;
     let instance = wgpu::Instance::default();
     let adapter = instance
@@ -1591,12 +1609,7 @@ async fn render_async(
         .ok_or("no gpu adapter")?;
     let (device, queue) = adapter
         .request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("wireui-render"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
-                memory_hints: wgpu::MemoryHints::default(),
-            },
+            &super::window::device_descriptor("wireui-render"),
             None,
         )
         .await
@@ -1612,6 +1625,7 @@ async fn render_async(
         },
     )
     .map_err(|e| format!("renderer: {}", e))?;
+    super::video_texture::VideoTextures::default().sync(&device, &queue, &mut renderer, frames);
 
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("target"),

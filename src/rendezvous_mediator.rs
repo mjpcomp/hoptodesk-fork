@@ -556,6 +556,7 @@ impl RendezvousMediator {
                                             let server_clone = server.clone();
                                             let addr = pending_addr;
                                             tokio::spawn(async move {
+                                                let lane_dial = relay.is_none().then_some(addr);
                                                 if let Err(e) = crate::create_tcp_connection(
                                                     server_clone,
                                                     stream,
@@ -563,6 +564,7 @@ impl RendezvousMediator {
                                                     true,
                                                     false,
                                                     true,
+                                                    lane_dial,
                                                 )
                                                     .await
                                                 {
@@ -707,6 +709,7 @@ async fn direct_server(server: ServerPtr) {
                             true,
                             true,
                             false,
+                            None,
                         )
                         .await
                     );

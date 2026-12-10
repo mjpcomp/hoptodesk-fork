@@ -98,17 +98,21 @@ pub async fn discover() -> ResultType<()> {
     Ok(())
 }
 
+pub(crate) fn can_send_wol_from(addr: &Ipv4Addr) -> bool {
+    !addr.is_loopback() && !addr.is_link_local() && !addr.is_unspecified()
+}
+
 #[cfg(not(target_os = "ios"))]
-pub fn send_wol(id: String) {
+pub fn send_wol(id: String) -> bool {
     let interfaces = default_net::get_interfaces();
+    let mut sent = false;
     for peer in &config::LanPeers::load().peers {
         if peer.id == id {
             for (_, mac) in peer.ip_mac.iter() {
                 if let Ok(mac_addr) = mac.parse() {
+                    sent = true;
                     for interface in &interfaces {
-                        for ipv4 in &interface.ipv4 {
-                            // remove below mask check to avoid unexpected bug
-                            // if (u32::from(ipv4.addr) & u32::from(ipv4.netmask)) == (u32::from(peer_ip) & u32::from(ipv4.netmask))
+                        for ipv4 in interface.ipv4.iter().filter(|a| can_send_wol_from(&a.addr)) {
                             log::info!("Send wol to {mac_addr} of {}", ipv4.addr);
                             allow_err!(wol::send_wol(mac_addr, None, Some(IpAddr::V4(ipv4.addr))));
                         }
@@ -118,6 +122,7 @@ pub fn send_wol(id: String) {
             break;
         }
     }
+    sent
 }
 
 #[inline]
@@ -364,4 +369,18 @@ async fn handle_received_peers(mut rx: UnboundedReceiver<config::DiscoveryPeer>)
     #[cfg(feature = "flutter")]
     crate::flutter_ffi::main_load_lan_peers();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wol_skips_loopback_and_unconnected_adapters() {
+        assert!(can_send_wol_from(&Ipv4Addr::new(192, 168, 1, 6)));
+        assert!(can_send_wol_from(&Ipv4Addr::new(10, 0, 0, 2)));
+        assert!(!can_send_wol_from(&Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(!can_send_wol_from(&Ipv4Addr::new(169, 254, 247, 209)));
+        assert!(!can_send_wol_from(&Ipv4Addr::UNSPECIFIED));
+    }
 }

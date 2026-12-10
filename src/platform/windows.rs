@@ -604,11 +604,14 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
 
     // Tell the system that the service is running now
     status_handle.set_service_status(next_status)?;
+    if let Ok(exe) = std::env::current_exe() {
+        claim_stock_links(&exe.to_string_lossy());
+    }
 
     unsafe { winapi::um::errhandlingapi::SetErrorMode(SEM_FAILCRITICALERRORS) };
     let mut session_id = unsafe { get_current_session(share_rdp()) };
     log::info!("session id {}", session_id);
-    let mut h_process = launch_server(session_id, true).await.unwrap_or(NULL);
+    let mut h_process = launch_server(session_id, true, None).await.unwrap_or(NULL);
     let mut incoming = ipc::new_listener(crate::POSTFIX_SERVICE).await?;
     let mut stored_usid = None;
     let mut viewer_seen_at = None;
@@ -620,9 +623,9 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
             .collect();
         if !sids.contains(&session_id) || !is_share_rdp() {
             let current_active_session = unsafe { get_current_session(share_rdp()) };
-            if session_id != current_active_session {
+            if current_active_session != NO_CONSOLE_SESSION && session_id != current_active_session {
                 session_id = current_active_session;
-                h_process = launch_server(session_id, true).await.unwrap_or(NULL);
+                h_process = restart_server_in_session(h_process, session_id).await;
             }
         }
         let res = timeout(super::SERVICE_INTERVAL, incoming.next()).await;
@@ -664,7 +667,7 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                                         session_id = usid;
                                         stored_usid = Some(session_id);
                                         h_process =
-                                            launch_server(session_id, true).await.unwrap_or(NULL);
+                                            restart_server_in_session(h_process, session_id).await;
                                     }
                                 }
                             }
@@ -678,7 +681,7 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                 // timeout
                 unsafe {
                     let tmp = get_current_session(share_rdp());
-                    if tmp == 0xFFFFFFFF {
+                    if tmp == NO_CONSOLE_SESSION {
                         continue;
                     }
                     let mut close_sent = false;
@@ -688,16 +691,19 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                     {
                         log::info!("session changed from {} to {}", session_id, tmp);
                         session_id = tmp;
-                        send_close_async("").await.ok();
+                        if !close_server_for_session_change(h_process).await {
+                            send_close_async("").await.ok();
+                        }
                         close_sent = true;
                     }
-                    let mut exit_code: DWORD = 0;
-                    if h_process.is_null()
-                        || (GetExitCodeProcess(h_process, &mut exit_code) == TRUE
-                            && exit_code != STILL_ACTIVE
-                            && CloseHandle(h_process) == TRUE)
-                    {
-                        match launch_server(session_id, !close_sent).await {
+                    let exit_code = server_exit_code(h_process);
+                    let unexpected_exit = if close_sent { None } else { exit_code };
+                    if let Some(code) = unexpected_exit {
+                        log::warn!("--server exited without a close from the service, code {:#x}", code);
+                    }
+                    if h_process.is_null() || (exit_code.is_some() && CloseHandle(h_process) == TRUE) {
+                        let reported_exit = unexpected_exit.filter(|&code| code != ENDED_WITH_SESSION);
+                        match launch_server(session_id, !close_sent, reported_exit).await {
                             Ok(ptr) => {
                                 h_process = ptr;
                             }
@@ -756,15 +762,72 @@ async fn server_has_connections() -> bool {
     )
 }
 
-async fn launch_server(session_id: DWORD, close_first: bool) -> ResultType<HANDLE> {
+const NO_CONSOLE_SESSION: DWORD = 0xFFFFFFFF;
+const SESSION_CHANGE_EXIT_WAIT: Duration = Duration::from_secs(3);
+const ENDED_WITH_SESSION: DWORD = 0x40010004;
+
+fn server_process_running(h_process: HANDLE) -> bool {
+    let mut code: DWORD = 0;
+    unsafe { GetExitCodeProcess(h_process, &mut code) == TRUE && code == STILL_ACTIVE }
+}
+
+fn server_exit_code(h_process: HANDLE) -> Option<DWORD> {
+    if h_process.is_null() {
+        return None;
+    }
+    let mut code: DWORD = 0;
+    let read = unsafe { GetExitCodeProcess(h_process, &mut code) == TRUE };
+    (read && code != STILL_ACTIVE).then_some(code)
+}
+
+async fn close_server_for_session_change(h_process: HANDLE) -> bool {
+    if h_process.is_null() {
+        return false;
+    }
+    if !server_process_running(h_process) {
+        return true;
+    }
+    let Ok(mut conn) = ipc::connect_for_close(1000, "").await else {
+        return false;
+    };
+    if conn.send(&ipc::Data::CloseForSessionChange).await.is_err() {
+        return false;
+    }
+    let asked_at = Instant::now();
+    while asked_at.elapsed() < SESSION_CHANGE_EXIT_WAIT {
+        if !server_process_running(h_process) {
+            log::info!("--server exited {} ms after the session change", asked_at.elapsed().as_millis());
+            return true;
+        }
+        sleep(0.05).await;
+    }
+    log::warn!("--server still running {:?} after the session change", SESSION_CHANGE_EXIT_WAIT);
+    false
+}
+
+async fn restart_server_in_session(h_process: HANDLE, session_id: DWORD) -> HANDLE {
+    if let Some(code) = server_exit_code(h_process) {
+        log::info!("--server had exited before the session change, code {:#x}", code);
+    }
+    let closed = close_server_for_session_change(h_process).await;
+    if !h_process.is_null() {
+        unsafe { CloseHandle(h_process) };
+    }
+    launch_server(session_id, !closed, None).await.unwrap_or(NULL)
+}
+
+async fn launch_server(session_id: DWORD, close_first: bool, previous_exit: Option<DWORD>) -> ResultType<HANDLE> {
     if close_first {
         // in case started some elsewhere
         send_close_async("").await.ok();
     }
-    let cmd = format!(
+    let mut cmd = format!(
         "\"{}\" --server",
         std::env::current_exe()?.to_str().unwrap_or("")
     );
+    if let Some(code) = previous_exit {
+        cmd.push_str(&format!(" {} {}", crate::dashboard::PREVIOUS_EXIT_ARG, code));
+    }
     use std::os::windows::ffi::OsStrExt;
     let wstr: Vec<u16> = std::ffi::OsStr::new(&cmd)
         .encode_wide()
@@ -794,6 +857,20 @@ pub fn set_multi_session(enable: bool) {
         format!("chcp 65001>nul\nreg delete \"{subkey}\" /f /v multi_session")
     };
     run_cmds(cmd, false, "multi_session").ok();
+}
+
+pub fn settings_admin_only_enabled() -> bool {
+    get_reg("settings_admin_only") == "true"
+}
+
+pub fn set_settings_admin_only(enable: bool) {
+    let (subkey, _, _, _) = get_install_info();
+    let cmd = if enable {
+        format!("chcp 65001>nul\nreg add \"{subkey}\" /f /v settings_admin_only /t REG_SZ /d \"true\"")
+    } else {
+        format!("chcp 65001>nul\nreg delete \"{subkey}\" /f /v settings_admin_only")
+    };
+    run_cmds(cmd, false, "settings_admin_only").ok();
 }
 
 fn launch_session_agent(session_id: DWORD) -> ResultType<()> {
@@ -1440,6 +1517,113 @@ fn url_scheme(app_name: &str) -> String {
     app_name.to_lowercase().replace(' ', "")
 }
 
+const STOCK_URL_SCHEME: &str = "hoptodesk";
+
+fn takes_stock_links(app_name: &str) -> bool {
+    url_scheme(app_name) != STOCK_URL_SCHEME && !config::is_incoming_only()
+}
+
+fn url_command_exe(command: &str) -> Option<String> {
+    let command = command.trim_start();
+    if let Some(rest) = command.strip_prefix('"') {
+        return Some(rest[..rest.find('"')?].to_owned());
+    }
+    let end = match command.to_ascii_lowercase().find(".exe") {
+        Some(at) => at + 4,
+        None => command.find(' ').unwrap_or(command.len()),
+    };
+    let exe = command[..end].trim();
+    (!exe.is_empty()).then(|| exe.to_owned())
+}
+
+fn user_or_machine_link_command(root: &RegKey) -> Option<String> {
+    root.open_subkey(format!("Software\\Classes\\{}\\shell\\open\\command", STOCK_URL_SCHEME))
+        .ok()?
+        .get_value("")
+        .ok()
+}
+
+pub fn clear_user_link_shadow() {
+    let app_name = crate::get_app_name();
+    if url_scheme(&app_name) != STOCK_URL_SCHEME && !takes_stock_links(&app_name) {
+        return;
+    }
+    let Some(user_command) = user_or_machine_link_command(&RegKey::predef(HKEY_CURRENT_USER)) else {
+        return;
+    };
+    let (_, _, _, exe) = get_install_info();
+    let machine_is_own = user_or_machine_link_command(&RegKey::predef(HKEY_LOCAL_MACHINE))
+        .and_then(|command| url_command_exe(&command))
+        .map_or(false, |holder| is_own_exe(&holder, &exe) && Path::new(&holder).exists());
+    if !machine_is_own {
+        return;
+    }
+    let shadow_is_stale = url_command_exe(&user_command)
+        .map_or(true, |holder| !Path::new(&holder).exists() || is_own_exe(&holder, &exe));
+    if !shadow_is_stale {
+        return;
+    }
+    match RegKey::predef(HKEY_CURRENT_USER)
+        .delete_subkey_all(format!("Software\\Classes\\{}", STOCK_URL_SCHEME))
+    {
+        Ok(()) => log::info!("Removed the per-user {} link entry: {}", STOCK_URL_SCHEME, user_command),
+        Err(e) => log::warn!("Could not remove the per-user {} link entry: {}", STOCK_URL_SCHEME, e),
+    }
+}
+
+fn stock_link_holder() -> Option<String> {
+    let command: String = RegKey::predef(HKEY_CLASSES_ROOT)
+        .open_subkey(format!("{}\\shell\\open\\command", STOCK_URL_SCHEME))
+        .ok()?
+        .get_value("")
+        .ok()?;
+    url_command_exe(&command)
+}
+
+fn is_own_exe(holder: &str, exe: &str) -> bool {
+    let name = |p: &str| Path::new(p).file_name().map(|n| n.to_string_lossy().to_lowercase());
+    holder.eq_ignore_ascii_case(exe) || (name(holder).is_some() && name(holder) == name(exe))
+}
+
+pub fn claim_stock_links(exe: &str) {
+    let app_name = crate::get_app_name();
+    if !takes_stock_links(&app_name) {
+        return;
+    }
+    if let Some(holder) = stock_link_holder() {
+        if !is_own_exe(&holder, exe) && Path::new(&holder).exists() {
+            return;
+        }
+    }
+    let written = RegKey::predef(HKEY_CLASSES_ROOT)
+        .create_subkey(STOCK_URL_SCHEME)
+        .and_then(|(key, _)| {
+            key.set_value("URL Protocol", &"".to_string())?;
+            let (command, _) = key.create_subkey("shell\\open\\command")?;
+            command.set_value("", &format!("\"{}\" \"--connect\" \"%1\"", exe))
+        });
+    match written {
+        Ok(()) => log::info!("{} links open {}", STOCK_URL_SCHEME, exe),
+        Err(e) => log::warn!("Could not take {} links: {}", STOCK_URL_SCHEME, e),
+    }
+}
+
+fn release_stock_links() {
+    if url_scheme(&crate::get_app_name()) == STOCK_URL_SCHEME {
+        return;
+    }
+    let (_, _, _, exe) = get_install_info();
+    let own = |holder: &str| {
+        is_own_exe(holder, &exe)
+            || std::env::current_exe().map_or(false, |cur| is_own_exe(holder, &cur.to_string_lossy()))
+    };
+    if stock_link_holder().map_or(false, |holder| own(&holder)) {
+        RegKey::predef(HKEY_CLASSES_ROOT)
+            .delete_subkey_all(STOCK_URL_SCHEME)
+            .ok();
+    }
+}
+
 // Return install options other than InstallLocation.
 pub fn get_install_options() -> String {
     let app_name = crate::get_app_name();
@@ -1961,6 +2145,7 @@ fn write_after_install_reg(app_name: &str, exe: &str) -> ResultType<()> {
     k_proto_open_cmd.set_value("", &format!("\"{}\" \"--connect\" \"%1\"", exe))?;
 
     write_send_menu(exe)?;
+    claim_stock_links(exe);
 
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let (sas, _) = hklm.create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System")?;
@@ -2414,6 +2599,33 @@ fn undo_new_files(path: &str, previous_folder: Option<&Path>, new_files_written:
     }
 }
 
+fn can_restart_previous_from(exe: &Path) -> bool {
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    if inside_program_files(dir) {
+        return true;
+    }
+    match dir_protection::entries_not_owned_by_admins(dir) {
+        Ok(foreign) if foreign.is_empty() => true,
+        Ok(foreign) => {
+            install_log(&format!(
+                "not restarting the previous version from {:?}, it holds files not owned by administrators: {}",
+                dir,
+                foreign.join(", ")
+            ));
+            false
+        }
+        Err(e) => {
+            install_log(&format!(
+                "not restarting the previous version from {:?}, its files could not be checked: {}",
+                dir, e
+            ));
+            false
+        }
+    }
+}
+
 fn roll_back_install(
     path: &str,
     subkey: &str,
@@ -2439,7 +2651,11 @@ fn roll_back_install(
         .into_iter()
         .chain(put_back.then(|| new_exe.clone()))
         .chain(std::iter::once_with(|| PathBuf::from(get_install_info().3)))
-        .find(|exe| exe.is_file() && (put_back || !wrote_exe || !same_path(exe, &new_exe)));
+        .find(|exe| {
+            exe.is_file()
+                && (put_back || !wrote_exe || !same_path(exe, &new_exe))
+                && can_restart_previous_from(exe)
+        });
     let kept = previous_exe.is_some();
     if let Some(previous_exe) = &previous_exe {
         let previous_exe = previous_exe.to_string_lossy();
@@ -2805,10 +3021,13 @@ pub fn install_me(options: &str, path: String, silent: bool, _debug: bool, no_st
 
 pub fn run_after_install() -> ResultType<()> {
     let (_, _, _, exe) = get_install_info();
-    run_cmds(get_after_install(&exe), true, "after_install")
+    run_cmds(get_after_install(&exe), true, "after_install")?;
+    claim_stock_links(&exe);
+    Ok(())
 }
 
 pub fn run_before_uninstall() -> ResultType<()> {
+    release_stock_links();
     run_cmds(get_before_uninstall(true), false, "before_install")
 }
 
@@ -2847,14 +3066,13 @@ fn get_before_uninstall(kill_self: bool) -> String {
     )
 }
 
-fn get_uninstall(kill_self: bool) -> String {
-    let reg_uninstall_string = get_reg("UninstallString");
-    if reg_uninstall_string.to_lowercase().contains("msiexec.exe") {
-        return reg_uninstall_string;
-    }
-    let (subkey, path, start_menu, _) = get_install_info();
+fn get_uninstall(subkey: &str, path: &str, start_menu: &str, parked: Option<&ParkedExe>) -> String {
     let app_name = crate::get_app_name();
     let broker_exe = rbexe();
+    let (park_running_exe, start_tail) = match parked {
+        Some(parked) => (parked.move_cmd(), parked.start_tail_cmd()),
+        None => (String::new(), String::new()),
+    };
     format!(
         "
     {before_uninstall}
@@ -2862,6 +3080,7 @@ fn get_uninstall(kill_self: bool) -> String {
     {remove_top_menu}
     reg delete \"{subkey}\" /f
 	schtasks /delete /tn PrivacyHelper /f
+    {park_running_exe}
     {remove_install_dir}
     if exist \"{start_menu}\" rd /s /q \"{start_menu}\"
     if exist \"%PUBLIC%\\Desktop\\{app_name}.lnk\" del /f /q \"%PUBLIC%\\Desktop\\{app_name}.lnk\"
@@ -2871,20 +3090,108 @@ fn get_uninstall(kill_self: bool) -> String {
     if exist \"%TEMP%\\PrivacyMode.dll\" del /f /q \"%TEMP%\\PrivacyMode.dll\"
     if exist \"%TEMP%\\privacyhelper.exe\" del /f /q \"%TEMP%\\privacyhelper.exe\"
     if exist \"%TEMP%\\{broker_exe}\" del /f /q \"%TEMP%\\{broker_exe}\"
+    {start_tail}
     ",
-        before_uninstall=get_before_uninstall(kill_self),
-        uninstall_idd=get_uninstall_htd_idd(),
-        remove_top_menu=crate::send_file::top_menu_remove_cmds(),
-        subkey=subkey,
-        app_name = app_name,
-        broker_exe = broker_exe,
-        remove_install_dir = remove_install_dir_cmds(&path),
-        start_menu = start_menu,
+        before_uninstall = get_before_uninstall(false),
+        uninstall_idd = get_uninstall_htd_idd(),
+        remove_top_menu = crate::send_file::top_menu_remove_cmds(),
+        remove_install_dir = remove_install_dir_cmds(path),
     )
 }
 
-pub fn uninstall_me(kill_self: bool) -> ResultType<()> {
-    run_cmds(get_uninstall(kill_self), false, "uninstall")
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
+        _ => false,
+    }
+}
+
+struct ParkedExe {
+    running: PathBuf,
+    in_temp: PathBuf,
+    beside_install_dir: PathBuf,
+    tail: PathBuf,
+}
+
+impl ParkedExe {
+    fn for_install_dir(install_dir: &str) -> ResultType<Option<Self>> {
+        let running = std::env::current_exe()?;
+        let install_dir = Path::new(install_dir);
+        let runs_from_install_dir = running
+            .parent()
+            .map_or(false, |dir| same_dir(dir, install_dir));
+        let Some(parent) = install_dir.parent().filter(|_| runs_from_install_dir) else {
+            return Ok(None);
+        };
+        let name = format!(
+            "{}-uninstall-{}.exe",
+            crate::get_app_name(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let in_temp = std::env::temp_dir().join(&name);
+        let beside_install_dir = parent.join(&name);
+        let tail = write_cmds(
+            format!(
+                "
+chcp 65001 >nul
+set tries=0
+:retry
+del /f /q \"{a}\" 2>nul
+del /f /q \"{b}\" 2>nul
+if not exist \"{a}\" if not exist \"{b}\" goto done
+set /a tries+=1
+if %tries% lss 120 (ping -n 2 127.0.0.1 >nul & goto retry)
+:done
+del /f /q \"%~f0\"
+",
+                a = in_temp.display(),
+                b = beside_install_dir.display(),
+            ),
+            "cmd",
+            "uninstall_tail",
+        )?;
+        Ok(Some(Self {
+            running,
+            in_temp,
+            beside_install_dir,
+            tail,
+        }))
+    }
+
+    fn move_cmd(&self) -> String {
+        format!(
+            "move /y \"{exe}\" \"{a}\" >nul 2>&1\n    if exist \"{exe}\" move /y \"{exe}\" \"{b}\" >nul 2>&1",
+            exe = self.running.display(),
+            a = self.in_temp.display(),
+            b = self.beside_install_dir.display(),
+        )
+    }
+
+    fn start_tail_cmd(&self) -> String {
+        format!("start \"\" /b cmd /d /c \"{}\"", self.tail.display())
+    }
+}
+
+pub fn uninstall_me() -> ResultType<()> {
+    release_stock_links();
+    let msi_uninstall = get_reg("UninstallString");
+    if msi_uninstall.to_lowercase().contains("msiexec.exe") {
+        return run_cmds(msi_uninstall, false, "uninstall");
+    }
+    let (subkey, path, start_menu, _) = get_install_info();
+    let parked = ParkedExe::for_install_dir(&path)?;
+    let cmds = get_uninstall(&subkey, &path, &start_menu, parked.as_ref());
+    run_cmds(cmds, false, "uninstall")?;
+    if RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(subkey.replace("HKEY_LOCAL_MACHINE\\", ""))
+        .is_ok()
+    {
+        if let Some(parked) = parked.filter(|parked| parked.running.exists()) {
+            let _ = fs::remove_file(&parked.tail);
+        }
+        bail!("the uninstall entry is still there, so the elevated uninstall did not run");
+    }
+    Ok(())
 }
 
 fn write_cmds(cmds: String, ext: &str, tip: &str) -> ResultType<std::path::PathBuf> {
@@ -3146,6 +3453,22 @@ pub fn run_background(exe: &str, arg: &str) -> ResultType<bool> {
             SW_HIDE,
         );
         return Ok(ret as i32 > 32);
+    }
+}
+
+pub fn open_in_default_app(target: &str) -> bool {
+    let wop = wide_string("open");
+    let wtarget = wide_string(target);
+    unsafe {
+        let ret = ShellExecuteW(
+            NULL as _,
+            wop.as_ptr() as _,
+            wtarget.as_ptr() as _,
+            NULL as _,
+            NULL as _,
+            SW_SHOWNORMAL,
+        );
+        ret as isize > 32
     }
 }
 
@@ -3506,6 +3829,69 @@ fn start_requested_tray(session_id: DWORD) {
     }
 }
 
+pub fn update_installed_exe(new_exe: &std::path::Path, path: &str, subkey: &str) -> ResultType<()> {
+    let name = crate::get_app_name();
+    let protected = hbb_common::config::is_tamper_protected();
+    if protected {
+        reset_service_protection(&name);
+    }
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok();
+    let service = manager.as_ref().and_then(|m| {
+        m.open_service(&name, ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::START)
+            .ok()
+    });
+    if let Some(service) = &service {
+        stop_service_and_wait(service, 100);
+    }
+    let _ = helper_command("taskkill")
+        .raw_arg(format!("/F /IM \"{}\"", std::path::Path::new(path).file_name().unwrap_or_default().to_string_lossy()))
+        .status();
+    let result = replace_installed_exe(new_exe, path);
+    if result.is_ok() {
+        for value in ["DisplayVersion", "Version"] {
+            let _ = helper_command("reg")
+                .raw_arg(format!("add {} /f /v {} /t REG_SZ /d \"{}\"", subkey, value, crate::VERSION))
+                .status();
+        }
+    }
+    if let Some(service) = &service {
+        let no_args: &[&OsStr] = &[];
+        if let Err(e) = service.start(no_args) {
+            log::error!("Service start after update failed: {}", e);
+        }
+    }
+    if protected {
+        apply_service_protection(&name);
+    }
+    result
+}
+
+pub fn replace_installed_exe(new_exe: &std::path::Path, path: &str) -> ResultType<()> {
+    let target = std::path::Path::new(path);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while fs::OpenOptions::new().write(true).open(target).is_err() && target.exists() {
+        if std::time::Instant::now() > deadline {
+            bail!("{} is still in use after 60 seconds", path);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let backup = target.with_extension("exe.old");
+    let _ = fs::remove_file(&backup);
+    let had_old = target.exists();
+    if had_old {
+        fs::rename(target, &backup)?;
+    }
+    if let Err(err) = fs::copy(new_exe, target) {
+        let _ = fs::remove_file(target);
+        if had_old {
+            fs::rename(&backup, target)?;
+        }
+        bail!("copy to {} failed: {}", path, err);
+    }
+    let _ = fs::remove_file(&backup);
+    Ok(())
+}
+
 pub fn run_uac_hide(exe: &str, arg: &str) -> ResultType<bool> {
     let wop = wide_string("runas");
     let wexe = wide_string(exe);
@@ -3702,54 +4088,64 @@ pub fn is_foreground_window_ours() -> bool {
     }
 }
 
-pub fn is_foreground_another_instance() -> bool {
-    use hbb_common::platform::windows::RAIIHandle;
-    static OUR_IMAGE: OnceLock<Option<OsString>> = OnceLock::new();
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null() {
-            return false;
-        }
-        let mut process_id: DWORD = 0;
-        GetWindowThreadProcessId(hwnd, &mut process_id);
-        if process_id == 0 || process_id == GetCurrentProcessId() {
-            return false;
-        }
-        let Some(ours) = OUR_IMAGE.get_or_init(|| process_image(GetCurrentProcess())) else {
-            return false;
-        };
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process_id);
-        if handle.is_null() {
-            return false;
-        }
-        let _handle = RAIIHandle(handle);
-        process_image(handle).is_some_and(|theirs| theirs.eq_ignore_ascii_case(ours))
-    }
+thread_local! {
+    static FOREGROUND_CHANGED: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        std::cell::RefCell::new(None);
 }
 
-unsafe fn process_image(handle: HANDLE) -> Option<OsString> {
-    use std::os::windows::ffi::OsStringExt;
-    let mut path = [0u16; 1024];
-    let mut len = path.len() as DWORD;
-    if QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut len) == FALSE {
-        return None;
-    }
-    Some(OsString::from_wide(&path[..len as usize]))
+fn notify_foreground_changed() {
+    FOREGROUND_CHANGED.with(|callback| {
+        if let Some(callback) = callback.borrow().as_ref() {
+            callback();
+        }
+    });
 }
 
-pub fn is_pointer_over_our_window() -> bool {
-    let pos = match get_cursor_pos() {
-        Some(pos) => pos,
-        None => return false,
-    };
+unsafe extern "system" fn on_foreground_event(
+    _hook: HWINEVENTHOOK,
+    _event: DWORD,
+    _hwnd: HWND,
+    _object: winapi::shared::ntdef::LONG,
+    _child: winapi::shared::ntdef::LONG,
+    _thread: DWORD,
+    _time: DWORD,
+) {
+    notify_foreground_changed();
+}
+
+pub fn watch_foreground(on_change: impl Fn() + 'static) {
+    FOREGROUND_CHANGED.with(|callback| *callback.borrow_mut() = Some(Box::new(on_change)));
+    notify_foreground_changed();
     unsafe {
-        let hwnd = WindowFromPoint(POINT { x: pos.0, y: pos.1 });
-        if hwnd.is_null() {
-            return false;
+        let hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            std::ptr::null_mut(),
+            Some(on_foreground_event),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        if hook.is_null() {
+            log::error!(
+                "Foreground events unavailable, polling only: {}",
+                io::Error::last_os_error()
+            );
         }
-        let mut process_id: DWORD = 0;
-        GetWindowThreadProcessId(hwnd, &mut process_id);
-        is_session_window(hwnd, process_id)
+        let timer = SetTimer(std::ptr::null_mut(), 0, 100, None);
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            if msg.message == WM_TIMER {
+                notify_foreground_changed();
+            }
+            DispatchMessageW(&msg);
+        }
+        if timer != 0 {
+            KillTimer(std::ptr::null_mut(), timer);
+        }
+        if !hook.is_null() {
+            UnhookWinEvent(hook);
+        }
     }
 }
 
@@ -5729,6 +6125,7 @@ where
     const PIPE_TYPE_BYTE: u32 = 0x00000000;
     const PIPE_READMODE_BYTE: u32 = 0x00000000;
     const PIPE_WAIT: u32 = 0x00000000;
+    const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x00000008;
     const PIPE_BUFFER_SIZE: u32 = 65536;
     const PIPE_UNLIMITED_INSTANCES: u32 = 255;
     const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
@@ -5739,6 +6136,8 @@ where
     std::thread::spawn(move || {
         let pipe_name = wide_string(&printer_pipe_name());
         let mut create_failures = 0u32;
+        let pipe_security = PrintPipeSecurity::new();
+        let security_attributes = pipe_security.attributes();
 
         loop {
             if stop_rx.try_recv().is_ok() {
@@ -5754,12 +6153,12 @@ where
                 let pipe_handle = CreateNamedPipeW(
                     pipe_name.as_ptr(),
                     PIPE_ACCESS_INBOUND,
-                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                     PIPE_UNLIMITED_INSTANCES,
                     PIPE_BUFFER_SIZE,
                     PIPE_BUFFER_SIZE,
                     0,
-                    std::ptr::null_mut(),
+                    security_attributes,
                 );
 
                 if pipe_handle == INVALID_HANDLE_VALUE {
@@ -5834,6 +6233,62 @@ where
     });
 
     Ok(stop_tx)
+}
+
+const PRINT_PIPE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)(A;;0x13019b;;;AU)";
+
+struct PrintPipeSecurity {
+    descriptor: windows::Win32::Security::PSECURITY_DESCRIPTOR,
+    attributes: windows::Win32::Security::SECURITY_ATTRIBUTES,
+}
+
+impl PrintPipeSecurity {
+    fn new() -> Box<Self> {
+        use windows::Win32::Security::{
+            Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+            PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        };
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        if let Err(e) = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                &windows::core::HSTRING::from(PRINT_PIPE_SDDL),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                None,
+            )
+        } {
+            log::error!("Print pipe keeps default security: {}", e);
+            descriptor = PSECURITY_DESCRIPTOR::default();
+        }
+        Box::new(Self {
+            descriptor,
+            attributes: SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor.0,
+                bInheritHandle: false.into(),
+            },
+        })
+    }
+
+    fn attributes(&self) -> *mut c_void {
+        if self.descriptor.0.is_null() {
+            std::ptr::null_mut()
+        } else {
+            &self.attributes as *const _ as *mut c_void
+        }
+    }
+}
+
+impl Drop for PrintPipeSecurity {
+    fn drop(&mut self) {
+        if !self.descriptor.0.is_null() {
+            unsafe {
+                windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(
+                    self.descriptor.0,
+                )))
+            };
+        }
+    }
 }
 
 pub fn is_print_pipe_alive() -> bool {

@@ -22,6 +22,7 @@ import '../../models/platform_model.dart';
 import '../widgets/app_update.dart';
 import '../widgets/dialog.dart';
 import 'home_page.dart';
+import 'server_page.dart' show kIncludeInputControl;
 
 class SettingsPage extends StatefulWidget implements PageShape {
   @override
@@ -86,6 +87,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
   var _autoRecordIncomingSession = false;
   var _autoRecordOutgoingSession = false;
   var _allowAutoDisconnect = false;
+  var _inputOffAfterSession = false;
   var _localIP = "";
   var _directAccessPort = "";
   var _fingerprint = "";
@@ -121,6 +123,8 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
     _directAccessPort = bind.mainGetOptionSync(key: kOptionDirectAccessPort);
     _allowAutoDisconnect = option2bool(kOptionAllowAutoDisconnect,
         bind.mainGetOptionSync(key: kOptionAllowAutoDisconnect));
+    _inputOffAfterSession =
+        bind.mainGetLocalOption(key: kOptionInputOffAfterSession) == "Y";
     _autoDisconnectTimeout =
         bind.mainGetOptionSync(key: kOptionAutoDisconnectTimeout);
     _hideServer =
@@ -267,7 +271,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
     final List<AbstractSettingsTile> enhancementsTiles = [];
     final enable2fa = bind.mainHasValid2FaSync();
     final List<AbstractSettingsTile> tfaTiles = [
-      SettingsTile.switchTile(
+      _SwitchTile(
         title: Text(translate('enable-2fa-title')),
         initialValue: enable2fa,
         onToggle: (v) async {
@@ -286,7 +290,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
         },
       ),
       if (enable2fa)
-        SettingsTile.switchTile(
+        _SwitchTile(
           title: Text(translate('Telegram bot')),
           initialValue: bind.mainHasValidBotSync(),
           onToggle: (v) async {
@@ -305,7 +309,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
           },
         ),
       if (enable2fa)
-        SettingsTile.switchTile(
+        _SwitchTile(
           title: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -334,7 +338,8 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
               }));
             })
     ];
-    final directIpAccessTile = SettingsTile.switchTile(
+    final directIpAccessTile = _SwitchTile.withButtons(
+        switchLabel: translate("Direct IP Access"),
         title: Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             crossAxisAlignment: CrossAxisAlignment.center,
@@ -357,6 +362,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                       padding: EdgeInsets.zero,
                       icon: Icon(
                         Icons.edit,
+                        semanticLabel: translate('Edit'),
                         size: 20,
                       ),
                       onPressed: isOptionFixed(kOptionDirectAccessPort)
@@ -385,7 +391,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
     );
     final List<AbstractSettingsTile> shareScreenTiles = [
       if (!isIOS)
-        SettingsTile.switchTile(
+        _SwitchTile(
           title: Text(translate('Deny LAN Discovery')),
           initialValue: _denyLANDiscovery,
           onToggle: isOptionFixed(kOptionEnableLanDiscovery)
@@ -438,7 +444,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
               },
       ),
 */	  
-      SettingsTile.switchTile(
+      _SwitchTile(
         title: Text(translate('Enable Recording Session')),
         initialValue: _enableRecordSession,
         onToggle: isOptionFixed(kOptionEnableRecordSession)
@@ -452,7 +458,8 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                 });
               },
       ),
-      SettingsTile.switchTile(
+      _SwitchTile.withButtons(
+        switchLabel: translate("auto_disconnect_option_tip"),
         title: Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             crossAxisAlignment: CrossAxisAlignment.center,
@@ -475,6 +482,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                       padding: EdgeInsets.zero,
                       icon: Icon(
                         Icons.edit,
+                        semanticLabel: translate('Edit'),
                         size: 20,
                       ),
                       onPressed: isOptionFixed(kOptionAutoDisconnectTimeout)
@@ -498,12 +506,30 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                     key: kOptionAllowAutoDisconnect, value: value);
                 setState(() {});
               },
-      )
+      ),
+      if (kIncludeInputControl && androidVersion >= 24)
+        _SwitchTile(
+          initialValue: _inputOffAfterSession,
+          title: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(translate("Turn off input control after each session")),
+                Text(translate("input_off_after_session_tip"),
+                    style: Theme.of(context).textTheme.bodySmall),
+              ]),
+          onToggle: (v) async {
+            await bind.mainSetLocalOption(
+                key: kOptionInputOffAfterSession, value: v ? "Y" : "");
+            setState(() {
+              _inputOffAfterSession = v;
+            });
+          },
+        ),
     ];
     if (_hasIgnoreBattery) {
       enhancementsTiles.insert(
           0,
-          SettingsTile.switchTile(
+          _SwitchTile(
               initialValue: _ignoreBatteryOpt,
               title: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -538,7 +564,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                 }
               }));
     }
-    enhancementsTiles.add(SettingsTile.switchTile(
+    enhancementsTiles.add(_SwitchTile(
         initialValue: _enableStartOnBoot,
         enabled: !(_startOnBootManaged && _enableStartOnBoot),
         title: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -588,7 +614,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
       gFFI.serverModel.androidUpdatekeepScreenOn();
     }
 
-    enhancementsTiles.add(SettingsTile.switchTile(
+    enhancementsTiles.add(_SwitchTile(
         initialValue: !_floatingWindowDisabled,
         title: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Text(translate('Floating window')),
@@ -652,7 +678,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
               ),
             ],
           ),*/
-        SettingsSection(title: Text(translate("Settings")), tiles: [
+        _CardSection(title: Text(translate("Settings")), tiles: [
           if (!disabledSettings)
 /*            SettingsTile(
                 title: Text(translate('ID/Relay Server')),
@@ -726,11 +752,11 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
             ),
           ]),*/
         if (isAndroid)
-          SettingsSection(
+          _CardSection(
             title: Text(translate("Recording")),
             tiles: [
               if (!outgoingOnly)
-              SettingsTile.switchTile(
+              _SwitchTile(
                 title:
                     Text(translate('Automatically record incoming sessions')),
                 initialValue: _autoRecordIncomingSession,
@@ -751,7 +777,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                       },
               ),
               if (!incommingOnly)
-                SettingsTile.switchTile(
+                _SwitchTile(
                   title:
                       Text(translate('Automatically record outgoing sessions')),
                   initialValue: _autoRecordOutgoingSession,
@@ -781,20 +807,23 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
             !disabledSettings &&
             !outgoingOnly &&
             !hideSecuritySettings)
-          SettingsSection(title: Text('2FA'), tiles: tfaTiles),
+          _CardSection(title: Text('2FA'), tiles: tfaTiles),
         if ((isAndroid || isIOS) &&
             !disabledSettings &&
             !outgoingOnly &&
             !hideSecuritySettings)
-          SettingsSection(
+          _CardSection(
             title: Text(translate("Share Screen")),
             tiles: shareScreenTiles,
           ),
         if (!bind.isIncomingOnly()) defaultDisplaySection(),
-        SettingsSection(
+        _CardSection(
             title: Text(translate("Network")),
             tiles: [
-              SettingsTile.switchTile(
+              _SwitchTile.withButtons(
+                switchLabel: translate(isBrandedBuild
+                    ? "Use Default Network"
+                    : "Use HopToDesk Network"),
                 title: Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     crossAxisAlignment: CrossAxisAlignment.center,
@@ -841,6 +870,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                               padding: EdgeInsets.zero,
                               icon: Icon(
                                 Icons.edit,
+                                semanticLabel: translate('Edit'),
                                 size: 20,
                               ),
                               onPressed: () async {
@@ -881,7 +911,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                 },
               ),
               if (showDirectIpAccess) directIpAccessTile,
-              SettingsTile.switchTile(
+              _SwitchTile(
                 title: Text(translate('Allow Direct Connections')),
                 initialValue: _allowDirectConnections,
                 enabled: !isOptionFixed(kOptionAllowDirectConnections),
@@ -903,11 +933,11 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
             !disabledSettings &&
             !outgoingOnly &&
             !hideSecuritySettings)
-          SettingsSection(
+          _CardSection(
             title: Text(translate("Enhancements")),
             tiles: enhancementsTiles,
           ),
-        SettingsSection(
+        _CardSection(
           title: Text(translate("About")),
           tiles: [
             SettingsTile(
@@ -931,7 +961,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
               SettingsTile(
                   onPressed: (context) => checkForAppUpdates(),
                   title: Text(translate('Check for updates')),
-                  leading: Icon(Icons.system_update)),
+                  leading: Icon(Icons.refresh)),
 /*            
 			SettingsTile(
                 title: Text(translate("Build Date")),
@@ -975,7 +1005,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
   }
 
   defaultDisplaySection() {
-    return SettingsSection(
+    return _CardSection(
       title: Text(translate("Display Settings")),
       tiles: [
         SettingsTile(
@@ -1135,12 +1165,13 @@ class __DisplayPageState extends State<_DisplayPage> {
       appBar: AppBar(
         leading: IconButton(
             onPressed: () => Navigator.pop(context),
-            icon: Icon(Icons.arrow_back_ios)),
+            icon: Icon(Icons.arrow_back_ios,
+                semanticLabel: translate('Back'))),
         title: Text(translate('Display Settings')),
         centerTitle: true,
       ),
       body: SettingsList(sections: [
-        SettingsSection(
+        _CardSection(
           tiles: [
             _getPopupDialogRadioEntry(
               title: 'Default View Style',
@@ -1197,7 +1228,7 @@ class __DisplayPageState extends State<_DisplayPage> {
             ),
           ],
         ),
-        SettingsSection(
+        _CardSection(
           title: Text(translate('Other Default Options')),
           tiles:
               otherDefaultSettings().map((e) => otherRow(e.$1, e.$2)).toList(),
@@ -1209,7 +1240,7 @@ class __DisplayPageState extends State<_DisplayPage> {
   SettingsTile otherRow(String label, String key) {
     final value = bind.mainGetUserDefaultOption(key: key) == 'Y';
     final isOptFixed = isOptionFixed(key);
-    return SettingsTile.switchTile(
+    return _SwitchTile(
       initialValue: value,
       title: Text(translate(label)),
       onToggle: isOptFixed
@@ -1242,7 +1273,8 @@ class __ManageTrustedDevicesState extends State<_ManageTrustedDevices> {
         centerTitle: true,
         actions: [
           Obx(() => IconButton(
-              icon: Icon(Icons.delete, color: Colors.white),
+              icon: Icon(Icons.delete,
+                  color: Colors.white, semanticLabel: translate('Delete')),
               onPressed: selectedDevices.isEmpty
                   ? null
                   : () {
@@ -1523,7 +1555,8 @@ Future<String?> changeCustomApiUrl(String currentUrl) async {
                         isCollapsed: true,
                         suffix: IconButton(
                             padding: EdgeInsets.zero,
-                            icon: const Icon(Icons.clear, size: 16),
+                            icon: Icon(Icons.clear,
+                                size: 16, semanticLabel: translate('Clear')),
                             onPressed: () => controller.clear()),
                         errorText: errorText.isEmpty ? null : errorText),
                     controller: controller,
@@ -1698,4 +1731,117 @@ Future<String?> changeCustomApiUrl(String currentUrl) async {
     );
   });
   return result;
+}
+
+class _SwitchTile extends SettingsTile {
+  _SwitchTile({
+    required super.initialValue,
+    required super.onToggle,
+    required super.title,
+    super.enabled,
+  }) : super.switchTile();
+
+  _SwitchTile.withButtons({
+    required bool initialValue,
+    required Function(bool value)? onToggle,
+    required Widget title,
+    required String switchLabel,
+    bool enabled = true,
+  }) : super.switchTile(
+          initialValue: initialValue,
+          onToggle: onToggle,
+          title: title,
+          enabled: enabled,
+          trailing: _NamedSwitch(
+            label: switchLabel,
+            value: initialValue,
+            onChanged: onToggle,
+            enabled: enabled,
+          ),
+        );
+
+  @override
+  Widget build(BuildContext context) {
+    final tile = super.build(context);
+    return trailing == null ? MergeSemantics(child: tile) : tile;
+  }
+}
+
+class _NamedSwitch extends StatelessWidget {
+  const _NamedSwitch({
+    required this.label,
+    required this.value,
+    required this.onChanged,
+    required this.enabled,
+  });
+
+  static const double _materialSwitchWidth = 59;
+  static const double _trailingSlotExtraPadding = 8;
+
+  final String label;
+  final bool value;
+  final Function(bool value)? onChanged;
+  final bool enabled;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = SettingsTheme.of(context);
+    final toggle = MergeSemantics(
+      child: Semantics(
+        label: label,
+        child: Switch.adaptive(
+          value: value,
+          onChanged: onChanged,
+          activeColor: enabled ? null : theme.themeData.inactiveTitleColor,
+        ),
+      ),
+    );
+    if (theme.platform != DevicePlatform.android) return toggle;
+    return Align(
+      alignment: AlignmentDirectional.centerStart,
+      widthFactor: (_materialSwitchWidth - _trailingSlotExtraPadding) /
+          _materialSwitchWidth,
+      heightFactor: 1,
+      child: toggle,
+    );
+  }
+}
+
+class _CardSection extends AbstractSettingsSection {
+  const _CardSection({required this.tiles, this.title, Key? key})
+      : super(key: key);
+
+  final List<AbstractSettingsTile> tiles;
+  final Widget? title;
+
+  @override
+  Widget build(BuildContext context) {
+    if (SettingsTheme.of(context).platform != DevicePlatform.android) {
+      return SettingsSection(title: title, tiles: tiles);
+    }
+    return Card(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(13)),
+      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (title != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 15, 24, 4),
+              child: DefaultTextStyle(
+                style: Theme.of(context)
+                        .textTheme
+                        .titleLarge
+                        ?.merge(const TextStyle(fontWeight: FontWeight.bold)) ??
+                    const TextStyle(fontWeight: FontWeight.bold),
+                child: title!,
+              ),
+            ),
+          ...tiles,
+          const SizedBox(height: 6),
+        ],
+      ),
+    );
+  }
 }

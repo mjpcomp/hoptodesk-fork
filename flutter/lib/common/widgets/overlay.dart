@@ -96,18 +96,20 @@ class DraggableChatWindow extends StatelessWidget {
                   onPressed: () {
                     chatModel.hideChatWindowOverlay();
                   },
-                  icon: const Icon(
+                  icon: Icon(
                     Icons.keyboard_arrow_down,
                     color: Colors.white,
+                    semanticLabel: translate('Minimize'),
                   )),
               IconButton(
                   onPressed: () {
                     chatModel.hideChatWindowOverlay();
                     chatModel.hideChatIconOverlay();
                   },
-                  icon: const Icon(
+                  icon: Icon(
                     Icons.close,
                     color: Colors.white,
+                    semanticLabel: translate('Close'),
                   ))
             ],
           )
@@ -213,19 +215,22 @@ class DraggableMobileActions extends StatelessWidget {
                             color: Colors.white,
                             onPressed: onBackPressed,
                             splashRadius: kDesktopIconButtonSplashRadius,
-                            icon: const Icon(Icons.arrow_back),
+                            icon: Icon(Icons.arrow_back,
+                                semanticLabel: translate('Back')),
                             iconSize: 24 * scale),
                         IconButton(
                             color: Colors.white,
                             onPressed: onHomePressed,
                             splashRadius: kDesktopIconButtonSplashRadius,
-                            icon: const Icon(Icons.home),
+                            icon: Icon(Icons.home,
+                                semanticLabel: translate('Home')),
                             iconSize: 24 * scale),
                         IconButton(
                             color: Colors.white,
                             onPressed: onRecentPressed,
                             splashRadius: kDesktopIconButtonSplashRadius,
-                            icon: const Icon(Icons.more_horiz),
+                            icon: Icon(Icons.more_horiz,
+                                semanticLabel: translate('Recent apps')),
                             iconSize: 24 * scale),
                         const VerticalDivider(
                           width: 0,
@@ -237,7 +242,8 @@ class DraggableMobileActions extends StatelessWidget {
                             color: Colors.white,
                             onPressed: onHidePressed,
                             splashRadius: kDesktopIconButtonSplashRadius,
-                            icon: const Icon(Icons.keyboard_arrow_down),
+                            icon: Icon(Icons.keyboard_arrow_down,
+                                semanticLabel: translate('Hide Toolbar')),
                             iconSize: 24 * scale),
                       ],
                     ),

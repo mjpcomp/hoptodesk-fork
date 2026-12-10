@@ -535,6 +535,7 @@ Future<bool?> loginDialog() async {
                 .titleLarge
                 ?.color
                 ?.withOpacity(0.55),
+            semanticLabel: translate('Close'),
           ),
           onTap: onDialogCancel,
           hoverColor: Colors.red,

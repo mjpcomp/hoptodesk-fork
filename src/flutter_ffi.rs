@@ -179,6 +179,8 @@ pub fn session_add_sync(
     conn_token: Option<String>,
     tokenex: Option<String>,
 ) -> SyncReturn<String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    crate::dashboard_devices::apply_session_network(&id);
     if let Err(e) = session_add(
         &session_id,
         &id,
@@ -1042,6 +1044,46 @@ pub fn main_uri_prefix_sync() -> SyncReturn<String> {
     SyncReturn(crate::get_uri_prefix())
 }
 
+pub fn main_dashboard_devices_tab_shown() -> SyncReturn<bool> {
+    SyncReturn(crate::dashboard_devices::tab_shown())
+}
+
+pub fn main_dashboard_devices_state() -> SyncReturn<String> {
+    SyncReturn(crate::dashboard_devices::state())
+}
+
+pub fn main_dashboard_devices_sign_in() -> String {
+    crate::dashboard_devices::start_app_sign_in()
+}
+
+pub fn main_dashboard_devices_finish_sign_in(query: String) -> SyncReturn<bool> {
+    SyncReturn(crate::dashboard_devices::finish_app_sign_in(query))
+}
+
+pub fn main_dashboard_devices_cancel_sign_in() {
+    crate::dashboard_devices::cancel_sign_in();
+}
+
+pub fn main_dashboard_devices_refresh() {
+    crate::dashboard_devices::refresh();
+}
+
+pub fn main_dashboard_devices_clear_error() {
+    crate::dashboard_devices::clear_error();
+}
+
+pub fn main_dashboard_devices_connect(id: String) -> String {
+    crate::dashboard_devices::app_connect(id)
+}
+
+pub fn main_dashboard_devices_wake(id: String) -> String {
+    crate::dashboard_devices::app_wake(id)
+}
+
+pub fn main_dashboard_devices_sign_out() {
+    crate::dashboard_devices::sign_out();
+}
+
 pub fn main_get_license() -> String {
     "".to_owned()
 }
@@ -1875,7 +1917,7 @@ pub fn main_get_mouse_time() -> f64 {
 pub fn main_wol(id: String) {
     // TODO: move send_wol outside.
     #[cfg(not(any(target_os = "ios")))]
-    crate::lan::send_wol(id)
+    crate::lan::send_wol(id);
 }
 
 pub fn main_create_shortcut(_id: String) {

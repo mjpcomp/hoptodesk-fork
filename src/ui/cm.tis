@@ -35,8 +35,12 @@ var cm_shield = <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strok
 var cm_chat = <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>;
 var cm_alert = <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>;
 
+function rightsLocked(c, name) {
+    return c.rights_locked.indexOf(name) >= 0;
+}
+
 function deniedByPolicy(c, name) {
-    return !c[name] && handler.is_permission_denied(name);
+    return !c[name] && (handler.is_permission_denied(name) || rightsLocked(c, name));
 }
 
 function permLocked(c, name) {
@@ -87,7 +91,7 @@ class Body: Reactor.Component
         var ti = c.tech_identity;
         var ti_verified = ti && ti.verified && isSafePngDataUrl(ti.png);
         var ti_unverified = ti && !ti_verified;
-        var shown_name = ti_verified ? ti.display_name : c.name;
+        var shown_name = ti_verified ? ti.display_name : (c.technician || c.name);
         var has_chat = !(c.is_file_transfer || c.port_forward);
         var show_perms = !(c.is_file_transfer || c.port_forward || disconnected);
         var show_input_perms = !(c.is_view_camera || c.is_terminal);
@@ -111,7 +115,7 @@ class Body: Reactor.Component
                     {avatarBox(c, ti_verified)}
                     <div .who-text>
                     <div .name>{shown_name}</div>
-                    {ti_verified ?
+                    {ti_verified || c.technician ?
                         <div .verified>{cm_shield}<span>{translate('Verified')}</span></div> :
                         <div .peer-id>{c.peer_id}</div>}
                     {status}
@@ -163,6 +167,10 @@ class Body: Reactor.Component
                                 {permChip(c, "recording", cm_recording, 'Recording')}
                                 {is_win || is_osx ? permChip(c, "block_input", cm_block_input, 'Block user input') : ""}
                                 {c.is_view_camera ? permChip(c, "camera", cm_camera, 'Camera') : ""}
+                                {rightsLocked(c, "terminal") ? permChip(c, "terminal", cm_lock, 'Remote Terminal') : ""}
+                                {rightsLocked(c, "tunnel") ? permChip(c, "tunnel", cm_lock, 'TCP Tunneling') : ""}
+                                {rightsLocked(c, "printing") ? permChip(c, "printing", cm_lock, 'Remote Printing') : ""}
+                                {rightsLocked(c, "switch_sides") ? permChip(c, "switch_sides", cm_lock, 'Switch Sides') : ""}
                             </div>}
                     </div> : ""}
                 {c.port_forward ? <div .note .quiet>Port Forwarding: {c.port_forward}</div> : ""}
@@ -181,7 +189,7 @@ class Body: Reactor.Component
                     <div .buttons .footer>
                         <button #decline_invite .control .outline>{translate("Dismiss")}</button>
                         <button #accept_invite .control .button>{translate("Accept")}</button>
-                        {auth && !disconnected ? <button .button tabindex="-1" #disconnect>{translate('Disconnect')}</button> : ""}
+                        {auth && !disconnected ? <button .button tabindex="-1" #disconnect>{translate(c.from_switch && !c.keyboard ? 'Stop Screen Share' : 'Disconnect')}</button> : ""}
                     </div>
                     :
                     <div .buttons-block>
@@ -191,7 +199,7 @@ class Body: Reactor.Component
                         {!auth ? <button #dismiss .control .outline>{translate('Dismiss')}</button> : "" }
                         {!auth && show_accept_btn ? <button #accept .control .button>{translate('Accept')}</button> : "" }
                         {auth && has_chat ? <button .chaticon .control .outline tabindex="0" title={translate('Chat')}>{cm_chat}<span>{translate('Chat')}</span></button> : ""}
-                        {auth && !disconnected ? <button .button tabindex="-1" #disconnect>{translate('Disconnect')}</button> : ""}
+                        {auth && !disconnected ? <button .button tabindex="-1" #disconnect>{translate(c.from_switch && !c.keyboard ? 'Stop Screen Share' : 'Disconnect')}</button> : ""}
                     </div>
                     </div>
                 }
@@ -592,7 +600,9 @@ function bring_to_top(idx=-1) {
 handler.addConnection = function(id, is_file_transfer, is_view_camera, port_forward,
     peer_id, name, authorized,
     keyboard, clipboard, audio, file, restart, recording, block_input, camera,
-    security_numbers, avatar_image, from_switch, is_invite, is_terminal, secured, guest_timeout = 0, guest_auto_accept = true, countdown_by_policy = false) {
+    security_numbers, avatar_image, from_switch, is_invite, is_terminal, secured, guest_timeout = 0, guest_auto_accept = true, countdown_by_policy = false,
+    rights_locked = "", technician = "") {
+    var locked_rights = rights_locked ? rights_locked.split(",") : [];
     var conn;
     connections.map(function(c) {
 		if (c.id == id) conn = c;
@@ -600,6 +610,16 @@ handler.addConnection = function(id, is_file_transfer, is_view_camera, port_forw
     if (conn) {
         var accepted_now = authorized && !conn.authorized;
         conn.authorized = authorized;
+        conn.rights_locked = locked_rights;
+        if (technician) conn.technician = technician;
+        if (!keyboard) conn.keyboard = false;
+        if (!clipboard) conn.clipboard = false;
+        if (!audio) conn.audio = false;
+        if (!file) conn.file = false;
+        if (!restart) conn.restart = false;
+        if (!recording) conn.recording = false;
+        if (!block_input) conn.block_input = false;
+        if (!camera) conn.camera = false;
         if (guest_timeout > 0 && !conn.guest_timeout) {
             conn.guest_timeout = guest_timeout;
             conn.guest_seconds_left = guest_timeout;
@@ -638,6 +658,8 @@ handler.addConnection = function(id, is_file_transfer, is_view_camera, port_forw
         guest_seconds_left: guest_timeout || 0,
         guest_auto_accept: guest_auto_accept,
         countdown_by_policy: countdown_by_policy,
+        rights_locked: locked_rights,
+        technician: technician,
         incoming_link_dashboard: false,
         link_dashboard_account_name: "",
         link_dashboard_existing_account_name: "",
@@ -655,7 +677,9 @@ handler.addConnection = function(id, is_file_transfer, is_view_camera, port_forw
     update();
     self.timer(1ms, adjustHeader);
     
-    if (conn.from_switch || (cm_silent && !needs_answer_here(conn))) {
+    if (conn.from_switch) {
+        bring_to_top();
+    } else if (cm_silent && !needs_answer_here(conn)) {
         minimize_cm();
     } else {
         bring_to_top();

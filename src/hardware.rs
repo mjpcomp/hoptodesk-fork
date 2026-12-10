@@ -5,6 +5,7 @@ use std::sync::{Once, OnceLock};
 
 const MAX_MEMORY_MODULES: usize = 32;
 const MAX_DRIVES: usize = 16;
+const MAX_GPUS: usize = 8;
 const MAX_TEXT: usize = 120;
 
 static HARDWARE: OnceLock<Value> = OnceLock::new();
@@ -32,6 +33,7 @@ struct Hardware {
     board: String,
     memory: Vec<Value>,
     drives: Vec<Value>,
+    gpus: Vec<Value>,
 }
 
 fn collect() -> Value {
@@ -69,6 +71,9 @@ fn to_json(hw: Hardware) -> Value {
     }
     if !hw.drives.is_empty() {
         out.insert("drives".into(), Value::Array(hw.drives.into_iter().take(MAX_DRIVES).collect()));
+    }
+    if !hw.gpus.is_empty() {
+        out.insert("gpus".into(), Value::Array(hw.gpus.into_iter().take(MAX_GPUS).collect()));
     }
     Value::Object(out)
 }
@@ -163,6 +168,22 @@ fn drive(model: &str, size_bytes: u64, bus: &str) -> Option<Value> {
         d.insert("bus".into(), json!(bus));
     }
     Some(Value::Object(d))
+}
+
+fn gpu(model: &str, memory_mb: u64, cores: u64) -> Option<Value> {
+    let model = clean(model);
+    if model.is_empty() {
+        return None;
+    }
+    let mut g = Map::new();
+    g.insert("model".into(), json!(model));
+    if memory_mb > 0 {
+        g.insert("memory_mb".into(), json!(memory_mb));
+    }
+    if cores > 0 {
+        g.insert("cores".into(), json!(cores));
+    }
+    Some(Value::Object(g))
 }
 
 struct SmbiosEntry<'a> {
@@ -295,6 +316,7 @@ fn platform_collect(hw: &mut Hardware) {
     if let Some(table) = windows_smbios() {
         apply_smbios(hw, &table);
     }
+    hw.gpus = windows_gpus();
     let unfinished_read = hbb_common::config::Config::path("HardwareReadUnfinished");
     if unfinished_read.exists() {
         hbb_common::log::warn!("Drive models stay off: the system stopped during an earlier drive read");
@@ -322,6 +344,109 @@ fn windows_smbios() -> Option<Vec<u8>> {
     }
     let len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
     buf.get(8..8 + len.min(got - 8)).map(|t| t.to_vec())
+}
+
+#[cfg(windows)]
+fn wide_text(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+#[cfg(windows)]
+fn windows_gpus() -> Vec<Value> {
+    unsafe { kernel_gpus() }.unwrap_or_else(display_device_gpus)
+}
+
+#[cfg(windows)]
+unsafe fn kernel_gpus() -> Option<Vec<Value>> {
+    use windows::Wdk::Graphics::Direct3D::*;
+    use windows::Win32::Foundation::NTSTATUS;
+    type EnumAdapters = unsafe extern "system" fn(*mut D3DKMT_ENUMADAPTERS2) -> NTSTATUS;
+    type QueryAdapterInfo = unsafe extern "system" fn(*mut D3DKMT_QUERYADAPTERINFO) -> NTSTATUS;
+    type CloseAdapter = unsafe extern "system" fn(*const D3DKMT_CLOSEADAPTER) -> NTSTATUS;
+    const SOFTWARE_DEVICE: u32 = 1 << 2;
+    const INDIRECT_DISPLAY_DEVICE: u32 = 1 << 6;
+    const COMPUTE_ONLY: u32 = 1 << 11;
+    let gdi = hbb_common::libloading::Library::new("gdi32.dll").ok()?;
+    let enum_adapters = gdi.get::<EnumAdapters>(b"D3DKMTEnumAdapters2\0").ok()?;
+    let query_info = gdi.get::<QueryAdapterInfo>(b"D3DKMTQueryAdapterInfo\0").ok()?;
+    let close_adapter = gdi.get::<CloseAdapter>(b"D3DKMTCloseAdapter\0").ok()?;
+    let mut list = D3DKMT_ENUMADAPTERS2::default();
+    if enum_adapters(&mut list).is_err() {
+        return None;
+    }
+    let mut adapters = vec![D3DKMT_ADAPTERINFO::default(); list.NumAdapters as usize];
+    list.pAdapters = adapters.as_mut_ptr();
+    if enum_adapters(&mut list).is_err() {
+        return None;
+    }
+    adapters.truncate(list.NumAdapters as usize);
+    let query = |adapter: u32, kind: KMTQUERYADAPTERINFOTYPE, out: *mut core::ffi::c_void, size: usize| {
+        let mut info = D3DKMT_QUERYADAPTERINFO {
+            hAdapter: adapter,
+            Type: kind,
+            pPrivateDriverData: out,
+            PrivateDriverDataSize: size as u32,
+        };
+        query_info(&mut info).is_ok()
+    };
+    let mut gpus = Vec::new();
+    for adapter in &adapters {
+        let mut kind = D3DKMT_ADAPTERTYPE::default();
+        let skip = query(
+            adapter.hAdapter,
+            KMTQAITYPE_ADAPTERTYPE,
+            &mut kind as *mut D3DKMT_ADAPTERTYPE as _,
+            std::mem::size_of::<D3DKMT_ADAPTERTYPE>(),
+        ) && kind.Anonymous.Value & (SOFTWARE_DEVICE | INDIRECT_DISPLAY_DEVICE | COMPUTE_ONLY) != 0;
+        let mut names = D3DKMT_ADAPTERREGISTRYINFO::default();
+        if !skip
+            && query(
+                adapter.hAdapter,
+                KMTQAITYPE_ADAPTERREGISTRYINFO,
+                &mut names as *mut D3DKMT_ADAPTERREGISTRYINFO as _,
+                std::mem::size_of::<D3DKMT_ADAPTERREGISTRYINFO>(),
+            )
+        {
+            let mut sizes = D3DKMT_SEGMENTSIZEINFO::default();
+            let dedicated = if query(
+                adapter.hAdapter,
+                KMTQAITYPE_GETSEGMENTSIZE,
+                &mut sizes as *mut D3DKMT_SEGMENTSIZEINFO as _,
+                std::mem::size_of::<D3DKMT_SEGMENTSIZEINFO>(),
+            ) {
+                sizes.DedicatedVideoMemorySize / 1_048_576
+            } else {
+                0
+            };
+            gpus.extend(gpu(&wide_text(&names.AdapterString), dedicated, 0));
+        }
+        let _ = close_adapter(&D3DKMT_CLOSEADAPTER { hAdapter: adapter.hAdapter });
+    }
+    Some(gpus)
+}
+
+#[cfg(windows)]
+fn display_device_gpus() -> Vec<Value> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayDevicesW, DISPLAY_DEVICEW, DISPLAY_DEVICE_MIRRORING_DRIVER, DISPLAY_DEVICE_RDPUDD, DISPLAY_DEVICE_REMOTE,
+    };
+    let mut names: Vec<String> = Vec::new();
+    for index in 0..32 {
+        let mut device = DISPLAY_DEVICEW { cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+        if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), index, &mut device, 0) }.as_bool() {
+            break;
+        }
+        if device.StateFlags.0 & (DISPLAY_DEVICE_MIRRORING_DRIVER.0 | DISPLAY_DEVICE_RDPUDD.0 | DISPLAY_DEVICE_REMOTE.0) != 0 {
+            continue;
+        }
+        let name = clean(&wide_text(&device.DeviceString));
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names.iter().filter_map(|name| gpu(name, 0, 0)).collect()
 }
 
 #[cfg(windows)]
@@ -437,7 +562,14 @@ unsafe fn windows_drive(handle: windows::Win32::Foundation::HANDLE) -> Option<Va
 #[cfg(target_os = "macos")]
 fn platform_collect(hw: &mut Hardware) {
     let Ok(output) = std::process::Command::new("/usr/sbin/system_profiler")
-        .args(["-json", "SPHardwareDataType", "SPMemoryDataType", "SPNVMeDataType", "SPSerialATADataType"])
+        .args([
+            "-json",
+            "SPHardwareDataType",
+            "SPMemoryDataType",
+            "SPNVMeDataType",
+            "SPSerialATADataType",
+            "SPDisplaysDataType",
+        ])
         .output()
     else {
         return;
@@ -511,6 +643,12 @@ fn apply_mac_report(hw: &mut Hardware, report: &Value) {
             }
         }
     }
+    for item in report["SPDisplaysDataType"].as_array().into_iter().flatten() {
+        let model = text(item, "sppci_model");
+        let model = if model.is_empty() { text(item, "_name") } else { model };
+        let cores = text(item, "sppci_cores").parse::<u64>().unwrap_or(0);
+        hw.gpus.extend(gpu(&model, mac_size_mb(&text(item, "spdisplays_vram")), cores));
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -573,6 +711,85 @@ fn platform_collect(hw: &mut Hardware) {
         hw.board = joined(&dmi("board_vendor"), &dmi("board_name"));
     }
     hw.drives = linux_drives();
+    hw.gpus = linux_gpus();
+}
+
+#[cfg(target_os = "linux")]
+fn linux_gpus() -> Vec<Value> {
+    let read = |path: &std::path::Path| std::fs::read_to_string(path).map(|s| s.trim().to_string()).unwrap_or_default();
+    let pci_ids = ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids", "/usr/share/pci.ids"]
+        .iter()
+        .find_map(|path| std::fs::read_to_string(path).ok());
+    let mut addresses: Vec<String> = std::fs::read_dir("/sys/bus/pci/devices")
+        .map(|dir| dir.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    addresses.sort();
+    let mut gpus = Vec::new();
+    for address in addresses {
+        let dir = std::path::Path::new("/sys/bus/pci/devices").join(&address);
+        if !read(&dir.join("class")).starts_with("0x03") {
+            continue;
+        }
+        let id = |name: &str| u16::from_str_radix(read(&dir.join(name)).trim_start_matches("0x"), 16).ok();
+        let (Some(vendor), Some(device)) = (id("vendor"), id("device")) else {
+            continue;
+        };
+        let nvidia_info = read(&std::path::Path::new("/proc/driver/nvidia/gpus").join(&address).join("information"));
+        let model = nvidia_info
+            .lines()
+            .find_map(|line| line.strip_prefix("Model:"))
+            .map(|m| m.trim().to_string())
+            .or_else(|| pci_name(pci_ids.as_deref().unwrap_or(""), vendor, device))
+            .unwrap_or_default();
+        let memory_mb = read(&dir.join("mem_info_vram_total")).parse::<u64>().unwrap_or(0) / 1_048_576;
+        gpus.extend(gpu(&model, memory_mb, 0));
+    }
+    gpus
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn pci_name(ids: &str, vendor: u16, device: u16) -> Option<String> {
+    let vendor_hex = format!("{vendor:04x}");
+    let device_hex = format!("{device:04x}");
+    let mut vendor_name: Option<&str> = None;
+    let mut device_name: Option<&str> = None;
+    for line in ids.lines() {
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        if vendor_name.is_none() {
+            vendor_name = line.strip_prefix(&vendor_hex).and_then(|rest| rest.strip_prefix("  ")).map(str::trim);
+            continue;
+        }
+        if !line.starts_with('\t') {
+            break;
+        }
+        if let Some(name) = line.strip_prefix('\t').and_then(|l| l.strip_prefix(&device_hex)).and_then(|rest| rest.strip_prefix("  ")) {
+            device_name = Some(name.trim());
+            break;
+        }
+    }
+    let short = match vendor {
+        0x10de => "NVIDIA",
+        0x1002 => "AMD",
+        0x8086 => "Intel",
+        0x1a03 => "ASPEED",
+        0x1234 => "QEMU",
+        0x102b => "Matrox",
+        0x15ad => "VMware",
+        0x1af4 | 0x1b36 => "Red Hat",
+        0x1414 => "Microsoft",
+        0x80ee => "VirtualBox",
+        _ => vendor_name?,
+    };
+    let Some(name) = device_name else {
+        return Some(short.to_string());
+    };
+    let name = match (name.rfind('['), name.ends_with(']')) {
+        (Some(open), true) => &name[open + 1..name.len() - 1],
+        _ => name,
+    };
+    Some(joined(short, name))
 }
 
 #[cfg(target_os = "linux")]
@@ -677,5 +894,62 @@ mod tests {
         assert_eq!(clean("00000000"), "");
         assert_eq!(clean("  Dell   Inc. "), "Dell Inc.");
         assert_eq!(clean("A"), "A");
+    }
+
+    #[test]
+    fn names_graphics_cards_from_pci_ids() {
+        let ids = "# comment\n\
+            1002  Advanced Micro Devices, Inc. [AMD/ATI]\n\
+            \t73bf  Navi 21 [Radeon RX 6800/6800 XT / 6900 XT]\n\
+            \t\t1002 0e3a  Radeon RX 6900 XT\n\
+            10de  NVIDIA Corporation\n\
+            \t1c82  GP107 [GeForce GTX 1050 Ti]\n\
+            \t2206  GA102 [GeForce RTX 3080]\n\
+            1234  Technical Corp.\n\
+            \t1111  QEMU Virtual Video Controller\n\
+            8086  Intel Corporation\n\
+            \t5916  HD Graphics 620\n\
+            \t9bc5  CometLake-S GT2 [UHD Graphics 630]\n";
+        assert_eq!(pci_name(ids, 0x10de, 0x2206).as_deref(), Some("NVIDIA GeForce RTX 3080"));
+        assert_eq!(pci_name(ids, 0x1002, 0x73bf).as_deref(), Some("AMD Radeon RX 6800/6800 XT / 6900 XT"));
+        assert_eq!(pci_name(ids, 0x8086, 0x9bc5).as_deref(), Some("Intel UHD Graphics 630"));
+        assert_eq!(pci_name(ids, 0x8086, 0x5916).as_deref(), Some("Intel HD Graphics 620"));
+        assert_eq!(pci_name(ids, 0x1234, 0x1111).as_deref(), Some("QEMU Virtual Video Controller"));
+        assert_eq!(pci_name(ids, 0x1002, 0x150e).as_deref(), Some("AMD"));
+        assert_eq!(pci_name(ids, 0x1b36, 0x0100).as_deref(), Some("Red Hat"));
+        assert_eq!(pci_name("", 0x10de, 0x2206).as_deref(), Some("NVIDIA"));
+        assert_eq!(pci_name(ids, 0xabcd, 0x0001), None);
+    }
+
+    #[test]
+    fn graphics_card_entries_skip_empty_names() {
+        assert_eq!(gpu("NVIDIA GeForce RTX 3060", 12288, 0), Some(json!({ "model": "NVIDIA GeForce RTX 3060", "memory_mb": 12288 })));
+        assert_eq!(gpu("Apple M2 Pro", 0, 19), Some(json!({ "model": "Apple M2 Pro", "cores": 19 })));
+        assert_eq!(gpu("  ", 4096, 0), None);
+        let mut hw = Hardware::default();
+        hw.gpus = (0..10).filter_map(|n| gpu(&format!("GPU {n}"), 0, 0)).collect();
+        assert_eq!(to_json(hw)["gpus"].as_array().map(Vec::len), Some(MAX_GPUS));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reads_graphics_from_mac_report() {
+        let report = json!({
+            "SPDisplaysDataType": [
+                { "_name": "Apple M2 Pro", "sppci_model": "Apple M2 Pro", "sppci_cores": "19", "sppci_device_type": "spdisplays_gpu" },
+                { "_name": "Intel UHD Graphics 630", "sppci_model": "Intel UHD Graphics 630", "spdisplays_vram_shared": "1536 MB" },
+                { "_name": "AMD Radeon Pro 5500M", "sppci_model": "AMD Radeon Pro 5500M", "spdisplays_vram": "4 GB" }
+            ]
+        });
+        let mut hw = Hardware::default();
+        apply_mac_report(&mut hw, &report);
+        assert_eq!(
+            Value::Array(hw.gpus),
+            json!([
+                { "model": "Apple M2 Pro", "cores": 19 },
+                { "model": "Intel UHD Graphics 630" },
+                { "model": "AMD Radeon Pro 5500M", "memory_mb": 4096 }
+            ])
+        );
     }
 }

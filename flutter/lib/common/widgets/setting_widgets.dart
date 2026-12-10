@@ -203,13 +203,21 @@ List<Widget> ServerConfigImportExportWidgets(
   return [
     Tooltip(
       message: translate('Import server config'),
+      excludeFromSemantics: true,
       child: IconButton(
-          icon: Icon(Icons.paste, color: Colors.grey), onPressed: import),
+          icon: Icon(Icons.paste,
+              color: Colors.grey,
+              semanticLabel: translate('Import server config')),
+          onPressed: import),
     ),
     Tooltip(
         message: translate('Export Server Config'),
+        excludeFromSemantics: true,
         child: IconButton(
-            icon: Icon(Icons.copy, color: Colors.grey), onPressed: export))
+            icon: Icon(Icons.copy,
+                color: Colors.grey,
+                semanticLabel: translate('Export Server Config')),
+            onPressed: export))
   ];
 }
 

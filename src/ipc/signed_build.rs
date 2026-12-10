@@ -13,9 +13,13 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    core::{w, PCWSTR},
+    core::{s, w, PCSTR, PCWSTR},
     Win32::{
         Foundation::{HANDLE, HWND, INVALID_HANDLE_VALUE},
+        Security::Cryptography::{
+            CertGetNameStringW, CERT_CONTEXT, CERT_NAME_ATTR_TYPE, szOID_DEVICE_SERIAL_NUMBER,
+            szOID_ORGANIZATION_NAME,
+        },
         Security::WinTrust::{
             WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain,
             WTHelperProvDataFromStateData, WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2,
@@ -33,9 +37,15 @@ use windows::{
 const FIXED_FILE_INFO_SIGNATURE: u32 = 0xFEEF_04BD;
 const REMEMBERED_FILES: usize = 8;
 const OWN_IDENTITY_RETRY: Duration = Duration::from_secs(60);
+const PUBLISHER_FIELDS: [PCSTR; 4] = [
+    szOID_ORGANIZATION_NAME,
+    szOID_DEVICE_SERIAL_NUMBER,
+    s!("1.3.6.1.4.1.311.60.2.1.3"),
+    s!("1.3.6.1.4.1.311.60.2.1.2"),
+];
 
 struct BuildIdentity {
-    publisher: Vec<u8>,
+    publisher: Vec<String>,
     product: String,
     version: u64,
 }
@@ -83,28 +93,7 @@ pub(super) fn is_same_app_not_older(peer_exe: &Path, current_exe: &Path) -> bool
     if let Some((_, accepted)) = verdicts.iter().find(|(known, _)| *known == stamp) {
         return *accepted;
     }
-    let accepted = match identity(&file, peer_exe) {
-        Ok(peer) if peer.publisher != own.publisher => {
-            log::warn!("Another build is signed by a different publisher: {}", peer_exe.display());
-            false
-        }
-        Ok(peer) if peer.product != own.product => {
-            log::warn!(
-                "Another build is a different product '{}': {}",
-                peer.product,
-                peer_exe.display()
-            );
-            false
-        }
-        Ok(peer) if peer.version < own.version => {
-            log::warn!(
-                "Another build is older ({} < {}): {}",
-                version_text(peer.version),
-                version_text(own.version),
-                peer_exe.display()
-            );
-            false
-        }
+    let accepted = match identity(&file, peer_exe).and_then(|peer| same_app(own, &peer, false).map(|_| peer)) {
         Ok(peer) => {
             log::info!(
                 "Another build of this app ({}) may use the main ipc channel: {}",
@@ -114,7 +103,7 @@ pub(super) fn is_same_app_not_older(peer_exe: &Path, current_exe: &Path) -> bool
             true
         }
         Err(err) => {
-            log::warn!("Another build could not be identified: {}: {}", peer_exe.display(), err);
+            log::warn!("Another build may not use the main ipc channel: {}: {}", peer_exe.display(), err);
             false
         }
     };
@@ -123,6 +112,33 @@ pub(super) fn is_same_app_not_older(peer_exe: &Path, current_exe: &Path) -> bool
     }
     verdicts.push((stamp, accepted));
     accepted
+}
+
+pub(super) fn pin_same_app(candidate: &Path, allow_older: bool) -> ResultType<File> {
+    let current_exe = std::env::current_exe().context("Failed to find this app's own file")?;
+    let own = own_identity(&current_exe)
+        .ok_or_else(|| anyhow!("This app has no valid signature to compare with"))?;
+    let file = pin(candidate)?;
+    let candidate_identity = identity(&file, candidate)?;
+    same_app(own, &candidate_identity, allow_older)?;
+    Ok(file)
+}
+
+fn same_app(own: &BuildIdentity, other: &BuildIdentity, allow_older: bool) -> ResultType<()> {
+    if other.publisher != own.publisher {
+        bail!("it is signed by a different publisher");
+    }
+    if other.product != own.product {
+        bail!("it is a different product '{}'", other.product);
+    }
+    if !allow_older && other.version < own.version {
+        bail!(
+            "it is older ({} < {})",
+            version_text(other.version),
+            version_text(own.version)
+        );
+    }
+    Ok(())
 }
 
 fn version_text(version: u64) -> String {
@@ -186,7 +202,7 @@ fn identity(file: &File, path: &Path) -> ResultType<BuildIdentity> {
     })
 }
 
-fn verified_publisher(file: &File, path: &[u16]) -> ResultType<Vec<u8>> {
+fn verified_publisher(file: &File, path: &[u16]) -> ResultType<Vec<String>> {
     let mut file_info = WINTRUST_FILE_INFO {
         cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
         pcwszFilePath: PCWSTR(path.as_ptr()),
@@ -214,7 +230,7 @@ fn verified_publisher(file: &File, path: &[u16]) -> ResultType<Vec<u8>> {
         )
     };
     let publisher = if status == 0 {
-        signer_subject(data.hWVTStateData)
+        signer_publisher(data.hWVTStateData)
     } else {
         Err(anyhow!("The file has no valid signature (0x{:08X})", status as u32))
     };
@@ -229,7 +245,7 @@ fn verified_publisher(file: &File, path: &[u16]) -> ResultType<Vec<u8>> {
     publisher
 }
 
-fn signer_subject(state: HANDLE) -> ResultType<Vec<u8>> {
+fn signer_publisher(state: HANDLE) -> ResultType<Vec<String>> {
     let provider = unsafe { WTHelperProvDataFromStateData(state) };
     if provider.is_null() {
         bail!("The signature check left no result");
@@ -242,11 +258,29 @@ fn signer_subject(state: HANDLE) -> ResultType<Vec<u8>> {
     if certificate.is_null() || unsafe { (*certificate).pCert.is_null() } {
         bail!("The signing certificate is missing");
     }
-    let subject = unsafe { (*(*(*certificate).pCert).pCertInfo).Subject };
-    if subject.pbData.is_null() || subject.cbData == 0 {
-        bail!("The signing certificate has no subject");
+    let certificate = unsafe { (*certificate).pCert } as *const CERT_CONTEXT;
+    let publisher: Vec<String> = PUBLISHER_FIELDS
+        .iter()
+        .map(|field| subject_field(certificate, *field))
+        .collect();
+    if publisher[0].is_empty() {
+        bail!("The signing certificate names no organization");
     }
-    Ok(unsafe { std::slice::from_raw_parts(subject.pbData, subject.cbData as usize) }.to_vec())
+    Ok(publisher)
+}
+
+fn subject_field(certificate: *const CERT_CONTEXT, field: PCSTR) -> String {
+    let mut text = [0u16; 256];
+    let length = unsafe {
+        CertGetNameStringW(
+            certificate,
+            CERT_NAME_ATTR_TYPE,
+            0,
+            Some(field.as_ptr() as *const c_void),
+            Some(&mut text),
+        )
+    } as usize;
+    String::from_utf16_lossy(&text[..length.saturating_sub(1).min(text.len())])
 }
 
 fn version_info(path: PCWSTR) -> ResultType<(String, u64)> {

@@ -836,7 +836,9 @@ impl<T: InvokeUiSession> Session<T> {
         self.lc.write().unwrap().save_config(config);
     }
 
-    const RESTART_IN_FLIGHT: std::time::Duration = std::time::Duration::from_secs(300);
+    const RESTART_IN_FLIGHT: std::time::Duration = std::time::Duration::from_secs(600);
+    const RESTART_RETRY_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+    const RESTART_LAST_TRY_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
 
     pub fn is_restarting_remote_device(&self) -> bool {
         let lc = self.lc.read().unwrap();
@@ -844,6 +846,50 @@ impl<T: InvokeUiSession> Session<T> {
             && lc
                 .restart_requested_at
                 .map_or(false, |at| at.elapsed() < Self::RESTART_IN_FLIGHT)
+    }
+
+    fn restart_wait_ran_out(&self) -> bool {
+        let mut lc = self.lc.write().unwrap();
+        if !lc.restarting_remote_device {
+            return false;
+        }
+        let just_ran_out = lc
+            .restart_requested_at
+            .map_or(false, |at| at.elapsed() < Self::RESTART_IN_FLIGHT + Self::RESTART_LAST_TRY_GRACE);
+        lc.restarting_remote_device = false;
+        lc.restart_requested_at = None;
+        just_ran_out
+    }
+
+    fn reconnect_after_restart(&self) {
+        let cloned = self.clone();
+        let round = cloned.connection_round_state.lock().unwrap().round;
+        std::thread::spawn(move || {
+            std::thread::sleep(Self::RESTART_RETRY_EVERY);
+            let skip = {
+                let state = cloned.connection_round_state.lock().unwrap();
+                state.is_closed() || state.is_round_gt(round)
+            };
+            if skip {
+                return;
+            }
+            if cloned.is_restarting_remote_device() {
+                cloned.reconnect();
+            } else if cloned.restart_wait_ran_out() {
+                cloned.show_restart_not_back();
+            }
+        });
+    }
+
+    fn show_restart_not_back(&self) {
+        log::info!("Remote device did not come back after the restart");
+        self.ui_handler.msgbox(
+            "error",
+            "Restarting Remote Device",
+            "remote_restart_not_back_tip",
+            "",
+            false,
+        );
     }
 
     #[inline]
@@ -877,7 +923,7 @@ impl<T: InvokeUiSession> Session<T> {
         return "".to_owned();
     }
 
-    fn should_swap_modifiers(&self) -> bool {
+    pub fn should_swap_modifiers(&self) -> bool {
         if self.get_toggle_option("allow_swap_key".to_string()) {
             return true;
         }
@@ -2015,6 +2061,7 @@ impl<T: InvokeUiSession> Session<T> {
 
 pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn on_reconnected(&self, _template: &str, _seconds: u64) {}
+    fn set_session_people(&self, _people: &str, _invite_link: &str) {}
     fn set_cursor_data(&self, cd: CursorData);
     fn set_cursor_id(&self, id: String);
     fn set_cursor_position(&self, cp: CursorPosition);
@@ -2136,14 +2183,19 @@ impl<T: InvokeUiSession> Interface for Session<T> {
             return;
         }
         if title == "Connection Error" && self.is_restarting_remote_device() {
-            log::info!("Restart remote device");
+            log::info!("Remote device is restarting, trying again in {:?}", Self::RESTART_RETRY_EVERY);
+            self.reconnect_after_restart();
             self.ui_handler.msgbox(
                 "restarting",
                 "Restarting Remote Device",
-                "remote_restarting_tip",
+                "remote_restart_waiting_tip",
                 "",
                 false,
             );
+            return;
+        }
+        if title == "Connection Error" && self.restart_wait_ran_out() {
+            self.show_restart_not_back();
             return;
         }
         const REJOIN_ATTEMPTS: usize = 6;
@@ -2249,6 +2301,11 @@ impl<T: InvokeUiSession> Interface for Session<T> {
             }
         }
         self.reconnect_count.store(0, Ordering::SeqCst);
+        {
+            let mut lc = self.lc.write().unwrap();
+            lc.restarting_remote_device = false;
+            lc.restart_requested_at = None;
+        }
         if let Some(watch) = self.drop_watch.lock().unwrap().take() {
             let side = watch.side;
             let record = watch.finish(&self.id, true);
@@ -2424,6 +2481,85 @@ impl<T: InvokeUiSession> Session<T> {
     }
     pub fn ctrl_alt_del(&self) {
         self.send_key_event(&crate::keyboard::client::event_ctrl_alt_del());
+    }
+
+    pub fn peer_takes_ctrl_alt_del(&self) -> bool {
+        if !self.is_default() || !*self.server_keyboard_enabled.read().unwrap() {
+            return false;
+        }
+        self.lc.read().unwrap().peer_info.as_ref().map_or(false, |pi| {
+            pi.platform == "Linux" || (pi.platform == "Windows" && pi.sas_enabled)
+        })
+    }
+
+    pub fn set_session_people(&self, people: hbb_common::message_proto::SessionPeople) {
+        const KINDS: [&str; 5] = ["desktop", "file_transfer", "tunnel", "camera", "terminal"];
+        let list: Vec<serde_json::Value> = people
+            .people
+            .iter()
+            .take(20)
+            .map(|p| {
+                serde_json::json!({
+                    "name": crate::common::plain_ui_text(&p.name, 64),
+                    "verified": p.verified,
+                    "org_name": crate::common::plain_ui_text(&p.org_name, 64),
+                    "kind": if KINDS.contains(&p.kind.as_str()) { p.kind.as_str() } else { "" },
+                    "key": p.key,
+                })
+            })
+            .collect();
+        let invite_link = if crate::share_link::is_web_link_for(&people.invite_link, &self.id) {
+            people.invite_link
+        } else {
+            String::new()
+        };
+        self.ui_handler
+            .set_session_people(&serde_json::Value::Array(list).to_string(), &invite_link);
+    }
+
+    pub fn send_windows_shortcut(&self, name: String) {
+        let Some(keys) = windows_shortcut_keys(&name) else {
+            log::warn!("Unknown Windows shortcut {name}");
+            return;
+        };
+        for &chr in keys {
+            self.send_translated_key(chr, true);
+        }
+        for &chr in keys.iter().rev() {
+            self.send_translated_key(chr, false);
+        }
+    }
+
+    fn send_translated_key(&self, chr: u32, down: bool) {
+        let mut key_event = KeyEvent::new();
+        key_event.set_chr(chr);
+        key_event.down = down;
+        key_event.mode = KeyboardMode::Translate.into();
+        let mut msg_out = Message::new();
+        msg_out.set_key_event(key_event);
+        self.send(Data::Message(msg_out));
+    }
+}
+
+const fn by_virtual_key(vk: u32) -> u32 {
+    vk << 16
+}
+
+const SHIFT: u32 = by_virtual_key(0x10);
+const CONTROL: u32 = by_virtual_key(0x11);
+const ESCAPE: u32 = by_virtual_key(0x1B);
+const WINDOWS_KEY_SCAN_CODE: u32 = 0xE05B;
+const KEY_D: u32 = by_virtual_key(b'D' as u32);
+const KEY_E: u32 = by_virtual_key(b'E' as u32);
+const KEY_R: u32 = by_virtual_key(b'R' as u32);
+
+pub(crate) fn windows_shortcut_keys(name: &str) -> Option<&'static [u32]> {
+    match name {
+        "task-manager" => Some(&[CONTROL, SHIFT, ESCAPE]),
+        "run" => Some(&[WINDOWS_KEY_SCAN_CODE, KEY_R]),
+        "explorer" => Some(&[WINDOWS_KEY_SCAN_CODE, KEY_E]),
+        "show-desktop" => Some(&[WINDOWS_KEY_SCAN_CODE, KEY_D]),
+        _ => None,
     }
 }
 

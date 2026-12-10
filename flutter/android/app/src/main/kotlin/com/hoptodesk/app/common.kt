@@ -39,6 +39,35 @@ fun syncRemoteInputAvailable() {
     FFI.setRemoteInputAvailable(isRemoteInputAvailable)
 }
 
+fun notifyRemoteInputState() {
+    syncRemoteInputAvailable()
+    val inputState = isRemoteInputAvailable.toString()
+    Handler(Looper.getMainLooper()).post {
+        MainActivity.flutterMethodChannel?.invokeMethod(
+            "on_state_changed",
+            mapOf("name" to "input", "value" to inputState)
+        )
+    }
+}
+
+fun stopInputService() {
+    val inputService = InputService.ctx
+    if (inputService != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+        inputService.disableSelf()
+    } else {
+        InputService.ctx = null
+        MainActivity.flutterMethodChannel?.invokeMethod(
+            "on_state_changed",
+            mapOf("name" to "input", "value" to isRemoteInputAvailable.toString())
+        )
+    }
+}
+
+fun stopInputServiceAfterSession() {
+    if (InputService.ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+    Handler(Looper.getMainLooper()).post { stopInputService() }
+}
+
 const val ACT_REQUEST_MEDIA_PROJECTION = "REQUEST_MEDIA_PROJECTION"
 const val ACT_INIT_MEDIA_PROJECTION_AND_SERVICE = "INIT_MEDIA_PROJECTION_AND_SERVICE"
 const val ACT_LOGIN_REQ_NOTIFY = "LOGIN_REQ_NOTIFY"

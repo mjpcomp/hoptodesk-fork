@@ -640,844 +640,27 @@ fn handle_roots_list() -> Value {
 }
 
 fn handle_tools_list() -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "result": {
-            "tools": [
-                {
-                    "name": "screenshot",
-                    "description": "Capture one display (or a cropped region of it) and return as a PNG image. Pick the monitor with display; x/y/width/height crop relative to that display's top-left corner — useful for inspecting toolbar buttons, dialog text, or other small UI elements.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "display": {
-                                "type": "integer",
-                                "description": "Display index in the order the client lists monitors (0 = first). Default: 0"
-                            },
-                            "x": { "type": "integer", "description": "Crop region left X coordinate in pixels" },
-                            "y": { "type": "integer", "description": "Crop region top Y coordinate in pixels" },
-                            "width": { "type": "integer", "description": "Crop region width in pixels" },
-                            "height": { "type": "integer", "description": "Crop region height in pixels" }
-                        }
-                    },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "get_window_list",
-                    "description": "List all visible windows with their titles, positions, and sizes",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {}
-                    },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "mouse_click",
-                    "description": "Move the mouse to (x, y) and click",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "x": { "type": "integer", "description": "X coordinate in pixels" },
-                            "y": { "type": "integer", "description": "Y coordinate in pixels" },
-                            "button": {
-                                "type": "string",
-                                "enum": ["left", "right", "middle"],
-                                "description": "Mouse button. Default: left"
-                            },
-                            "double_click": {
-                                "type": "boolean",
-                                "description": "Double-click instead of single click. Default: false"
-                            }
-                        },
-                        "required": ["x", "y"]
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "type_text",
-                    "description": "Type text using keyboard input. Supports unicode characters.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "text": { "type": "string", "description": "Text to type" }
-                        },
-                        "required": ["text"]
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "key_press",
-                    "description": "Press a keyboard key or combination (e.g. 'Return', 'ctrl+a', 'alt+F4')",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "key": { "type": "string", "description": "Key name (e.g. 'Return', 'Escape', 'Tab', 'BackSpace', 'Delete', 'F1'-'F12', 'Up', 'Down', 'Left', 'Right', 'Home', 'End', 'PageUp', 'PageDown')" },
-                            "modifiers": {
-                                "type": "array",
-                                "items": { "type": "string", "enum": ["ctrl", "alt", "shift", "meta"] },
-                                "description": "Modifier keys to hold while pressing"
-                            }
-                        },
-                        "required": ["key"]
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "mouse_move",
-                    "description": "Move the mouse to (x, y) without clicking",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "x": { "type": "integer", "description": "X coordinate in pixels" },
-                            "y": { "type": "integer", "description": "Y coordinate in pixels" }
-                        },
-                        "required": ["x", "y"]
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "get_device_info",
-                    "description": "Get this device's ID, version, platform, hostname, and signal server connection status",
-                    "inputSchema": { "type": "object", "properties": {} },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "list_peers",
-                    "description": "List known peers (recent sessions, favorites, LAN discovered). Returns peer ID, username, hostname, platform.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "filter": {
-                                "type": "string",
-                                "enum": ["all", "recent", "favorites", "lan"],
-                                "description": "Which peers to list. Default: all"
-                            }
-                        }
-                    },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "connect_to_peer",
-                    "description": "Initiate a remote desktop connection to a peer by device ID. Spawns a new connection window. Optionally pass a password to skip the password dialog.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "peer_id": { "type": "string", "description": "The peer device ID to connect to" },
-                            "connection_type": {
-                                "type": "string",
-                                "enum": ["connect", "file-transfer", "port-forward"],
-                                "description": "Type of connection. Default: connect"
-                            },
-                            "password": {
-                                "type": "string",
-                                "description": "Optional password for the remote peer. If provided, skips the password dialog."
-                            },
-                            "always_relay": {
-                                "type": "boolean",
-                                "description": "Optional. true saves 'Always connect via relay' for this peer before connecting, false clears it. Omit to keep the current setting."
-                            },
-                            "outside_eu_network": {
-                                "type": "boolean",
-                                "description": hbb_common::brand::text("Optional. On an account on the EU only network that allows connections outside it after a warning: true answers yes to that warning, so when the peer is not found on the EU only network this session leaves it, uses the standard HopToDesk Network and is recorded in the account audit log. Ask the human first. Refused when the account does not allow it. If a window for this peer is already open, it is only focused and this option does not reach it: close it with disconnect_peer first.")
-                            }
-                        },
-                        "required": ["peer_id"]
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "disconnect_peer",
-                    "description": "Close the remote connection to a peer by device ID",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "peer_id": { "type": "string", "description": "The peer device ID to disconnect" }
-                        },
-                        "required": ["peer_id"]
-                    },
-                    "annotations": { "readOnlyHint": false, "destructiveHint": true }
-                },
-                {
-                    "name": "list_active_connections",
-                    "description": "List all currently active remote connections with their type and alive status",
-                    "inputSchema": { "type": "object", "properties": {} },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "get_ui_state",
-                    "description": hbb_common::brand::text("Get rich structured UI state for HopToDesk. Returns per-connection: toolbar buttons, connection quality (speed/fps/delay/codec), display info (resolution, current monitor), permissions (keyboard/clipboard/audio/file), dialog/popup state, Windows sessions waiting for a choice (windows_sessions), video dimensions, view settings, recording/privacy mode. No screenshot needed — use this to assess UI health programmatically."),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "peer_id": {
-                                "type": "string",
-                                "description": "Optional: only return UI state for this specific connection. Default: return all."
-                            }
-                        }
-                    },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "dismiss_dialog",
-                    "description": "Dismiss the currently visible modal dialog on a connection window (e.g. security code prompt, password prompt). Sends a signal to the child process via stdin pipe.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "peer_id": {
-                                "type": "string",
-                                "description": "The peer ID of the connection whose dialog to dismiss. Use 'all' to dismiss dialogs on all connections."
-                            }
-                        },
-                        "required": ["peer_id"]
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "click_toolbar_button",
-                    "description": "Click a toolbar button or submenu item on a remote connection window. Supports top-level buttons and submenu items using 'menu:item' format. Use get_ui_state to see available buttons and submenu items. When get_ui_state lists windows_sessions, the remote PC has several Windows sessions: pick one with its button_id, for example 'windows-session:3'. When get_ui_state reports dialog_type 'windows-user' or 'windows-user-password', the remote PC asks which Windows user must approve the connection: send 'windows-user:<name>' with that user's Windows sign-in name, and that user then sees the request to accept.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "peer_id": {
-                                "type": "string",
-                                "description": "The peer ID of the connection whose toolbar button to click."
-                            },
-                            "button_id": {
-                                "type": "string",
-                                "description": "Button ID or 'menu:item' for submenu. Top-level: fullscreen, chat, transfer-file, remote-print, recording, privacy-mode. Submenus: 'action:ctrl-alt-del', 'action:lock-screen', 'action:restart_remote_device', 'action:take-screenshot', 'action:refresh', 'action:block-input', 'action:tunnel', 'display:original', 'display:shrink', 'display:stretch', 'display:best', 'display:balanced', 'display:low', 'display:view-only', 'display:show-remote-cursor', 'display:disable-audio', 'display:disable-clipboard', 'display:lock-after-session-end', 'keyboard:legacy', 'keyboard:map', 'keyboard:translate', 'windows-session:<sid>', 'windows-user:<name>'"
-                            }
-                        },
-                        "required": ["peer_id", "button_id"]
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "session_screenshot",
-                    "description": "Capture the remote screen of an open session as a PNG, straight from the remote PC at its own resolution. Works while the session window is hidden or small and needs no local screen permission. Coordinates in the image are the ones session_click takes. Crop with x/y/width/height to read small text.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "peer_id": { "type": "string", "description": "Peer ID of the open session" },
-                            "display": { "type": "integer", "description": "Remote display index. Default: the display the session window shows" },
-                            "x": { "type": "integer", "description": "Crop region left X in remote pixels" },
-                            "y": { "type": "integer", "description": "Crop region top Y in remote pixels" },
-                            "width": { "type": "integer", "description": "Crop region width in remote pixels" },
-                            "height": { "type": "integer", "description": "Crop region height in remote pixels" }
-                        },
-                        "required": ["peer_id"]
-                    },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "session_click",
-                    "description": "Click on the remote PC of an open session. x and y are remote pixels on the display, as seen in session_screenshot of that display.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "peer_id": { "type": "string", "description": "Peer ID of the open session" },
-                            "x": { "type": "integer", "description": "X in remote pixels" },
-                            "y": { "type": "integer", "description": "Y in remote pixels" },
-                            "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button. Default: left" },
-                            "double": { "type": "boolean", "description": "Double-click. Default: false" },
-                            "display": { "type": "integer", "description": "Remote display index. Default: the display the session window shows" }
-                        },
-                        "required": ["peer_id", "x", "y"]
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "session_key",
-                    "description": "Press a key on the remote PC of an open session, with optional modifiers. The keys reach the remote PC exactly as named, whatever this computer's keyboard settings are, so ctrl is always Ctrl and win is always the Windows or Command key.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "peer_id": { "type": "string", "description": "Peer ID of the open session" },
-                            "key": { "type": "string", "description": "One character (e.g. 'v') or a key name: enter, escape, tab, backspace, delete, insert, home, end, pageup, pagedown, up, down, left, right, space, win, capslock, printscreen, f1-f12" },
-                            "modifiers": { "type": "array", "items": { "type": "string", "enum": ["ctrl", "alt", "shift", "win"] }, "description": "Modifier keys held during the press" }
-                        },
-                        "required": ["peer_id", "key"]
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "session_type",
-                    "description": "Type text on the remote PC of an open session, into whatever has focus there, at about 30 characters a second. The text arrives as text, so any characters work. At most 500 characters; for longer text use session_clipboard and paste. Does not press Enter; use session_key for that.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "peer_id": { "type": "string", "description": "Peer ID of the open session" },
-                            "text": { "type": "string", "description": "Text to type" }
-                        },
-                        "required": ["peer_id", "text"]
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "session_clipboard",
-                    "description": "Put text on the clipboard of the remote PC of an open session, ready to paste there with session_key ctrl+v.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "peer_id": { "type": "string", "description": "Peer ID of the open session" },
-                            "text": { "type": "string", "description": "Text for the remote clipboard" }
-                        },
-                        "required": ["peer_id", "text"]
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "session_resolution",
-                    "description": "Read or change the screen resolution of the remote PC of an open session. Without width and height it returns the current resolution of the display the session shows and the resolutions that display offers. With width and height it switches that display to one of the offered resolutions. The remote PC goes back to its own resolution when the session ends, and later connections from this PC to that peer ask for the same resolution again.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "peer_id": { "type": "string", "description": "Peer ID of the open session" },
-                            "width": { "type": "integer", "description": "New width in pixels, one of the offered resolutions. Leave out to read" },
-                            "height": { "type": "integer", "description": "New height in pixels, one of the offered resolutions. Leave out to read" }
-                        },
-                        "required": ["peer_id"]
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "session_virtual_display",
-                    "description": "Read or switch the virtual display of the remote PC of an open session. Without on it returns whether the remote PC offers a virtual display and whether it is on. With on true the remote PC adds a second screen that the session can show; with on false it removes it. The virtual display goes away when the session ends, and later connections from this PC to that peer turn it on again until it is switched off.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "peer_id": { "type": "string", "description": "Peer ID of the open session" },
-                            "on": { "type": "boolean", "description": "true adds the virtual display, false removes it. Leave out to read" }
-                        },
-                        "required": ["peer_id"]
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "transfer_file",
-                    "description": "Transfer one file or folder over an open file-transfer window. Open the window first with connect_to_peer using connection_type 'file-transfer'. Use direction 'download' to pull from the remote machine, 'upload' to push from this machine. Returns once the job is queued; poll get_ui_state or the transfer window for progress.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "peer_id": { "type": "string", "description": "Peer ID with an open file-transfer window." },
-                            "direction": { "type": "string", "enum": ["download", "upload"], "description": "download pulls from the remote machine, upload pushes from this one. Defaults to download." },
-                            "path": { "type": "string", "description": "Full source path of the file or folder." },
-                            "to": { "type": "string", "description": "Full destination path, including the file or folder name." }
-                        },
-                        "required": ["peer_id", "path", "to"]
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "open_tunnel",
-                    "description": "Add a TCP tunnel on an open port-forward window, forwarding a local port to a host and port reachable from the remote machine. Open the window first with connect_to_peer using connection_type 'port-forward'. Fails if the remote machine's policy or settings disable tunneling.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "peer_id": { "type": "string", "description": "Peer ID with an open port-forward window." },
-                            "local_port": { "type": "integer", "description": "Port to listen on locally, 1 to 65535." },
-                            "remote_host": { "type": "string", "description": "Host to reach from the remote machine. Defaults to localhost." },
-                            "remote_port": { "type": "integer", "description": "Port on the remote host, 1 to 65535." }
-                        },
-                        "required": ["peer_id", "local_port", "remote_port"]
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "test_print",
-                    "description": "Send a test print job to the configured remote printer. This simulates receiving a print job from the remote machine — useful for verifying the local print pipeline works. Requires set_remote_printer to be configured first.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "text": {
-                                "type": "string",
-                                "description": hbb_common::brand::text("Text content to print. Default: 'HopToDesk Remote Print Test'")
-                            }
-                        }
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "set_remote_printer",
-                    "description": "Set the printer for remote print jobs and enable auto-print mode. When enabled, print jobs from the remote machine are automatically sent to the selected printer without showing a dialog. Use 'auto' for printer_name to auto-select the only available printer. Returns the list of available printers if no name is given.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "printer_name": {
-                                "type": "string",
-                                "description": "Printer name to use, or 'auto' to select the only available printer. Omit to list available printers."
-                            },
-                            "auto_print": {
-                                "type": "boolean",
-                                "description": "Enable auto-print mode (default: true). When true, incoming print jobs are sent directly to the printer without prompting."
-                            }
-                        }
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "export_settings",
-                    "description": hbb_common::brand::text("Return this computer's HopToDesk settings as a settings file (JSON). Apply it to other computers with import_settings or the --import-settings command line option. The file holds only the shareable settings: never the device ID, keys, passwords, server addresses or dashboard link."),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "path": {
-                                "type": "string",
-                                "description": "Optional full path. When given, the settings file is also saved there."
-                            }
-                        }
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "import_settings",
-                    "description": hbb_common::brand::text("Apply a HopToDesk settings file to this computer, the same as the --import-settings command line option. Needs the installed app and administrator rights (root on macOS and Linux). Settings that a dashboard device policy sets, or that the app's build locks, are kept. Settings that are not allowed in a settings file are skipped. Returns which settings were applied and which were skipped."),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "path": {
-                                "type": "string",
-                                "description": "Full path of a settings file made by export_settings or the Export Settings button."
-                            },
-                            "settings": {
-                                "type": "object",
-                                "description": "The settings file content, or only its settings object, for example {\"enable-file-transfer\": false}."
-                            }
-                        }
-                    },
-                    "annotations": { "readOnlyHint": false, "destructiveHint": true, "confirmationHint": true }
-                },
-                {
-                    "name": "export_connections",
-                    "description": "Return this computer's saved connections (recent sessions and favorites) as a connections file (JSON): ID, name, user, computer name, platform and favorite mark. It never holds saved passwords. Saved passwords leave a computer only when a person exports with a file password through Export Connections in the app's Settings.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "path": {
-                                "type": "string",
-                                "description": "Optional full path. When given, the connections file is also saved there."
-                            }
-                        }
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "import_connections",
-                    "description": "Add the connections in a connections file to this computer's saved connections, the same as Import Connections in the app's Settings. A connection already on this computer keeps its name and saved password; only missing details are filled in. Saved passwords in the file are not imported by this tool: a person imports them in the app with the file password. Returns how many connections were added, updated, unchanged and skipped.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "path": {
-                                "type": "string",
-                                "description": "Full path of a connections file made by export_connections or the Export Connections button."
-                            },
-                            "connections": {
-                                "type": "object",
-                                "description": "The connections file content, as returned by export_connections."
-                            }
-                        }
-                    },
-                    "annotations": { "readOnlyHint": false, "destructiveHint": false, "confirmationHint": true }
-                },
-                {
-                    "name": "wait_for_event",
-                    "description": "Block until a specified event occurs or timeout. Eliminates polling — use this instead of looping get_ui_state. Events: 'connection_ready' (peer connects and video starts; status 'no_picture' with a hint when the remote device logs in but sends no picture), 'connection_closed' (peer disconnects), 'dialog_appeared' (dialog/prompt shows up), 'dialog_dismissed' (dialog closes), 'quality_stable' (fps > 0 and delay < 500ms). Returns the current state when the event fires.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "event": {
-                                "type": "string",
-                                "enum": ["connection_ready", "connection_closed", "dialog_appeared", "dialog_dismissed", "quality_stable"],
-                                "description": "The event to wait for"
-                            },
-                            "peer_id": {
-                                "type": "string",
-                                "description": "Peer ID to monitor. Required for connection_ready, connection_closed, dialog_appeared, dialog_dismissed, quality_stable."
-                            },
-                            "timeout_ms": {
-                                "type": "integer",
-                                "description": "Maximum time to wait in milliseconds. Default: 30000 (30s). Max: 60000 (60s)."
-                            }
-                        },
-                        "required": ["event", "peer_id"]
-                    },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "exec_operation",
-                    "description": "Execute a predefined system operation on this device. Operations are hardcoded — only the operation name is accepted, no raw shell commands. Device must be enrolled with a dashboard.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "operation": {
-                                "type": "string",
-                                "enum": ["get_system_info", "disk_usage", "list_processes", "network_info", "get_service_logs", "ping_test", "installed_software", "get_security_posture", "restart_hoptodesk", "kill_process", "flush_dns", "reboot_device", "shutdown_device", "clear_temp_files", "run_update_check", "update_client", "list_services", "get_event_logs", "restart_service", "get_connection_history", "send_logs"],
-                                "description": hbb_common::brand::text("The operation to execute. get_connection_history lists recent dropped sessions with time, which side lost its connection and how long it took to come back. send_logs sends this device's recent logs, with names, keys, emails and the last part of each IP address removed, to HopToDesk support and returns a code for the support ticket.")
-                            },
-                            "sort_by": { "type": "string", "enum": ["cpu", "memory"], "description": "For list_processes: sort by cpu or memory" },
-                            "limit": { "type": "integer", "description": "For list_processes: max number of processes" },
-                            "lines": { "type": "integer", "description": "For get_service_logs: number of log lines (max 200)" },
-                            "days": { "type": "integer", "description": "For get_connection_history: how many days back, 1 to 31 (default 7)" },
-                            "host": { "type": "string", "description": "For ping_test: hostname or IP to ping" },
-                            "count": { "type": "integer", "description": "For ping_test: number of pings (max 10). For get_event_logs: number of events (max 200)" },
-                            "log": { "type": "string", "enum": ["System", "Application"], "description": "For get_event_logs: which log to read" },
-                            "level": { "type": "string", "enum": ["error", "warning", "all"], "description": "For get_event_logs: error, warning and worse, or all events" },
-                            "process_name": { "type": "string", "description": "For kill_process: name of process to kill" },
-                            "pid": { "type": "integer", "description": "For kill_process: PID to kill" }
-                        },
-                        "required": ["operation"]
-                    },
-                    "annotations": { "readOnlyHint": false, "destructiveHint": true, "confirmationHint": true }
-                },
-                {
-                    "name": "get_clipboard",
-                    "description": "Read the current text content of the local clipboard",
-                    "inputSchema": { "type": "object", "properties": {} },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "set_clipboard",
-                    "description": "Set the local clipboard to the specified text content",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "text": { "type": "string", "description": "Text to copy to the clipboard" }
-                        },
-                        "required": ["text"]
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "send_chat_message",
-                    "description": "Send a chat message to a connected remote peer. Requires an active remote desktop connection to the peer.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "peer_id": { "type": "string", "description": "The peer ID of the active connection to send the message to" },
-                            "text": { "type": "string", "description": "The chat message text to send" }
-                        },
-                        "required": ["peer_id", "text"]
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "switch_permission",
-                    "description": "Toggle a permission on an incoming remote connection. Only works for connections where a remote peer is connected TO this device (not outgoing connections you initiated). Permissions: keyboard, clipboard, audio, file, restart, recording.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "conn_id": { "type": "integer", "description": "The incoming connection ID (from list_incoming_connections)" },
-                            "permission": {
-                                "type": "string",
-                                "enum": ["keyboard", "clipboard", "audio", "file", "restart", "recording"],
-                                "description": "The permission to toggle"
-                            },
-                            "enabled": { "type": "boolean", "description": "true to enable, false to disable" }
-                        },
-                        "required": ["conn_id", "permission", "enabled"]
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "list_incoming_connections",
-                    "description": "List all incoming remote connections (peers connected TO this device). Returns connection ID, peer info, authorization status, and permissions. Use conn_id with switch_permission to manage permissions.",
-                    "inputSchema": { "type": "object", "properties": {} },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "list_local_files",
-                    "description": "List files and directories at a given path on this device. Returns name, size, type (file/directory), and modified timestamp.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "path": { "type": "string", "description": "Directory path to list. Default: home directory" },
-                            "include_hidden": { "type": "boolean", "description": "Include hidden files (starting with '.'). Default: false" }
-                        }
-                    },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "read_local_file",
-                    "description": "Read the text content of a local file. For binary files, returns base64-encoded content. Max 1MB.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "path": { "type": "string", "description": "Absolute path to the file to read" }
-                        },
-                        "required": ["path"]
-                    },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "upload_file_to_url",
-                    "description": "Upload a local file to a dashboard-issued https URL (used by the dashboard's pull_file_from_device flow). Returns immediately with a transfer id; the upload runs in the background. Poll get_file_transfer_status with the transfer_id.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "path": { "type": "string", "description": "Absolute path of the local file to upload" },
-                            "url": { "type": "string", "description": "The https destination URL to PUT the file to" },
-                            "transfer_id": { "type": "string", "description": "Transfer id to track this upload under" },
-                            "max_bytes": { "type": "integer", "description": "Reject files larger than this many bytes" }
-                        },
-                        "required": ["path", "url", "transfer_id"]
-                    },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "download_file_from_url",
-                    "description": "Download a file from an https URL to a local path (used by the dashboard's push_file_to_device flow). Returns immediately with a transfer id; the download runs in the background. Poll get_file_transfer_status with the transfer_id.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "url": { "type": "string", "description": "The https URL to download from" },
-                            "to": { "type": "string", "description": "Absolute destination path on this device, including the file name" },
-                            "transfer_id": { "type": "string", "description": "Transfer id to track this download under" },
-                            "overwrite": { "type": "boolean", "description": "Overwrite an existing destination file. Default false" },
-                            "max_bytes": { "type": "integer", "description": "Reject downloads larger than this many bytes" }
-                        },
-                        "required": ["url", "to", "transfer_id"]
-                    },
-                    "annotations": { "readOnlyHint": false, "destructiveHint": true }
-                },
-                {
-                    "name": "get_file_transfer_status",
-                    "description": "Get the status of an upload_file_to_url or download_file_from_url transfer by its transfer_id. Returns status (pending, complete, or failed), bytes transferred, and any error.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "transfer_id": { "type": "string", "description": "The transfer id returned by the transfer tool" }
-                        },
-                        "required": ["transfer_id"]
-                    },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "run_command",
-                    "description": "Execute a shell command on this device. Runs via cmd.exe on Windows or /bin/sh on Unix. Device must be enrolled with a dashboard. Output is truncated to 64KB.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "command": { "type": "string", "description": "The shell command to execute" },
-                            "timeout": { "type": "integer", "description": "Timeout in seconds (default: 30, max: 120)" }
-                        },
-                        "required": ["command"]
-                    },
-                    "annotations": { "readOnlyHint": false, "destructiveHint": true, "confirmationHint": true }
-                },
-                {
-                    "name": "scroll",
-                    "description": "Scroll the mouse wheel at a position. Move the mouse to (x, y) first if provided, then scroll in the given direction.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "x": { "type": "integer", "description": "X coordinate to scroll at. Omit to scroll at current position." },
-                            "y": { "type": "integer", "description": "Y coordinate to scroll at. Omit to scroll at current position." },
-                            "direction": {
-                                "type": "string",
-                                "enum": ["up", "down", "left", "right"],
-                                "description": "Scroll direction. Default: down"
-                            },
-                            "amount": { "type": "integer", "description": "Number of scroll lines. Default: 3" }
-                        }
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "mouse_drag",
-                    "description": "Click and drag from one point to another. Useful for selecting text, moving windows, resizing, or drag-and-drop operations.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "start_x": { "type": "integer", "description": "Start X coordinate" },
-                            "start_y": { "type": "integer", "description": "Start Y coordinate" },
-                            "end_x": { "type": "integer", "description": "End X coordinate" },
-                            "end_y": { "type": "integer", "description": "End Y coordinate" },
-                            "button": {
-                                "type": "string",
-                                "enum": ["left", "right", "middle"],
-                                "description": "Mouse button. Default: left"
-                            },
-                            "steps": { "type": "integer", "description": "Number of intermediate move steps for smooth drag. Default: 10" }
-                        },
-                        "required": ["start_x", "start_y", "end_x", "end_y"]
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "wait_for_screen_change",
-                    "description": "Block until pixels change on the screen (or in a region). Use after performing an action to wait for the UI to update instead of polling with screenshots. Returns when the screen changes or timeout is reached.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "x": { "type": "integer", "description": "Region left X coordinate" },
-                            "y": { "type": "integer", "description": "Region top Y coordinate" },
-                            "width": { "type": "integer", "description": "Region width" },
-                            "height": { "type": "integer", "description": "Region height" },
-                            "timeout_ms": { "type": "integer", "description": "Max wait time in milliseconds. Default: 10000. Max: 60000." },
-                            "threshold": { "type": "number", "description": "Percentage of pixels that must change to trigger. Default: 1.0" }
-                        }
-                    },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "screen_diff_summary",
-                    "description": "Two-phase screen comparison. Call once with no reference_id to capture a baseline (returns a reference_id). Then perform your action. Then call again with the reference_id to compare — returns which grid sectors changed and by how much. References expire after 60 seconds.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "reference_id": { "type": "string", "description": "Reference ID from a previous baseline capture. Omit to capture a new baseline." },
-                            "x": { "type": "integer", "description": "Region left X coordinate" },
-                            "y": { "type": "integer", "description": "Region top Y coordinate" },
-                            "width": { "type": "integer", "description": "Region width" },
-                            "height": { "type": "integer", "description": "Region height" }
-                        }
-                    },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "verify_action_result",
-                    "description": "Verify that a screen action had an effect. Captures the current screen, then polls for pixel changes. Returns whether the screen changed and which regions were affected. Use immediately after clicking a button or performing an action.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "x": { "type": "integer", "description": "Region left X coordinate" },
-                            "y": { "type": "integer", "description": "Region top Y coordinate" },
-                            "width": { "type": "integer", "description": "Region width" },
-                            "height": { "type": "integer", "description": "Region height" },
-                            "timeout_ms": { "type": "integer", "description": "Max wait time in milliseconds. Default: 3000. Max: 30000." },
-                            "threshold": { "type": "number", "description": "Percentage of pixels that must change. Default: 1.0" }
-                        }
-                    },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "start_recording",
-                    "description": "Start recording MCP tool calls into a workflow. All subsequent tool calls (except recording tools) will be captured with their arguments and relative timestamps. Call stop_recording to get the recorded workflow.",
-                    "inputSchema": { "type": "object", "properties": {} },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "stop_recording",
-                    "description": "Stop recording and return the captured workflow as a JSON array of steps. Each step has tool_name, arguments, and delay_ms (time since previous step). The returned workflow can be passed to replay_workflow.",
-                    "inputSchema": { "type": "object", "properties": {} },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "replay_workflow",
-                    "description": "Replay a previously recorded workflow. Executes each step in sequence with the recorded delays. Use delay_multiplier to speed up (0.5) or slow down (2.0) playback. A replay takes at most 50 steps. Each delay is capped at 10 seconds, and all delays together at 25 seconds.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "steps": {
-                                "type": "array",
-                                "description": "Array of workflow steps from stop_recording. Each: {tool_name, arguments, delay_ms}",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "tool_name": { "type": "string" },
-                                        "arguments": { "type": "object" },
-                                        "delay_ms": { "type": "integer" }
-                                    },
-                                    "required": ["tool_name", "arguments"]
-                                }
-                            },
-                            "delay_multiplier": { "type": "number", "description": "Multiply all delays by this factor. Default: 1.0. Use 0 for no delays." }
-                        },
-                        "required": ["steps"]
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "read_screen_text",
-                    "description": "OCR the primary display (or a cropped region) and return recognized text. Uses native OS OCR (Windows Media.Ocr / macOS Vision framework). Useful for reading dialog text, error messages, labels, or any on-screen text.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "x": { "type": "integer", "description": "Crop region left X coordinate in pixels" },
-                            "y": { "type": "integer", "description": "Crop region top Y coordinate in pixels" },
-                            "width": { "type": "integer", "description": "Crop region width in pixels" },
-                            "height": { "type": "integer", "description": "Crop region height in pixels" },
-                            "language": { "type": "string", "description": "BCP-47 language tag (e.g. 'en', 'ja'). Default: system default" }
-                        }
-                    },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "get_screen_size",
-                    "description": "Get the primary display resolution in pixels. Returns width and height.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {}
-                    },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "find_element",
-                    "description": "OCR the screen and find text matching a query. Returns matching text blocks with their pixel coordinates and center points, useful for clicking. Case-insensitive substring match by default.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "text": { "type": "string", "description": "Text to search for on screen" },
-                            "exact": { "type": "boolean", "description": "Require exact match instead of substring. Default: false" }
-                        },
-                        "required": ["text"]
-                    },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "click_text",
-                    "description": "OCR the screen, find the specified text, and click its center in one step. Reduces 3 round-trips (screenshot + find + click) to 1.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "text": { "type": "string", "description": "Text to find and click" },
-                            "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button. Default: left" },
-                            "occurrence": { "type": "integer", "description": "Which occurrence to click if text appears multiple times (1-based). Default: 1" }
-                        },
-                        "required": ["text"]
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "wait_for_text",
-                    "description": "Block until specific text appears on screen via OCR polling. Returns when text is found or timeout is reached.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "text": { "type": "string", "description": "Text to wait for (case-insensitive substring match)" },
-                            "timeout_ms": { "type": "integer", "description": "Maximum wait time in ms. Default: 10000, max: 60000" },
-                            "interval_ms": { "type": "integer", "description": "Polling interval in ms. Default: 500" }
-                        },
-                        "required": ["text"]
-                    },
-                    "annotations": { "readOnlyHint": true }
-                },
-                {
-                    "name": "key_hold",
-                    "description": "Press and hold a key without releasing it. Use with key_release for modifier+click workflows (e.g. Ctrl+click, Shift+drag).",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "key": { "type": "string", "description": "Key to hold (e.g. 'ctrl', 'shift', 'alt', 'meta', or any key name from key_press)" }
-                        },
-                        "required": ["key"]
-                    },
-                    "annotations": { "readOnlyHint": false }
-                },
-                {
-                    "name": "key_release",
-                    "description": "Release a previously held key. Must be paired with a prior key_hold call.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "key": { "type": "string", "description": "Key to release (must match a prior key_hold)" }
-                        },
-                        "required": ["key"]
-                    },
-                    "annotations": { "readOnlyHint": false }
-                }
-            ]
+    let mut list = serde_json::from_str(crate::mcp_tools::TOOLS_LIST).unwrap_or(Value::Null);
+    brand_strings(&mut list);
+    list
+}
+
+fn brand_strings(value: &mut Value) {
+    match value {
+        Value::String(text) if hbb_common::brand::mentions_default_name(text) => {
+            *text = hbb_common::brand::text(text).into_owned();
         }
-    })
+        Value::Array(items) => items.iter_mut().for_each(brand_strings),
+        Value::Object(fields) => fields.values_mut().for_each(brand_strings),
+        _ => {}
+    }
+}
+
+const FILE_TRANSFER_OFF: &str =
+    "File Transfer is turned off on this device (device policy or app settings)";
+
+fn file_transfer_allowed() -> bool {
+    crate::server::Connection::permission(hbb_common::config::keys::OPTION_ENABLE_FILE_TRANSFER)
 }
 
 fn handle_tools_call(request: &Value) -> Value {
@@ -1493,6 +676,11 @@ fn handle_tools_call(request: &Value) -> Value {
     }
 
     let result = match tool_name {
+        "list_local_files" | "read_local_file" | "upload_file_to_url" | "download_file_from_url"
+            if !file_transfer_allowed() =>
+        {
+            Err(FILE_TRANSFER_OFF.to_string())
+        }
         "screenshot" => tool_screenshot(arguments),
         "screen_preview" => tool_screen_preview(arguments),
         "get_window_list" => tool_get_window_list(),
@@ -1673,7 +861,7 @@ fn preview_jpeg(rgba: Vec<u8>, w: u32, h: u32, max_width: u32) -> Result<(Vec<u8
     let rgb = image::DynamicImage::ImageRgba8(scaled).to_rgb8();
     let mut jpeg = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, PREVIEW_JPEG_QUALITY)
-        .encode(rgb.as_raw(), rgb.width(), rgb.height(), image::ColorType::Rgb8)
+        .encode(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
         .map_err(|e| format!("JPEG encode error: {}", e))?;
     Ok((jpeg, rgb.width(), rgb.height()))
 }
@@ -2252,6 +1440,13 @@ fn device_status_num() -> i32 {
     crate::ui_interface::get_connect_status().status_num
 }
 
+fn share_link_for_agent() -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios", feature = "flutter")))]
+    return crate::share_link::for_this_device();
+    #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
+    return String::new();
+}
+
 fn tool_get_device_info() -> Result<Value, String> {
     let id = hbb_common::config::Config::get_id();
     let version = env!("CARGO_PKG_VERSION");
@@ -2271,7 +1466,8 @@ fn tool_get_device_info() -> Result<Value, String> {
         "platform": platform,
         "hostname": hostname,
         "status": status_text,
-        "status_num": status_num
+        "status_num": status_num,
+        "share_link": share_link_for_agent()
     });
 
     Ok(json!([{ "type": "text", "text": serde_json::to_string_pretty(&info).unwrap_or_default() }]))
@@ -2704,7 +1900,8 @@ fn tool_click_toolbar_button(args: &Value) -> Result<Value, String> {
                          "screenshot", "switch-sides", "privacy-mode", "annotate", "ctrl-alt-del-btn"];
     let valid_action_items = ["request-elevation", "os-password", "tunnel", "ctrl-alt-del",
                               "restart_remote_device", "lock-screen", "block-input",
-                              "take-screenshot", "refresh", "connection-history"];
+                              "take-screenshot", "refresh", "connection-history",
+                              "quick-task-manager", "quick-run", "quick-explorer", "quick-show-desktop"];
     let valid_display_items = ["original", "shrink", "stretch", "adaptive", "best", "balanced",
                                "low", "custom", "view-only", "show-remote-cursor", "disable-audio",
                                "disable-clipboard", "lock-after-session-end", "privacy-mode",
@@ -2738,11 +1935,15 @@ fn tool_click_toolbar_button(args: &Value) -> Result<Value, String> {
 
     #[cfg(not(feature = "flutter"))]
     {
-        let cmd = format!("click_button:{}", button_id);
-        if crate::ui::send_to_child(peer_id, &cmd) {
-            return Ok(json!([{ "type": "text", "text": format!("Clicked '{}' on peer {}", button_id, peer_id) }]));
-        }
-        return Err(format!("No active connection found for peer {}", peer_id));
+        ask_session_window(
+            peer_id,
+            "connect",
+            "click_job",
+            button_id,
+            format!("No remote control window open for peer {}. Use connect_to_peer with connection_type 'connect' first.", peer_id),
+            format!("The session window for peer {} did not click '{}', so nothing was clicked. It may still be connecting or waiting for a password: check it with get_ui_state, then try again.", peer_id, button_id),
+        )?;
+        return Ok(json!([{ "type": "text", "text": format!("Clicked '{}' on peer {}", button_id, peer_id) }]));
     }
     #[cfg(feature = "flutter")]
     return Err("click_toolbar_button not available in this build".to_string());
@@ -2899,14 +2100,37 @@ fn tool_transfer_file(args: &Value) -> Result<Value, String> {
         "upload" => "0",
         _ => return Err("direction must be download or upload".to_string()),
     };
-    if path.contains('|') || to.contains('|') {
-        return Err("path and to cannot contain the | character".to_string());
+    let not_allowed = &['|', '\n', '\r'][..];
+    if path.contains(not_allowed) || to.contains(not_allowed) {
+        return Err("path and to cannot contain the | character or a line break".to_string());
     }
-    let cmd = format!("transfer_file:{}|{}|{}", is_remote, path, to);
-    if crate::ui::send_to_child(peer_id, &cmd) {
-        return Ok(json!([{ "type": "text", "text": format!("{} of {} started on peer {}", direction, path, peer_id) }]));
+    ask_session_window(
+        peer_id,
+        "file-transfer",
+        "transfer_job",
+        &format!("{}|{}|{}", is_remote, path, to),
+        format!("No file transfer window open for peer {}. Use connect_to_peer with connection_type 'file-transfer' first.", peer_id),
+        format!("The file transfer window for peer {} did not start the {}, so nothing was sent. Check the window with get_ui_state, then try again.", peer_id, direction),
+    )?;
+    Ok(json!([{ "type": "text", "text": format!("{} of {} started on peer {}", direction, path, peer_id) }]))
+}
+
+#[cfg(not(feature = "flutter"))]
+fn ask_session_window(
+    peer_id: &str,
+    window: &str,
+    command: &str,
+    payload: &str,
+    no_window: String,
+    no_answer: String,
+) -> Result<String, String> {
+    use crate::ui::mcp_request;
+    let request_id = mcp_request::new_request();
+    let line = format!("{}:{}|{}|{}", command, request_id, mcp_request::now_ms(), payload);
+    if !crate::ui::send_to_child_window(peer_id, window, &line) {
+        return Err(no_window);
     }
-    Err(format!("No file transfer window open for peer {}. Use connect_to_peer with connection_type 'file-transfer' first.", peer_id))
+    mcp_request::wait_for_answer(&request_id, mcp_request::ANSWER_WITHIN).unwrap_or(Err(no_answer))
 }
 
 #[cfg(feature = "flutter")]
@@ -2923,14 +2147,18 @@ fn tool_open_tunnel(args: &Value) -> Result<Value, String> {
     if !(1..=65535).contains(&local_port) || !(1..=65535).contains(&remote_port) {
         return Err("ports must be between 1 and 65535".to_string());
     }
-    if remote_host.contains('|') {
-        return Err("remote_host cannot contain the | character".to_string());
+    if remote_host.contains(&['|', '\n', '\r'][..]) {
+        return Err("remote_host cannot contain the | character or a line break".to_string());
     }
-    let cmd = format!("open_tunnel:{}|{}|{}", local_port, remote_host, remote_port);
-    if crate::ui::send_to_child(peer_id, &cmd) {
-        return Ok(json!([{ "type": "text", "text": format!("Tunnel requested on peer {}: localhost:{} -> {}:{}", peer_id, local_port, remote_host, remote_port) }]));
-    }
-    Err(format!("No port forward window open for peer {}. Use connect_to_peer with connection_type 'port-forward' first.", peer_id))
+    ask_session_window(
+        peer_id,
+        "port-forward",
+        "tunnel_job",
+        &format!("{}|{}|{}", local_port, remote_host, remote_port),
+        format!("No port forward window open for peer {}. Use connect_to_peer with connection_type 'port-forward' first.", peer_id),
+        format!("The port forward window for peer {} did not open local port {}, so no tunnel was added. Check the window with get_ui_state, then try again.", peer_id, local_port),
+    )?;
+    Ok(json!([{ "type": "text", "text": format!("Tunnel open on peer {}: localhost:{} on this computer now forwards to {}:{}", peer_id, local_port, remote_host, remote_port) }]))
 }
 
 #[cfg(feature = "flutter")]
@@ -3244,7 +2472,11 @@ fn add_submenu_info(item: &mut Value, id: &str) {
                 {"id": "block-input", "label": "Block user input (Windows and Mac remote)"},
                 {"id": "take-screenshot", "label": "Take screenshot (saves to file, shows dialog)"},
                 {"id": "refresh", "label": "Refresh video"},
-                {"id": "connection-history", "label": "Connection History (dropped connections in the last 7 days)"}
+                {"id": "connection-history", "label": "Connection History (dropped connections in the last 7 days)"},
+                {"id": "quick-task-manager", "label": "Open Task Manager (Windows remote only)"},
+                {"id": "quick-run", "label": "Open the Run box (Windows remote only)"},
+                {"id": "quick-explorer", "label": "Open File Explorer (Windows remote only)"},
+                {"id": "quick-show-desktop", "label": "Show the desktop (Windows remote only)"}
             ]);
             item["tip"] = json!("Use click_toolbar_button with button_id 'menu:item' format, e.g. 'action:ctrl-alt-del'");
         }
@@ -3744,10 +2976,17 @@ fn exec_get_connection_history(args: &Value) -> Result<String, String> {
         .collect();
     drops.sort_by_key(|r| std::cmp::Reverse(r.at));
     drops.truncate(200);
+    let mut sessions: Vec<crate::session_history::Session> = crate::support_logs::roots(true)
+        .iter()
+        .flat_map(|(_, dir)| crate::session_history::read_file(&dir.join(crate::session_history::FILE_NAME), days))
+        .collect();
+    sessions.sort_by(|a, b| b.start.cmp(&a.start));
+    sessions.truncate(200);
     serde_json::to_string(&json!({
         "days": days,
         "drops": drops,
-        "fields": "at = unix time; direction = outgoing (this device was the viewer) or incoming (this device was the remote computer); side = this_computer, remote_computer or unknown; seconds = how long until the session came back; restored = whether it came back",
+        "sessions": sessions,
+        "fields": "drops: at = unix time; direction = outgoing (this device was the viewer) or incoming (this device was the remote computer); side = this_computer, remote_computer or unknown; seconds = how long until the session came back; restored = whether it came back. sessions: every incoming session to this device; start and end = unix time (end 0 = no end recorded); peer_id and peer_name = who connected; kind = remote_control, file_transfer, tunnel, camera or terminal; approved = click, one_time_password, permanent_password, guest_password, easy_access, sso, switch_sides, desk_link, reconnect or auto_accept; second_factor = a two-factor code was entered; allowed = what the session could do; ended_by = viewer, host, inactivity, lost or other; live = still connected",
     }))
     .map_err(|e| e.to_string())
 }
@@ -4150,6 +3389,10 @@ fn exec_update_client(args: &Value) -> Result<String, String> {
             uuid::Uuid::new_v4().simple()
         ));
         write_new_private_file(&updater, &bytes)?;
+        let pinned_updater = crate::ipc::pin_signed_build(&updater).map_err(|e| {
+            std::fs::remove_file(&updater).ok();
+            format!("The downloaded file is not a signed build of this app: {}", e)
+        })?;
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(2));
             use std::os::windows::process::CommandExt;
@@ -4157,6 +3400,7 @@ fn exec_update_client(args: &Value) -> Result<String, String> {
                 .arg("--silent-install")
                 .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW | winapi::um::winbase::DETACHED_PROCESS)
                 .spawn();
+            drop(pinned_updater);
         });
         Ok(format!(
             "Update to build {} started; the device reconnects when the install finishes",
@@ -4171,7 +3415,8 @@ pub fn runs_in_background(payload: &Value) -> bool {
     }
     let operation = &payload["params"]["arguments"]["operation"];
     match payload["params"]["name"].as_str() {
-        Some("replay_workflow") => true,
+        Some("replay_workflow") | Some("transfer_file") | Some("send_chat_message")
+        | Some("click_toolbar_button") | Some("open_tunnel") => true,
         Some("exec_operation") => {
             operation == "run_script" || (cfg!(target_os = "linux") && operation == "update_client")
         }
@@ -4618,12 +3863,19 @@ fn tool_set_clipboard(args: &Value) -> Result<Value, String> {
 fn tool_send_chat_message(args: &Value) -> Result<Value, String> {
     let peer_id = args["peer_id"].as_str().ok_or("Missing peer_id")?;
     let text = args["text"].as_str().ok_or("Missing text")?;
-    let cmd = format!("chat:{}", text);
-    if crate::ui::send_to_child(peer_id, &cmd) {
-        Ok(json!([{ "type": "text", "text": format!("Chat message sent to peer {}", peer_id) }]))
-    } else {
-        Err(format!("No active connection found for peer {}", peer_id))
+    if text.trim().is_empty() {
+        return Err("text is empty".to_string());
     }
+    let payload = serde_json::to_string(text).map_err(|e| e.to_string())?;
+    ask_session_window(
+        peer_id,
+        "connect",
+        "chat_job",
+        &payload,
+        format!("No remote control window open for peer {}. Use connect_to_peer with connection_type 'connect' first.", peer_id),
+        format!("The session window for peer {} did not send the message, so nothing was sent. It may still be connecting or waiting for a password: check it with get_ui_state, then try again.", peer_id),
+    )?;
+    Ok(json!([{ "type": "text", "text": format!("Chat message sent to peer {}", peer_id) }]))
 }
 
 #[cfg(feature = "flutter")]
@@ -4940,7 +4192,7 @@ fn tool_scroll(args: &Value) -> Result<Value, String> {
     let x = args["x"].as_i64().unwrap_or(-1) as i32;
     let y = args["y"].as_i64().unwrap_or(-1) as i32;
     let direction = args["direction"].as_str().unwrap_or("down");
-    let amount = args["amount"].as_i64().unwrap_or(3) as i32;
+    let amount = args["amount"].as_i64().unwrap_or(3).clamp(-100, 100) as i32;
 
     let mut enigo = Enigo::new();
     if x >= 0 && y >= 0 {

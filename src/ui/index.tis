@@ -38,6 +38,7 @@ var settingsPanelOpen = false;
 var directBase = "";
 var passwordSettingsOpen = false;
 var dashboard_linked = handler.get_option("dashboard_user_id") != "";
+var manage_many_count = 0;
 
 function shownDeviceName() {
     if (handler.get_option("hide-device-name") == "Y") return "";
@@ -558,6 +559,26 @@ function editDirectAccessPort() {
       });
 }
 
+function showShareLink() {
+    var link = handler.get_share_link();
+    if (!link) return;
+    var src = handler.share_link_qr_src();
+    msgbox("custom-nocancel-nook-hasclose-dismissible", translate('Share link'),
+        <div .form>
+            <div>{translate('share_link_tip')}</div>
+            <center><img title='QR' style='height:160px; width:160px' src={src} /></center>
+            <center><div #share-link-text .custom-event tabindex="0" title={translate('Copy link')} style='font-family: "Courier New"; font-size: 11px; cursor: pointer; margin-bottom: 0.5em;'>{link}</div></center>
+            <center><button .button #share-link-copy .custom-event>{translate('Copy link')}</button></center>
+        </div>
+        , "", function(res=null) {
+            if (!res) return;
+            if (res.id == "share-link-text" || res.id == "share-link-copy") {
+                var button = $(#share-link-copy);
+                if (button) button.text = translate(handler.copy_text(link) ? 'Copied' : 'Copy failed');
+            }
+        }, 360);
+}
+
 class App: Reactor.Component
 {
     function this() {
@@ -637,6 +658,7 @@ class App: Reactor.Component
 							<MultipleSessions @{this.multipleSessions} />
 							<center><img .footer-featured src="" /></center>
                         </div>
+                        {manage_many_count > 0 && !dashboard_linked && !isquicksupport ? <div #manage-many .manage-many .link tabindex="0">{translate('You manage {} computers. See them all in one place').replace('{}', '' + manage_many_count)}</div> : ""}
                                                     
                         <div #launch-update tabindex="0" style="display:none" .update_available .link url='https://www.hoptodesk.com/'>{translate('New Update Available')}</div>
                         {!is_osx && !is_can_screen_recording ? <CanScreenRecording /> : ""}
@@ -818,7 +840,7 @@ class App: Reactor.Component
                     <span .settings-close tabindex="0" title={translate("Close Settings")}>&#x2715;</span>
                 </div>
                 <div .settings-body>
-                    {handler.server_settings_locked() ? <div .setting-hint style="padding-top:8px;">{translate("To change settings on this server, open HopToDesk as an administrator")}</div> : ""}
+                    {handler.server_settings_locked() ? <div .setting-hint style="padding-top:8px;">{translate(settingsLockedMessage())}</div> : ""}
                     <div .settings-section>
                         <div .section-label>{translate("Remote Access")}</div>
                         {is_osx ? <div .setting-row .setting-action tabindex="0" id="action-mac-permissions" title={translate("Mac permissions")}><span .setting-name>{translate("Mac permissions")}</span>{macMissing ? <span .setting-value style="color: #FF8C00;">{translate("{} missing").replace("{}", macMissing)}</span> : ""}<span .setting-arrow>&#x203A;</span></div> : ""}
@@ -853,8 +875,11 @@ class App: Reactor.Component
                         <div .section-label>{translate("Security")}</div>
                         {!handler.is_close_protected() ? <div class={settingRowClass("stop-service")} tabindex="0" id="toggle-stop-service" title={translate("Allow Incoming Connections") + " - " + (serviceOn ? translate("On") : translate("Off"))}><span .setting-name>{translate("Allow Incoming Connections")}</span><div class={"toggle-switch " + toggleClass(serviceOn)}><div .toggle-knob /></div></div> : ""}
                         {is_win && handler.offers_multi_session() ? <div .setting-row tabindex="0" id="toggle-multi-session" title={translate("Multi-user server mode") + " - " + (handler.is_multi_session() ? translate("On") : translate("Off"))}><span .setting-name>{translate("Multi-user server mode")}</span><div class={"toggle-switch " + toggleClass(handler.is_multi_session())}><div .toggle-knob /></div></div> : ""}
+                        {is_win && handler.offers_settings_admin_only() ? <div class={handler.settings_admin_only_by_policy() ? "setting-row setting-locked" : "setting-row"} tabindex="0" id="toggle-settings-admin-only" title={translate("Only administrators can change settings") + " - " + (handler.settings_admin_only() ? translate("On") : translate("Off"))}><span .setting-name>{translate("Only administrators can change settings")}</span><div class={"toggle-switch " + toggleClass(handler.settings_admin_only())}><div .toggle-knob /></div></div> : ""}
                         {is_linux && handler.is_installed() ? <div .setting-row tabindex="0" id="toggle-start-on-boot" title={translate("Start on Boot") + " - " + (handler.is_start_on_boot() ? translate("On") : translate("Off"))}><span .setting-name>{translate("Start on Boot")}</span><div class={"toggle-switch " + toggleClass(handler.is_start_on_boot())}><div .toggle-knob /></div></div> : ""}
                         <div .setting-row .setting-action tabindex="0" id="action-tfa" title={translate("Two-Factor Authentication") + " - " + (tfaOn ? translate("On") : translate("Off"))}><span .setting-name>{translate("Two-Factor Authentication")}</span><span .setting-value>{tfaOn ? "On" : "Off"}</span></div>
+                        <div class={settingRowClass("allow-new-otp-after-session")} tabindex="0" id="toggle-allow-new-otp-after-session" title={translate("New password after each session") + " - " + (handler.get_option("allow-new-otp-after-session") == "Y" ? translate("On") : translate("Off"))}><span .setting-name>{translate("New password after each session")}</span><div class={"toggle-switch " + toggleClass(handler.get_option("allow-new-otp-after-session") == "Y")}><div .toggle-knob /></div></div>
+                        <div .setting-row .setting-action tabindex="0" id="action-session-history" title={translate("Connection History")}><span .setting-name>{translate("Connection History")}</span><span .setting-arrow>&#x203A;</span></div>
                         <div .setting-row .setting-action tabindex="0" id="action-guest-access" title={translate("Guest Access") + " - " + (handler.guest_password() != "" ? translate("On") : translate("Off"))}><span .setting-name>{translate("Guest Access")}</span><span .setting-value>{handler.guest_password() != "" ? translate("On") : translate("Off")}</span></div>
                         {is_win || is_osx ? <div class={silentConnectionsLocked() ? "setting-row setting-locked" : "setting-row"} tabindex="0" id="toggle-silent-connections" title={translate("Silent Connections") + " - " + (silentConnectionsOn() ? translate("On") : translate("Off"))}><span .setting-name>{translate("Silent Connections")}</span><div class={"toggle-switch " + toggleClass(silentConnectionsOn())}><div .toggle-knob /></div></div> : ""}
                         {handler.is_drm_capture_supported() ? <div class={settingRowClass("enable-drm-capture")} tabindex="0" id="toggle-enable-drm-capture" title={translate("Unattended Wayland Access") + " - " + (handler.get_option("enable-drm-capture") == "Y" ? translate("On") : translate("Off"))}><span .setting-name>{translate("Unattended Wayland Access")}</span><div class={"toggle-switch " + toggleClass(handler.get_option("enable-drm-capture") == "Y")}><div .toggle-knob /></div></div> : ""}
@@ -1112,6 +1137,12 @@ class App: Reactor.Component
 
     event click $(#open-dashboard) {
         handler.open_url(handler.get_dashboard_url());
+    }
+
+    event click $(#manage-many) {
+        manage_many_count = 0;
+        handler.open_url(handler.get_dashboard_url() + "/sign-up?source=app-machines");
+        this.update();
     }
 }
 
@@ -1488,6 +1519,29 @@ function self.closing() {
     return true;
 }
 
+function managedPeerCount() {
+    var ids = [];
+    for (var s in handler.get_recent_sessions()) {
+        if (s[0] && ids.indexOf(s[0]) < 0) ids.push(s[0]);
+    }
+    for (var f in handler.get_fav()) {
+        if (f && ids.indexOf(f) < 0) ids.push(f);
+    }
+    return ids.length;
+}
+
+function dashboardDevicesSignedIn() {
+    return handler.dashboard_devices_available() && JSON.parse(handler.dashboard_devices_state()).signed_in == true;
+}
+function offerManageMany() {
+    if (dashboard_linked || handler.is_custom_build() || handler.get_local_option("manage-many-shown") == "Y") return;
+    var count = managedPeerCount();
+    if (count < 4 || dashboardDevicesSignedIn()) return;
+    handler.set_local_option("manage-many-shown", "Y");
+    manage_many_count = count;
+    app.update();
+}
+
 function self.ready() {
     var r = handler.get_size();
 	var isquicksupport = !handler.is_outgoing_only() && (handler.get_option('quicksupport') || handler.running_qs() || handler.is_incoming_only());	
@@ -1529,13 +1583,8 @@ function self.ready() {
             handler.start_invite_file_lookup();
             self.timer(2s, offerInviteFile);
         }
-        self.timer(10s, function() {
-            if (handler.get_option("dashboard_user_id") != "") {
-                dashboard_linked = true;
-                app.update();
-            }
-        });
     }
+    if (!isquicksupport) offerManageMany();
 }
 
 function showGen2FA() {
@@ -1550,13 +1599,25 @@ function showSettings() {
     showSettingsPanel();
 }
 
+var systemChecksWatch = 0;
+
+function watchSystemChecks(watch, shown) {
+    if (!settingsPanelOpen || watch != systemChecksWatch) return;
+    var current = handler.system_checks_generation();
+    if (current != shown) app.update();
+    self.timer(500ms, function() { watchSystemChecks(watch, current); });
+}
+
 function showSettingsPanel() {
     settingsPanelOpen = !settingsPanelOpen;
     if (settingsPanelOpen) directBase = handler.direct_connections_blocker();
+    var shownChecks = handler.system_checks_generation();
     app.update();
     if (settingsPanelOpen) {
         var close = $(#settings-panel .settings-close);
         if (close) close.state.focus = true;
+        var watch = ++systemChecksWatch;
+        self.timer(500ms, function() { watchSystemChecks(watch, shownChecks); });
     }
 }
 
@@ -1654,13 +1715,18 @@ function onlyFromThisComputer(settingName, apply) {
     });
 }
 
-var settingsOfThisUser = ["toggle-multi-session", "action-default-view-style", "toggle-confirm-session-close", "toggle-allow-auto-record-outgoing", "action-open-recordings", "action-recordings-folder", "action-language", "action-check-updates", "action-mac-permissions", "action-microphone-access", "action-about", "action-display-name", "action-export-connections", "action-import-connections", "action-export-settings"];
+var settingsOfThisUser = ["toggle-multi-session", "toggle-settings-admin-only", "action-default-view-style", "toggle-confirm-session-close", "toggle-allow-auto-record-outgoing", "action-open-recordings", "action-recordings-folder", "action-language", "action-check-updates", "action-mac-permissions", "action-microphone-access", "action-about", "action-display-name", "action-export-connections", "action-import-connections", "action-export-settings"];
 
 function serverSettingLocked(id) {
     if (!handler.server_settings_locked() || settingsOfThisUser.indexOf(id) >= 0) return false;
     closeSettingsPanel();
-    msgbox("custom-nocancel-dismissible", translate("Settings"), translate("To change settings on this server, open HopToDesk as an administrator"));
+    msgbox("custom-nocancel-dismissible", translate("Settings"), translate(settingsLockedMessage()));
     return true;
+}
+
+function settingsLockedMessage() {
+    if (handler.is_multi_session()) return "To change settings on this server, open HopToDesk as an administrator";
+    return "Only an administrator can change settings on this computer. Open HopToDesk as an administrator.";
 }
 
 function handleSettingsToggle(id, localInputConfirmed = false) {
@@ -1676,6 +1742,8 @@ function handleSettingsToggle(id, localInputConfirmed = false) {
         handler.set_option("stop-service", service_stopped ? "" : "Y");
     } else if (optionId == "start-on-boot") {
         handler.set_start_on_boot(!handler.is_start_on_boot());
+    } else if (optionId == "settings-admin-only") {
+        handler.set_settings_admin_only(!handler.settings_admin_only());
     } else if (optionId == "multi-session") {
         var turningOn = !handler.is_multi_session();
         handler.set_multi_session(turningOn);
@@ -1777,6 +1845,8 @@ function handleSettingsAction(id) {
         showImportConnections();
     } else if (actionId == "send-logs") {
         showSendLogs();
+    } else if (actionId == "session-history") {
+        showSessionHistory();
     } else if (actionId == "language") {
         showLanguagePicker();
     } else if (actionId == "enable-lan-discovery") {
@@ -2407,6 +2477,11 @@ function checkConnectStatus() {
         if (tmp[2] && tmp[2] != my_id) {
             app.update();
         }
+        tmp = handler.get_option("dashboard_user_id") != "";
+        if (tmp != dashboard_linked) {
+            dashboard_linked = tmp;
+            app.update();
+        }
         tmp = shownDeviceName();
         if (tmp != dashboard_device_name) {
             dashboard_device_name = tmp;
@@ -2438,6 +2513,46 @@ function set_local_user_info(user) {
 }
 
 
+
+var sessionKindLabels = { remote_control: "Remote Control", file_transfer: "File Transfer", tunnel: "TCP Tunneling", camera: "View Camera", terminal: "Remote Terminal" };
+var sessionApprovalLabels = { click: "Accepted with a click", one_time_password: "One-time password", permanent_password: "Permanent password", guest_password: "Guest password", easy_access: "Easy Access", sso: "Single sign-on", switch_sides: "Switch Sides", desk_link: "Desk link", reconnect: "Reconnected", auto_accept: "Accepted automatically" };
+var sessionAllowedLabels = { control: "Keyboard/Mouse", clipboard: "Clipboard", files: "File Transfer", audio: "Audio", restart: "Remote Restart", recording: "Recording" };
+var sessionEndLabels = { viewer: "Ended by the viewer", host: "Ended on this computer", inactivity: "Ended after inactivity", lost: "Connection lost" };
+
+function sessionLabel(labels, key) {
+    return labels[key] ? translate(labels[key]) : key;
+}
+
+function sessionEndText(r) {
+    if (r.live) return translate("In progress");
+    if (!r.ended) return translate("No end recorded");
+    var minutes = translate("{} min").replace("{}", "" + r.minutes);
+    return sessionEndLabels[r.ended_by] ? translate(sessionEndLabels[r.ended_by]) + ", " + minutes : minutes;
+}
+
+function showSessionHistory() {
+    var rows = [];
+    try { rows = JSON.parse(handler.session_history()) || []; } catch (e) { rows = []; }
+    var body;
+    if (rows.length == 0) {
+        body = <div .form><div>{translate("No one has connected to this computer in the last 31 days.")}</div></div>;
+    } else {
+        var items = rows.map(function(r) {
+            var who = (r.peer_name ? r.peer_name + "  " : "") + formatId(r.peer_id);
+            var how = sessionLabel(sessionKindLabels, r.kind) + ", " + sessionLabel(sessionApprovalLabels, r.approved);
+            if (r.second_factor) how += ", " + translate("Two-factor code");
+            var allowed = (r.allowed || []).map(function(a) { return sessionLabel(sessionAllowedLabels, a); });
+            return <div .session-row>
+                <div .session-when>{r.when + "  " + sessionEndText(r)}</div>
+                <div .session-who>{who}</div>
+                <div>{how}</div>
+                {allowed.length ? <div .session-allowed>{translate("Allowed: {}").replace("{}", allowed.join(", "))}</div> : ""}
+            </div>;
+        });
+        body = <div .form .session-history>{items}</div>;
+    }
+    msgbox("custom-nocancel-nook-hasclose-dismissible", translate("Connection History"), body, "", function() {}, 420);
+}
 
 function showSendLogs() {
     msgbox("custom|question", translate("Send Logs"), <div .form>
