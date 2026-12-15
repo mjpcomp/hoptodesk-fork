@@ -50,6 +50,7 @@ class DashboardService : Service() {
             try {
                 FFI.setManagedEnrollmentToken(managedEnrollmentToken(this@DashboardService) ?: "")
                 FFI.setManagedDeviceName(managedDeviceName(this@DashboardService) ?: "")
+                FFI.setManagedKeepScreenOn(managedKeepScreenOn(this@DashboardService))
             } catch (e: Exception) {
                 Log.e(logTag, "managed configuration update failed: $e")
             }
@@ -117,6 +118,7 @@ class DashboardService : Service() {
                 val configPath = getSharedPreferences(KEY_SHARED_PREFERENCES, Context.MODE_PRIVATE)
                     .getString(KEY_APP_DIR_CONFIG_PATH, "") ?: ""
                 FFI.startServer(configPath, "")
+                FFI.setManagedKeepScreenOn(managedKeepScreenOn(this))
             } catch (e: Exception) {
                 Log.e(logTag, "core init failed: $e")
             }

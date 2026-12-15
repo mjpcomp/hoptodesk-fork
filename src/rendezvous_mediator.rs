@@ -40,6 +40,7 @@ const RELAY_FAIL_THRESHOLD: usize = 5;
 const RELAY_FAIL_WINDOW_SECS: u64 = 120;
 const MIN_UPTIME_BEFORE_RESTART_SECS: u64 = 300;
 const SIGNAL_PREFER_TLS: &str = "signal-prefer-tls";
+const RETRY_AFTER_WAKE_MS: u64 = 3_000;
 
 static QUIET_SIGNAL_CUTS: AtomicUsize = AtomicUsize::new(0);
 const HEALTHCHECK_AFTER_SILENCE_SECS: i64 = 90;
@@ -255,6 +256,7 @@ impl RendezvousMediator {
 
     pub async fn start_all() {
         mark_process_start();
+        crate::power::watch();
 		let mut nat_tested = false;
         check_zombie();
         let server = new_server();
@@ -289,6 +291,7 @@ impl RendezvousMediator {
             crate::platform::linux_desktop_manager::start_xdesktop();
         }
         loop {
+            crate::power::wait_until_awake().await;
             let conn_start_time = Instant::now();
             Config::reset_online();
             if !crate::site_switch::incoming_stopped() {
@@ -312,10 +315,14 @@ impl RendezvousMediator {
                         }));
                     }
                     join_all(futs).await;
+                    if crate::power::wait_until_awake().await {
+                        continue;
+                    }
 		            if !MANUAL_RESTARTED.load(Ordering::SeqCst) {
 		                let elapsed = conn_start_time.elapsed().as_millis() as u64;
-		                if elapsed < CONNECT_TIMEOUT {
-		                    sleep(((CONNECT_TIMEOUT - elapsed) / 1000) as _).await;
+		                let min_cycle = if crate::power::recently_woke() { RETRY_AFTER_WAKE_MS } else { CONNECT_TIMEOUT };
+		                if elapsed < min_cycle {
+		                    crate::power::nap(Duration::from_millis(min_cycle - elapsed)).await;
 		                }
 		            } else {
 		                sleep(0.033).await;
@@ -337,6 +344,7 @@ impl RendezvousMediator {
         };
 
         let (local_ip, host, websocket_client) = create_websocket(&host_list).await?;
+        let _power_link = crate::power::track("signal", &websocket_client);
 
         let (mut sender, receiver) = websocket_client.split();
         Config::update_latency(&host, 200);
@@ -434,6 +442,11 @@ impl RendezvousMediator {
                                     ui_interface::close_remote(data[1]);
                                 } else if data[0] == "closeincoming" {
                                     invalid = false;
+                                    #[cfg(target_os = "macos")]
+                                    if crate::shared_mac::is_host() {
+                                        log::warn!("A close request was dropped: the shared host has no connection window");
+                                        continue;
+                                    }
                                     #[cfg(not(target_os = "ios"))]
                                     match crate::ipc::connect(1000, "_cm").await {
                                         Ok(mut conn) => if let Err(e) = conn.send(&crate::ipc::Data::CloseIncoming { id: data[1].to_owned() }).await {
@@ -605,7 +618,7 @@ impl RendezvousMediator {
                         }
                     }
                     Err(e) => {
-                        if last_healthcheck_sent.is_none() {
+                        if last_healthcheck_sent.is_none() && !crate::power::is_suspended() {
                             note_signal_cut((chrono::Utc::now() - last_data_received).num_seconds());
                         }
                         bail!("Failed to receive next {}", e)

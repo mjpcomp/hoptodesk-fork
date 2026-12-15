@@ -71,10 +71,34 @@ pub(super) fn is_protected(postfix: &str) -> bool {
 }
 
 pub(super) fn has_private_listener(postfix: &str) -> bool {
-    postfix == CM_POSTFIX || postfix.starts_with(SESSION_CM_PREFIX)
+    postfix == CM_POSTFIX
+        || postfix.starts_with(SESSION_CM_PREFIX)
+        || postfix.starts_with(PORTABLE_SERVICE_PREFIX)
 }
 
 const SESSION_CM_PREFIX: &str = "_cm_s";
+const PORTABLE_SERVICE_PREFIX: &str = "_portable_service_s";
+
+pub(super) fn portable_service_postfix(sid: u32) -> String {
+    format!("{PORTABLE_SERVICE_PREFIX}{sid}")
+}
+
+pub(super) async fn connect_portable_service(path: &str) -> ResultType<(ConnectionClient, u32)> {
+    let client = open_pipe_waiting(path).await?;
+    let pipe = HANDLE(client.as_raw_handle());
+    let pid = server_pid(pipe)?;
+    if !in_current_session(pipe)? {
+        let error = anyhow!("Portable service IPC server belongs to a different session");
+        log_rejection(path, &error);
+        return Err(error);
+    }
+    if super::ipc_auth::peer_is_another_executable(Some(pid), None, PORTABLE_SERVICE_PREFIX) {
+        let error = anyhow!("Portable service IPC server runs another executable");
+        log_rejection(path, &error);
+        return Err(error);
+    }
+    Ok((client, pid))
+}
 
 pub(super) fn session_cm_postfix(sid: u32) -> String {
     format!("{SESSION_CM_PREFIX}{sid}")
@@ -418,7 +442,7 @@ fn sid_string(sid: PSID) -> ResultType<String> {
     Ok(unsafe { string.to_string() }?)
 }
 
-fn current_process_user_sid_string() -> ResultType<String> {
+pub(super) fn current_process_user_sid_string() -> ResultType<String> {
     let mut token = HANDLE::default();
     unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
         .context("Failed to open current process token")?;

@@ -17,6 +17,7 @@ use serde as de;
 use serde_derive::{Deserialize, Serialize};
 use serde_json;
 use sodiumoxide::base64;
+use zeroize::Zeroize;
 #[cfg(not(feature = "fips"))]
 use sodiumoxide::crypto::sign;
 
@@ -67,6 +68,7 @@ lazy_static::lazy_static! {
     pub static ref NEW_STORED_PEER_CONFIG: Mutex<HashSet<String>> = Default::default();
     pub static ref DEFAULT_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
     pub static ref OVERWRITE_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
+    static ref PINNED_PERMANENT_PASSWORD: RwLock<Option<String>> = Default::default();
     pub static ref DEFAULT_DISPLAY_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
     pub static ref OVERWRITE_DISPLAY_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
     pub static ref DEFAULT_LOCAL_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
@@ -573,7 +575,7 @@ impl Config2 {
         Config::store_(&config, "2");
     }
 
-    fn options_on_disk() -> Option<HashMap<String, String>> {
+    pub fn options_on_disk() -> Option<HashMap<String, String>> {
         match confy::load_path::<Config2>(Config2::file()) {
             Ok(config) => Some(config.options),
             Err(confy::ConfyError::GeneralLoadError(err)) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -591,6 +593,15 @@ impl Config2 {
         self.unlock_pin.clear();
         self
     }
+
+    pub fn reload_from_disk() {
+        *CONFIG2.write().unwrap() = Config2::load();
+    }
+
+    pub fn option_on_disk(key: &str) -> Option<String> {
+        Config2::options_on_disk()?.get(key).cloned()
+    }
+
 
     pub fn set(cfg: Config2) -> bool {
         let mut lock = CONFIG2.write().unwrap();
@@ -619,6 +630,14 @@ pub fn load_path<T: serde::Serialize + serde::de::DeserializeOwned + Default + s
         }
     };
     cfg
+}
+
+#[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+fn held_by_another_user(file: &Path, me: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let owned_by_another = fs::metadata(file).map_or(false, |meta| meta.uid() != me);
+    owned_by_another
+        && matches!(fs::File::open(file), Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied)
 }
 
 pub fn store_path<T: serde::Serialize>(path: PathBuf, cfg: T) -> crate::ResultType<()> {
@@ -705,6 +724,19 @@ pub fn remove_stale_store_temps() {
     remove_stale_files_in(&dir.join(PEERS), STALE_TEMP_FILE_AGE, is_temp);
 }
 
+fn replace_secret(slot: &mut String, value: &str) {
+    slot.zeroize();
+    slot.push_str(value);
+}
+
+impl Drop for Config {
+    fn drop(&mut self) {
+        self.temporary_password.zeroize();
+        self.permanent_password.zeroize();
+        self.guest_password.zeroize();
+    }
+}
+
 impl Config {
     fn load_<T: serde::Serialize + serde::de::DeserializeOwned + Default + std::fmt::Debug>(
         suffix: &str,
@@ -725,6 +757,13 @@ impl Config {
     }
 
     fn load() -> Config {
+        #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+        if held_by_another_user(&Self::file(), unsafe { libc::geteuid() }) {
+            log::error!(
+                "'{}' belongs to another user and cannot be read. This device starts with a new ID and key, and a dashboard link puts its registered ID back",
+                Self::file().display()
+            );
+        }
         let mut config = Config::load_::<Config>("");
         let mut store = false;
         let unattended_access = Self::get_option("unattended-access");
@@ -789,7 +828,14 @@ impl Config {
         if !path.is_file() {
             return None;
         }
-        let mut config = load_path::<Config>(path);
+        Self::with_identity(load_path::<Config>(path))
+    }
+
+    pub fn text_holds_identity(text: &str) -> bool {
+        confy_toml::from_str::<Config>(text).ok().and_then(Self::with_identity).is_some()
+    }
+
+    fn with_identity(mut config: Config) -> Option<Config> {
         let (permanent_password, _, _) =
             decrypt_str_or_original(&config.permanent_password, PASSWORD_ENC_VERSION);
         config.permanent_password = permanent_password;
@@ -1240,7 +1286,7 @@ impl Config {
             });
         }
         *lock = Some(config.key_pair.clone());
-        return config.key_pair;
+        return std::mem::take(&mut config.key_pair);
     }
 
     pub fn get_id() -> String {
@@ -1336,6 +1382,10 @@ impl Config {
         if !is_option_can_save(&OVERWRITE_SETTINGS, &k, &DEFAULT_SETTINGS, &v) {
             return;
         }
+        Self::set_stored_option(k, v);
+    }
+
+    pub fn set_stored_option(k: String, v: String) {
         if OPTIONS_OWNED_ELSEWHERE.read().unwrap().contains(&k) {
             let mut config = CONFIG2.write().unwrap();
             if v.is_empty() {
@@ -1375,7 +1425,7 @@ impl Config {
         if password == config.temporary_password {
             return;
         }
-        config.temporary_password = password.into();
+        replace_secret(&mut config.temporary_password, password);
         config.store();
     }
 
@@ -1383,17 +1433,48 @@ impl Config {
         CONFIG.read().unwrap().temporary_password.clone()
     }
 
+    pub fn pin_permanent_password(password: Option<String>) {
+        let mut pinned = PINNED_PERMANENT_PASSWORD.write().unwrap();
+        if let Some(old) = pinned.as_mut() {
+            old.zeroize();
+        }
+        *pinned = password;
+    }
+
+    pub fn stored_permanent_password() -> String {
+        CONFIG.read().unwrap().permanent_password.clone()
+    }
+
+    pub fn with_permanent_password(mut self, password: &str) -> Config {
+        replace_secret(&mut self.permanent_password, password);
+        self
+    }
+
+    pub fn permanent_password_is_pinned() -> bool {
+        PINNED_PERMANENT_PASSWORD.read().unwrap().is_some()
+    }
+
     pub fn set_permanent_password(password: &str) {
+        if Self::permanent_password_is_pinned() {
+            return;
+        }
+        Self::set_stored_permanent_password(password);
+    }
+
+    pub fn set_stored_permanent_password(password: &str) {
         let mut config = CONFIG.write().unwrap();
         if password == config.permanent_password {
             return;
         }
-        config.permanent_password = password.into();
+        replace_secret(&mut config.permanent_password, password);
         config.store();
         Self::clear_trusted_devices();
     }
 
     pub fn get_permanent_password() -> String {
+        if let Some(pinned) = PINNED_PERMANENT_PASSWORD.read().unwrap().as_ref() {
+            return pinned.clone();
+        }
         CONFIG.read().unwrap().permanent_password.clone()
     }
 
@@ -1402,7 +1483,7 @@ impl Config {
         if password == config.guest_password {
             return;
         }
-        config.guest_password = password.into();
+        replace_secret(&mut config.guest_password, password);
         config.store();
     }
 
@@ -1601,8 +1682,8 @@ impl Config {
     }
 
     pub fn without_passwords(mut self) -> Config {
-        self.permanent_password.clear();
-        self.guest_password.clear();
+        self.permanent_password.zeroize();
+        self.guest_password.zeroize();
         self
     }
 
@@ -1648,6 +1729,19 @@ pub fn migrate_peer_keyboard_mode_map_to_auto() {
     Config::set_option("keyboard_mode_map_to_auto_done".to_owned(), "Y".to_owned());
 }
 
+const PEER_SECRET_OPTIONS: [&str; 3] = ["rdp_password", "os-username", "os-password"];
+
+impl Drop for PeerConfig {
+    fn drop(&mut self) {
+        self.password.zeroize();
+        for key in PEER_SECRET_OPTIONS {
+            if let Some(value) = self.options.get_mut(key) {
+                value.zeroize();
+            }
+        }
+    }
+}
+
 impl PeerConfig {
     pub fn load(id: &str) -> PeerConfig {
         let _lock = CONFIG.read().unwrap();
@@ -1659,7 +1753,7 @@ impl PeerConfig {
                     decrypt_vec_or_original(&config.password, PASSWORD_ENC_VERSION);
                 config.password = password;
                 store = store || store2;
-                for opt in ["rdp_password", "os-username", "os-password"] {
+                for opt in PEER_SECRET_OPTIONS {
                     if let Some(v) = config.options.get_mut(opt) {
                         let (encrypted, _, store2) =
                             decrypt_str_or_original(v, PASSWORD_ENC_VERSION);
@@ -1689,7 +1783,7 @@ impl PeerConfig {
         let mut config = self.clone();
         config.password = 
         	encrypt_vec_or_original(&config.password, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
-        for opt in ["rdp_password", "os-username", "os-password"] {
+        for opt in PEER_SECRET_OPTIONS {
             if let Some(v) = config.options.get_mut(opt) {
                 *v = encrypt_str_or_original(v, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN)
             }
@@ -3307,6 +3401,35 @@ mod tests {
         std::env::temp_dir().join(format!("local-settings-{}-{}.toml", std::process::id(), name))
     }
 
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    #[test]
+    fn a_settings_file_this_user_cannot_read_is_replaced_by_the_next_store() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let me = unsafe { libc::geteuid() };
+        if me == 0 {
+            return;
+        }
+        let file = local_settings_test_file("unreadable");
+        let mut saved = LocalConfig::default();
+        saved.remote_id = "100000001".to_owned();
+        store_path(file.clone(), &saved).unwrap();
+        assert!(!held_by_another_user(&file, me));
+        assert!(!held_by_another_user(&file, me + 1));
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(!held_by_another_user(&file, me));
+        assert!(held_by_another_user(&file, me + 1));
+        let loaded: LocalConfig = load_path(file.clone());
+        assert_eq!(loaded.remote_id, "");
+        store_path(file.clone(), &loaded).unwrap();
+        let meta = fs::metadata(&file).unwrap();
+        let readable = fs::read_to_string(&file).is_ok();
+        fs::remove_file(&file).ok();
+        assert_eq!(meta.uid(), me);
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        assert!(readable);
+        assert!(!held_by_another_user(&file, me + 1));
+    }
+
     fn set_test_option(config: &mut LocalConfig, file: &Path, key: &str, value: &str) {
         config.update_at(file, |c| {
             c.options.insert(key.to_owned(), value.to_owned());
@@ -3372,6 +3495,17 @@ mod tests {
     }
 
     #[test]
+    fn text_holds_identity_needs_an_id_and_a_key_pair() {
+        assert!(Config::text_holds_identity("id = '100000001'\nkey_pair = [[1, 2], [3, 4]]\n"));
+        assert!(!Config::text_holds_identity("id = '100000001'\n"));
+        assert!(!Config::text_holds_identity("key_pair = [[1, 2], [3, 4]]\n"));
+        assert!(!Config::text_holds_identity("enc_id = 'not encrypted'\nkey_pair = [[1, 2], [3, 4]]\n"));
+        assert!(!Config::text_holds_identity(""));
+        assert!(!Config::text_holds_identity("[registry]\ntoken = 'example'\n"));
+        assert!(!Config::text_holds_identity("id = '100000001'\nkey_pair = [[1, 2], [3, 4]\n"));
+    }
+
+    #[test]
     fn test_config_deserialize() {
         let wrong_type_str = r#"
         id = true
@@ -3383,26 +3517,18 @@ mod tests {
         keys_confirmed = 1
         "#;
         let cfg = toml::from_str::<Config>(wrong_type_str);
-        assert_eq!(
-            cfg,
-            Ok(Config {
-                salt: "123456".to_string(),
-                ..Default::default()
-            })
-        );
+        let mut only_salt = Config::default();
+        only_salt.salt = "123456".to_string();
+        assert_eq!(cfg, Ok(only_salt));
 
         let wrong_field_str = r#"
         hello = "world"
         key_confirmed = true
         "#;
         let cfg = toml::from_str::<Config>(wrong_field_str);
-        assert_eq!(
-            cfg,
-            Ok(Config {
-                key_confirmed: true,
-                ..Default::default()
-            })
-        );
+        let mut only_key_confirmed = Config::default();
+        only_key_confirmed.key_confirmed = true;
+        assert_eq!(cfg, Ok(only_key_confirmed));
     }
 
     #[test]

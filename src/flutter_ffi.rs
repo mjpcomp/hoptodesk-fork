@@ -1371,18 +1371,13 @@ pub fn main_load_fav_peers() {
             .iter()
             .filter(|d| recent.iter().all(|r| r.0 != d.id))
             .map(|d| {
-                (
-                    d.id.clone(),
-                    SystemTime::UNIX_EPOCH,
-                    PeerConfig {
-                        info: PeerInfoSerde {
-                            username: d.username.clone(),
-                            hostname: d.hostname.clone(),
-                            platform: d.platform.clone(),
-                        },
-                        ..Default::default()
-                    },
-                )
+                let mut config = PeerConfig::default();
+                config.info = PeerInfoSerde {
+                    username: d.username.clone(),
+                    hostname: d.hostname.clone(),
+                    platform: d.platform.clone(),
+                };
+                (d.id.clone(), SystemTime::UNIX_EPOCH, config)
             })
             .collect();
         recent.append(&mut lan);
@@ -2452,6 +2447,19 @@ pub mod server_side {
         }
         let value = if available == 0 { "N" } else { "Y" };
         super::main_set_option(config::keys::OPTION_ENABLE_KEYBOARD.to_owned(), value.to_owned());
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_ffi_FFI_setManagedKeepScreenOn(
+        env: JNIEnv,
+        _class: JClass,
+        value: JString,
+    ) {
+        let mut env = env;
+        if let Ok(value) = env.get_string(&value) {
+            let value: String = value.into();
+            crate::dashboard::set_managed_keep_screen_on(&value);
+        }
     }
 
     #[no_mangle]

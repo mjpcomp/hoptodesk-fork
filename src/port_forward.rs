@@ -84,7 +84,7 @@ fn run_rdp(port: u16) {
 
 pub async fn listen(
     id: String,
-    password: String,
+    password: crate::ui_session_interface::PresetPassword,
     port: i32,
     interface: impl Interface,
     ui_receiver: mpsc::UnboundedReceiver<Data>,
@@ -121,7 +121,7 @@ pub async fn listen(
                     None => forward,
                 };
                 let id = id.clone();
-                let password = password.clone();
+                let password = password.get();
                 let mut forward = Framed::new(forward, BytesCodec::new());
                 let allow_insecure = lc.read().unwrap().allow_insecure;
                 let mut close_port_forward = false;

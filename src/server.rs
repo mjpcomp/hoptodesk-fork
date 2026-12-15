@@ -56,6 +56,7 @@ mod camera {
 }
 
 pub mod audio_service;
+mod one_display;
 #[cfg(windows)]
 pub mod local_mouse;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -99,7 +100,7 @@ mod connection;
 pub mod display_service;
 #[cfg(windows)]
 pub mod portable_service;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod session_agent;
 pub mod session_people;
 pub mod session_rights;
@@ -774,6 +775,15 @@ fn service_hosts_server() -> bool {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tokio::main]
 pub async fn start_server(is_server: bool, no_server: bool) {
+    #[cfg(target_os = "macos")]
+    let (is_server, no_server) = if crate::shared_mac::mode_on() && !crate::shared_mac::is_host() {
+        if is_server {
+            log::info!("Shared Mac mode: only the root service hosts this Mac");
+        }
+        (false, true)
+    } else {
+        (is_server, no_server)
+    };
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -836,6 +846,8 @@ pub async fn start_server(is_server: bool, no_server: bool) {
         let conn = {
             let mut conn = conn;
             if conn.is_err() && !no_server && service_hosts_server() {
+                #[cfg(target_os = "macos")]
+                crate::platform::macos::start_installed_agent();
                 log::info!("Waiting for the service");
                 for _ in 0..SERVICE_START_WAIT_TRIES {
                     hbb_common::sleep(0.5).await;

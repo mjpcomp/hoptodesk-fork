@@ -273,16 +273,59 @@ pub fn install_service() -> bool {
     is_installed_daemon(false)
 }
 
-fn service_label() -> String {
+pub(crate) fn service_label() -> String {
     crate::get_full_name().replace(' ', "")
 }
 
-fn agent_plist_path() -> String {
+pub(crate) fn agent_plist_path() -> String {
     format!("/Library/LaunchAgents/{}_server.plist", service_label())
 }
 
-fn daemon_plist_path() -> String {
+pub(crate) fn daemon_plist_path() -> String {
     format!("/Library/LaunchDaemons/{}_service.plist", service_label())
+}
+
+pub(crate) fn launchctl(args: &[&str]) -> bool {
+    std::process::Command::new("/bin/launchctl")
+        .args(args)
+        .output()
+        .map_or(false, |out| out.status.success())
+}
+
+pub(crate) fn gui_domain() -> String {
+    format!("gui/{}", unsafe { hbb_common::libc::getuid() })
+}
+
+pub(crate) fn agent_label() -> String {
+    format!("{}_server", service_label())
+}
+
+pub(crate) fn agent_target() -> String {
+    format!("{}/{}", gui_domain(), agent_label())
+}
+
+pub(crate) fn daemon_target() -> String {
+    format!("system/{}_service", service_label())
+}
+
+pub fn start_installed_agent() {
+    let plist = agent_plist_path();
+    if !std::path::Path::new(&plist).exists() {
+        return;
+    }
+    let domain = gui_domain();
+    let target = agent_target();
+    let loaded = std::process::Command::new("launchctl")
+        .args(["print", &target])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let started = if loaded {
+        std::process::Command::new("launchctl").args(["kickstart", &target]).status()
+    } else {
+        std::process::Command::new("launchctl").args(["bootstrap", &domain, &plist]).status()
+    };
+    log::info!("Installed service was not running, start requested (loaded before: {}): {:?}", loaded, started);
 }
 
 pub fn is_installed_daemon(prompt: bool) -> bool {
@@ -290,7 +333,7 @@ pub fn is_installed_daemon(prompt: bool) -> bool {
 
 	if !prompt {
         return std::path::Path::new(&agent_plist_file).exists()
-            && !std::path::Path::new(&daemon_plist_path()).exists();
+            && (crate::shared_mac::mode_on() || !std::path::Path::new(&daemon_plist_path()).exists());
     }
 
     let Some(install_script) = PRIVILEGES_SCRIPTS_DIR.get_file("install.scpt") else {
@@ -1127,18 +1170,128 @@ pub fn uninstall_virtual_printer() -> ResultType<()> {
     }
 }
 
-fn prelogin_owner_config_dirs() -> Vec<PathBuf> {
+fn user_settings_dirs() -> Vec<PathBuf> {
     let app_name = hbb_common::config::APP_NAME.read().unwrap().clone();
     let org = hbb_common::config::ORG.read().unwrap().clone();
     let sub = format!("Library/Preferences/{}.{}", org, app_name);
+    std::fs::read_dir("/Users")
+        .map(|entries| entries.flatten().map(|entry| entry.path().join(&sub)).collect())
+        .unwrap_or_default()
+}
+
+pub fn give_settings_back_to_users() {
+    if !super::runs_as_root() {
+        return;
+    }
+    for dir in user_settings_dirs() {
+        crate::settings_give_back::give_back(&dir, None);
+    }
+}
+
+const LONGEST_GIVE_BACK_BEFORE_A_HOST_RESTART: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn console_user_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let console_user = crate::shared_mac::console_uid()?;
+    if console_user == 0 {
+        return None;
+    }
+    let entry = unsafe { hbb_common::libc::getpwuid(console_user) };
+    if entry.is_null() || unsafe { (*entry).pw_dir.is_null() } {
+        return None;
+    }
+    let home = unsafe { std::ffi::CStr::from_ptr((*entry).pw_dir) };
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(home.to_bytes())))
+}
+
+fn console_user_first(mut dirs: Vec<PathBuf>, console_home: Option<&std::path::Path>) -> Vec<PathBuf> {
+    if let Some(home) = console_home.filter(|home| home.is_absolute()) {
+        dirs.sort_by_key(|dir| !dir.starts_with(home));
+    }
+    dirs
+}
+
+#[derive(Default)]
+struct GiveBackCount {
+    folders: usize,
+    given_back: usize,
+    refused: usize,
+    stopped_early: bool,
+}
+
+impl GiveBackCount {
+    fn add(&mut self, outcome: crate::settings_give_back::Outcome) {
+        use crate::settings_give_back::Outcome;
+        self.folders += 1;
+        match outcome {
+            Outcome::GaveBack => self.given_back += 1,
+            Outcome::Refused => self.refused += 1,
+            Outcome::NothingToGiveBack => {}
+        }
+    }
+
+    fn summary(&self) -> String {
+        let counts = format!(
+            "{} settings give-back: checked {} entries of /Users, given back {}, refused {}",
+            hbb_common::config::APP_NAME.read().unwrap(),
+            self.folders,
+            self.given_back,
+            self.refused
+        );
+        if self.stopped_early {
+            format!(
+                "{}, stopped after {} seconds because a home folder did not answer",
+                counts,
+                LONGEST_GIVE_BACK_BEFORE_A_HOST_RESTART.as_secs()
+            )
+        } else {
+            counts
+        }
+    }
+}
+
+pub fn give_settings_back_before_a_host_restart() {
+    use std::io::Write;
+    if !super::runs_as_root() {
+        return;
+    }
+    hbb_common::init_log(false, "give-settings-back");
+    let (outcomes, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for dir in console_user_first(user_settings_dirs(), console_user_home().as_deref()) {
+            if outcomes.send(crate::settings_give_back::give_back(&dir, None)).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = std::time::Instant::now() + LONGEST_GIVE_BACK_BEFORE_A_HOST_RESTART;
+    let mut count = GiveBackCount::default();
+    loop {
+        match received.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            Ok(outcome) => count.add(outcome),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                count.stopped_early = true;
+                break;
+            }
+        }
+    }
+    let summary = count.summary();
+    if count.stopped_early {
+        log::warn!("{}", summary);
+    } else {
+        log::info!("{}", summary);
+    }
+    writeln!(std::io::stdout(), "{}", summary).ok();
+}
+
+fn prelogin_owner_config_dirs() -> Vec<PathBuf> {
+    let app_name = hbb_common::config::APP_NAME.read().unwrap().clone();
     let mut found = Vec::new();
-    if let Ok(entries) = std::fs::read_dir("/Users") {
-        for entry in entries.flatten() {
-            let dir = entry.path().join(&sub);
-            if let Ok(meta) = std::fs::metadata(dir.join(format!("{}.toml", app_name))) {
-                if let Ok(modified) = meta.modified() {
-                    found.push((modified, dir));
-                }
+    for dir in user_settings_dirs() {
+        if let Ok(meta) = std::fs::metadata(dir.join(format!("{}.toml", app_name))) {
+            if let Ok(modified) = meta.modified() {
+                found.push((modified, dir));
             }
         }
     }
@@ -1146,27 +1299,54 @@ fn prelogin_owner_config_dirs() -> Vec<PathBuf> {
     found.into_iter().map(|(_, dir)| dir).collect()
 }
 
+pub fn prelogin_identity_dir() -> Option<PathBuf> {
+    let enrolled = crate::device_link::pinned().map(|link| link.device_id).filter(|id| !id.is_empty());
+    prelogin_owner_config_dirs().into_iter().find(|dir| match Config::load_from_dir(dir) {
+        Some(config) => enrolled.as_ref().map_or(true, |id| *id == config.id),
+        None => false,
+    })
+}
+
+pub fn mirror_identity_from(dir: &std::path::Path) -> bool {
+    let Some(config) = Config::load_from_dir(dir) else {
+        return false;
+    };
+    Config::set(config);
+    if let Some(mut config2) = Config2::load_from_dir(dir) {
+        crate::device_link::keep_root_values(&mut config2.options, &Config2::get().options);
+        Config2::set(config2);
+    }
+    for name in ["LastToken.toml", "TeamID.toml"] {
+        let src = dir.join(name);
+        if src.is_file() {
+            std::fs::copy(&src, Config::path(name)).ok();
+        }
+    }
+    log::info!("prelogin identity mirrored from {}", dir.display());
+    true
+}
+
+pub fn restart_login_window_host() {
+    let target = format!("loginwindow/{}", agent_label());
+    if launchctl(&["print", &target]) {
+        let restarted = launchctl(&["kickstart", "-k", &target]);
+        log::info!("Login window host restart requested: {}", restarted);
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 pub async fn sync_prelogin_identity() -> bool {
     if crate::ipc::connect(300, "").await.is_ok() {
         return false;
     }
-    for dir in prelogin_owner_config_dirs() {
-        let Some(config) = Config::load_from_dir(&dir) else {
-            continue;
-        };
-        Config::set(config);
-        if let Some(config2) = Config2::load_from_dir(&dir) {
-            Config2::set(config2);
+    match prelogin_identity_dir() {
+        Some(dir) => {
+            mirror_identity_from(&dir);
         }
-        for name in ["LastToken.toml", "TeamID.toml"] {
-            let src = dir.join(name);
-            if src.is_file() {
-                std::fs::copy(&src, Config::path(name)).ok();
-            }
+        None if crate::device_link::pinned().is_some() => {
+            log::info!("No user holds the enrolled ID, the login window keeps its own identity");
         }
-        log::info!("prelogin identity mirrored from {}", dir.display());
-        break;
+        None => {}
     }
     unsafe {
         if PostEventAuthStatus() != YES {
@@ -1192,5 +1372,48 @@ mod swap_exhaustion_tests {
         assert_eq!(swap_exhaustion_action(), Some(PROC_FLAG_PC_SUSP));
         keep_running_when_swap_runs_out();
         assert_eq!(swap_exhaustion_action(), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod give_back_order_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn dirs(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(|name| PathBuf::from(format!("/Users/{}/Library/Preferences/app", name))).collect()
+    }
+
+    #[test]
+    fn the_console_user_comes_first_and_the_rest_keep_their_order() {
+        let found = dirs(&["other", "Shared", "example", "last"]);
+        let ordered = console_user_first(found, Some(Path::new("/Users/example")));
+        assert_eq!(ordered, dirs(&["example", "other", "Shared", "last"]));
+    }
+
+    #[test]
+    fn a_home_that_only_starts_like_the_console_users_home_is_not_moved() {
+        let ordered = console_user_first(dirs(&["example2", "example"]), Some(Path::new("/Users/example")));
+        assert_eq!(ordered, dirs(&["example", "example2"]));
+    }
+
+    #[test]
+    fn the_order_stays_without_a_console_user_home_under_users() {
+        let found = dirs(&["other", "example"]);
+        assert_eq!(console_user_first(found.clone(), None), found);
+        assert_eq!(console_user_first(found.clone(), Some(Path::new(""))), found);
+        assert_eq!(console_user_first(found.clone(), Some(Path::new("/var/empty"))), found);
+    }
+
+    #[test]
+    fn the_summary_counts_each_outcome_and_names_an_early_stop() {
+        use crate::settings_give_back::Outcome;
+        let mut count = GiveBackCount::default();
+        for outcome in [Outcome::GaveBack, Outcome::NothingToGiveBack, Outcome::Refused] {
+            count.add(outcome);
+        }
+        assert!(count.summary().ends_with("settings give-back: checked 3 entries of /Users, given back 1, refused 1"));
+        count.stopped_early = true;
+        assert!(count.summary().ends_with("refused 1, stopped after 10 seconds because a home folder did not answer"));
     }
 }

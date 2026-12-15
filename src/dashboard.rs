@@ -22,6 +22,7 @@ const RECONNECT_DELAY_MAX_SECS: u64 = 30;
 const RECONNECT_HEALTHY_RESET_SECS: u64 = 60;
 const WS_LIVENESS_CHECK_SECS: u64 = 30;
 const WS_SEND_TIMEOUT_SECS: u64 = 15;
+const GOODBYE_SEND_TIMEOUT: Duration = Duration::from_millis(300);
 const WS_CONNECT_TIMEOUT_SECS: u64 = 30;
 const LINK_RETRY_INTERVAL_SECS: u64 = 300;
 const DEVICE_NAME_MAX_LENGTH: usize = 64;
@@ -177,7 +178,12 @@ fn dashboard_ws_url() -> String {
     if v.is_empty() { DASHBOARD_WS_URL.to_string() } else { v }
 }
 
-fn dashboard_api_base() -> String {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn builtin_addresses() -> (String, String) {
+    (DASHBOARD_API_URL.to_owned(), DASHBOARD_WS_URL.to_owned())
+}
+
+pub(crate) fn dashboard_api_base() -> String {
     let v = Config::get_option("dashboard-api-url");
     if v.is_empty() { DASHBOARD_API_URL.to_string() } else { v }
 }
@@ -230,6 +236,8 @@ fn apply_region_from_response(resp: &serde_json::Value) {
     let region = &resp["dashboard_region"];
     if let (Some(api), Some(ws)) = (region["api"].as_str(), region["ws"].as_str()) {
         if api.starts_with("https://") && ws.starts_with("wss://") {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            crate::device_link::follow_region(api, ws);
             Config::set_option("dashboard-api-url".to_owned(), api.to_owned());
             Config::set_option("dashboard-ws-url".to_owned(), ws.to_owned());
             Config::set_option("dashboard-region-pinned".to_owned(), "Y".to_owned());
@@ -532,6 +540,59 @@ fn pending_device_name() -> String {
 }
 
 #[cfg(target_os = "android")]
+static MANAGED_KEEP_SCREEN_ON: Mutex<String> = Mutex::new(String::new());
+
+#[cfg(target_os = "android")]
+static KEEP_SCREEN_ON_REPLACED: Mutex<Option<Option<String>>> = Mutex::new(None);
+
+#[cfg(target_os = "android")]
+pub fn set_managed_keep_screen_on(value: &str) {
+    let value = match value.trim().to_lowercase().as_str() {
+        v @ ("never" | "during-controlled" | "service-on") => v.to_owned(),
+        _ => String::new(),
+    };
+    *MANAGED_KEEP_SCREEN_ON.lock().unwrap() = value;
+    sync_keep_screen_on_lock();
+}
+
+#[cfg(target_os = "android")]
+fn sync_keep_screen_on_lock() {
+    use hbb_common::config::{keys::OPTION_KEEP_SCREEN_ON, APP_DIR, OVERWRITE_LOCAL_SETTINGS};
+    let managed = MANAGED_KEEP_SCREEN_ON.lock().unwrap().clone();
+    let wanted = if !managed.is_empty() {
+        Some(managed)
+    } else if !APP_DIR.read().unwrap().is_empty()
+        && Config::get_option(POLICY_KEEP_SCREEN_ON) == "Y"
+    {
+        Some("service-on".to_owned())
+    } else {
+        None
+    };
+    let mut replaced = KEEP_SCREEN_ON_REPLACED.lock().unwrap();
+    let mut locked = OVERWRITE_LOCAL_SETTINGS.write().unwrap();
+    match wanted {
+        Some(value) => {
+            if replaced.is_none() {
+                *replaced = Some(locked.get(OPTION_KEEP_SCREEN_ON).cloned());
+            }
+            if locked.get(OPTION_KEEP_SCREEN_ON) != Some(&value) {
+                log::info!("Keep screen on locked to {}", value);
+                locked.insert(OPTION_KEEP_SCREEN_ON.to_owned(), value);
+            }
+        }
+        None => {
+            if let Some(previous) = replaced.take() {
+                log::info!("Keep screen on lock released");
+                match previous {
+                    Some(value) => locked.insert(OPTION_KEEP_SCREEN_ON.to_owned(), value),
+                    None => locked.remove(OPTION_KEEP_SCREEN_ON),
+                };
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
 static MANAGED_DEVICE_NAME: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 #[cfg(target_os = "android")]
@@ -584,6 +645,10 @@ fn clear_dashboard_link() {
 }
 
 fn forget_dashboard_link(reason: &str) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if crate::device_link::turn_off(reason) {
+        return;
+    }
     log::warn!("Dashboard: {}, unlinking", reason);
     clear_dashboard_link();
     Config::set_option("dashboard-device-key".to_owned(), String::new());
@@ -669,6 +734,9 @@ pub const POLICY_SKIP_FILE_TRANSFER_APPROVAL: &str = "policy-skip-file-transfer-
 pub const POLICY_SKIP_TERMINAL_APPROVAL: &str = "policy-skip-terminal-approval";
 pub const POLICY_RECORDING_RETENTION: &str = "policy-recording-retention-days";
 pub const POLICY_SETTINGS_ADMIN_ONLY: &str = "policy-settings-admin-only";
+pub const POLICY_KEEP_SCREEN_ON: &str = "policy-keep-screen-on";
+pub const POLICY_LOCK_AFTER_SESSION: &str = "policy-lock-after-session";
+pub const OPTION_LOCK_AFTER_SESSION: &str = "allow-lock-after-session";
 const POLICY_SESSION_RIGHTS_STRICTEST: &str = "policy-session-rights-strictest";
 const STRICTEST_RIGHTS_FRESH: Duration = Duration::from_secs(30);
 const STRICTEST_RIGHTS_WAIT: Duration = Duration::from_secs(4);
@@ -719,14 +787,22 @@ pub fn policy_forces_recording() -> bool {
     is_linked() && Config::get_option(POLICY_FORCED_RECORDING) == "Y"
 }
 
+fn approve_mode_locked_by_build() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if crate::device_link::pins_setting("approve-mode") {
+        return false;
+    }
+    OVERWRITE_SETTINGS.read().unwrap().contains_key("approve-mode")
+}
+
 pub fn policy_requires_approval() -> bool {
     is_linked()
         && Config::get_option(POLICY_REQUIRE_APPROVAL) == "Y"
-        && !OVERWRITE_SETTINGS.read().unwrap().contains_key("approve-mode")
+        && !approve_mode_locked_by_build()
 }
 
 pub fn policy_approval_countdown() -> Option<u32> {
-    if !is_linked() || OVERWRITE_SETTINGS.read().unwrap().contains_key("approve-mode") {
+    if !is_linked() || approve_mode_locked_by_build() {
         return None;
     }
     match Config::get_option(POLICY_APPROVAL_COUNTDOWN).parse::<u32>() {
@@ -754,6 +830,7 @@ pub fn is_option_forced(key: &str) -> bool {
         "recording-retention-days" => !Config::get_option(POLICY_RECORDING_RETENTION).is_empty(),
         "approve-mode" => Config::get_option(POLICY_REQUIRE_APPROVAL) == "Y",
         OPTION_DIRECT_CONNECTIONS => Config::get_option(POLICY_DIRECT_CONNECTIONS) == "Y",
+        OPTION_LOCK_AFTER_SESSION => Config::get_option(POLICY_LOCK_AFTER_SESSION) == "Y",
         "allow-auto-disconnect" | "auto-disconnect-timeout" => {
             !Config::get_option(POLICY_SESSION_TIMEOUT).is_empty()
         }
@@ -796,14 +873,12 @@ fn apply_device_policy(data: &serde_json::Value) {
         }
     }
 
-    let was_forced_recording = Config::get_option(POLICY_FORCED_RECORDING) == "Y";
-    let force_recording = data["recording"].as_bool() == Some(true);
-    set_policy_option(POLICY_FORCED_RECORDING, if force_recording { "Y" } else { "" });
-    if force_recording {
-        force_user_option("allow-auto-record-incoming", "Y", was_forced_recording);
-    } else if was_forced_recording {
-        restore_user_option("allow-auto-record-incoming");
-    }
+    apply_forced_option(
+        POLICY_FORCED_RECORDING,
+        data["recording"].as_bool() == Some(true),
+        "allow-auto-record-incoming",
+        "Y",
+    );
 
     let countdown = if cfg!(any(target_os = "android", target_os = "ios")) {
         0
@@ -814,22 +889,18 @@ fn apply_device_policy(data: &serde_json::Value) {
         POLICY_APPROVAL_COUNTDOWN,
         &if countdown > 0 { countdown.to_string() } else { String::new() },
     );
-    let was_requiring_approval = Config::get_option(POLICY_REQUIRE_APPROVAL) == "Y";
-    let require_approval = countdown == 0 && data["require_approval"].as_bool() == Some(true);
-    set_policy_option(POLICY_REQUIRE_APPROVAL, if require_approval { "Y" } else { "" });
-    if require_approval {
-        force_user_option("approve-mode", "click", was_requiring_approval);
-    } else if was_requiring_approval {
-        restore_user_option("approve-mode");
-    }
-    let was_direct = Config::get_option(POLICY_DIRECT_CONNECTIONS) == "Y";
-    let direct = data["direct_connections"].as_bool() == Some(true);
-    set_policy_option(POLICY_DIRECT_CONNECTIONS, if direct { "Y" } else { "" });
-    if direct {
-        force_user_option(OPTION_DIRECT_CONNECTIONS, "Y", was_direct);
-    } else if was_direct {
-        restore_user_option(OPTION_DIRECT_CONNECTIONS);
-    }
+    apply_forced_option(
+        POLICY_REQUIRE_APPROVAL,
+        countdown == 0 && data["require_approval"].as_bool() == Some(true),
+        "approve-mode",
+        "click",
+    );
+    apply_forced_option(
+        POLICY_DIRECT_CONNECTIONS,
+        data["direct_connections"].as_bool() == Some(true),
+        OPTION_DIRECT_CONNECTIONS,
+        "Y",
+    );
     for (field, option) in [
         ("skip_approval_file_transfer", POLICY_SKIP_FILE_TRANSFER_APPROVAL),
         ("skip_approval_terminal", POLICY_SKIP_TERMINAL_APPROVAL),
@@ -842,6 +913,19 @@ fn apply_device_policy(data: &serde_json::Value) {
         if data["settings_admin_only"].as_bool() == Some(true) { "Y" } else { "" },
     );
     store_strictest_rights(&data["session_rights_strictest"]);
+    set_policy_option(
+        POLICY_KEEP_SCREEN_ON,
+        if data["keep_screen_on"].as_bool() == Some(true) { "Y" } else { "" },
+    );
+    #[cfg(target_os = "android")]
+    sync_keep_screen_on_lock();
+
+    apply_forced_option(
+        POLICY_LOCK_AFTER_SESSION,
+        data["lock_after_session"].as_bool() == Some(true),
+        OPTION_LOCK_AFTER_SESSION,
+        "Y",
+    );
 
     let had_retention = !Config::get_option(POLICY_RECORDING_RETENTION).is_empty();
     let retention = data["recording_retention_days"].as_u64().unwrap_or(0);
@@ -889,6 +973,16 @@ fn restore_user_option(option: &str) {
     let saved_key = saved_option_key(option);
     set_policy_option(option, &Config::get_option(&saved_key));
     Config::set_option(saved_key, String::new());
+}
+
+fn apply_forced_option(policy: &str, on: bool, option: &str, value: &str) {
+    let was_on = Config::get_option(policy) == "Y";
+    set_policy_option(policy, if on { "Y" } else { "" });
+    if on {
+        force_user_option(option, value, was_on);
+    } else if was_on {
+        restore_user_option(option);
+    }
 }
 
 pub fn quick_connect_url(id: &str) -> String {
@@ -1743,6 +1837,10 @@ pub fn has_enrollment_sentinel() -> bool {
 }
 
 fn adopt_enrollment_sentinel() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if crate::device_link::manages_link() {
+        return false;
+    }
     match read_enrollment_sentinel() {
         Some((user_id, device_id, account_name, key)) => {
             log::info!(
@@ -1875,6 +1973,7 @@ pub fn start() {
         LINK_CHANGED.notify_one();
         return;
     }
+    crate::power::watch();
     loop {
         let requests = DASHBOARD_START_REQUESTS.load(Ordering::SeqCst);
         run_dashboard();
@@ -1950,6 +2049,10 @@ async fn run_dashboard() {
                 _ = LINK_CHANGED.notified() => {}
             }
             continue;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if crate::device_link::manages_link() {
+            break;
         }
         let invite_code = get_invite_code();
         let has_artifacts =
@@ -2054,6 +2157,9 @@ async fn run_dashboard() {
     let mut reconnect_delay = RECONNECT_DELAY_BASE_SECS;
 
     loop {
+        if crate::power::wait_until_awake().await {
+            reconnect_delay = RECONNECT_DELAY_BASE_SECS;
+        }
         if crate::site_switch::is_off() {
             log::info!("Dashboard: remote support is off at the device, staying disconnected");
             crate::site_switch::wait_while_off_async().await;
@@ -2085,17 +2191,26 @@ async fn run_dashboard() {
         if get_dashboard_user_id().is_empty() {
             continue;
         }
+        if crate::power::wait_until_awake().await {
+            reconnect_delay = RECONNECT_DELAY_BASE_SECS;
+            continue;
+        }
 
         let jittered_delay = hbb_common::rand::Rng::gen_range(
             &mut hbb_common::rand::thread_rng(),
             0.5f32..=reconnect_delay as f32,
         );
         log::info!("Reconnecting dashboard WebSocket in {:.1}s...", jittered_delay);
-        select! {
-            _ = hbb_common::sleep(jittered_delay) => {}
-            _ = LINK_CHANGED.notified() => {}
-        }
-        reconnect_delay = (reconnect_delay * 2).min(RECONNECT_DELAY_MAX_SECS);
+        let woke = select! {
+            _ = hbb_common::sleep(jittered_delay) => false,
+            _ = LINK_CHANGED.notified() => false,
+            _ = crate::power::woke() => true,
+        };
+        reconnect_delay = if woke {
+            RECONNECT_DELAY_BASE_SECS
+        } else {
+            (reconnect_delay * 2).min(RECONNECT_DELAY_MAX_SECS)
+        };
     }
 }
 
@@ -2138,6 +2253,7 @@ async fn dashboard_ws_loop(dashboard_user_id: &str) -> ResultType<()> {
     .map_err(|_| hbb_common::anyhow::anyhow!("WS connect timed out after {}s", WS_CONNECT_TIMEOUT_SECS))??;
 
     log::info!("Dashboard WebSocket connected");
+    let _power_link = crate::power::track_with_goodbye("dashboard", &ws_stream);
     let (mut sender, mut receiver) = ws_stream.split();
 
     let open_msg = tokio::time::timeout(connect_timeout, receiver.next())
@@ -2204,6 +2320,8 @@ async fn dashboard_ws_loop(dashboard_user_id: &str) -> ResultType<()> {
     hbb_common::sleep(0.5).await;
     REGISTER_ACKED.store(false, Ordering::Relaxed);
     REGISTER_WITH_NEW_KEY.store(false, Ordering::Relaxed);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    crate::device_link::forget_confirmation();
     send_socketio_event(&mut sender, "register", &register_data).await?;
 
     let mut heartbeat_timer =
@@ -2362,10 +2480,32 @@ async fn dashboard_ws_loop(dashboard_user_id: &str) -> ResultType<()> {
             _ = local_activity_changed() => {
                 report_local_activity(&mut sender, &device_id, &mut sent_local_activity).await?;
             }
+            _ = crate::power::going_to_sleep() => {
+                say_goodbye(&mut sender).await;
+                break;
+            }
         }
     }
 
     Ok(())
+}
+
+async fn say_goodbye<S>(sender: &mut S)
+where
+    S: futures::Sink<tokio_tungstenite::tungstenite::Message, Error = tokio_tungstenite::tungstenite::Error>
+        + Unpin,
+{
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+    let goodbye = tokio_tungstenite::tungstenite::Message::Close(Some(CloseFrame {
+        code: CloseCode::Away,
+        reason: "".into(),
+    }));
+    match tokio::time::timeout(GOODBYE_SEND_TIMEOUT, sender.send(goodbye)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => log::warn!("Dashboard: could not say goodbye: {}", e),
+        Err(_) => log::warn!("Dashboard: goodbye timed out"),
+    }
 }
 
 async fn report_site_off<S>(sender: &mut S, device_id: &str)
@@ -3383,6 +3523,8 @@ fn handle_incoming_message(
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         crate::local_activity::CHANGED.notify_one();
                         if let Some(data) = arr.get(1) {
+                            #[cfg(any(target_os = "linux", target_os = "macos"))]
+                            crate::device_link::confirm_registration(data);
                             if let Some(uid) = data["dashboard_user_id"].as_str() {
                                 if !uid.is_empty() && get_dashboard_user_id().is_empty() {
                                     Config::set_option("dashboard_user_id".to_owned(), uid.to_string());
@@ -3556,6 +3698,20 @@ fn handle_incoming_message(
                             if follows_service() {
                                 log::info!("Dashboard: MCP request (id={}) left to the service process", request_id);
                                 return Ok(None);
+                            }
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            if crate::server::acts_as_root_without_user() {
+                                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                                let refusal = crate::device_link::login_screen_tools_refusal();
+                                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                                let refusal = Some("Not available while no user is logged in".to_owned());
+                                if let Some(reason) = refusal {
+                                    log::info!("Dashboard: MCP request (id={}) refused at the login screen: {}", request_id, reason);
+                                    return Ok(Some(("mcp:response".to_string(), serde_json::json!({
+                                        "request_id": request_id,
+                                        "response": {"error": reason}
+                                    }))));
+                                }
                             }
                             let payload = &data["payload"];
                             let payload_str = payload.to_string();

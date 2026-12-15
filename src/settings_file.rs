@@ -48,6 +48,7 @@ const ALLOWED: &[(&str, Kind)] = &[
     ("whitelist", Kind::Addresses),
     ("allow-auto-record-incoming", Kind::Switch),
     ("allow-new-otp-after-session", Kind::Switch),
+    ("allow-lock-after-session", Kind::Switch),
     ("recording-retention-days", Kind::Days),
 ];
 
@@ -61,6 +62,10 @@ pub struct Parsed {
 pub struct Report {
     pub applied: Vec<String>,
     pub skipped: Vec<(String, String)>,
+}
+
+pub fn is_allowed(key: &str) -> bool {
+    kind_of(key).is_some()
 }
 
 fn kind_of(key: &str) -> Option<Kind> {
@@ -204,7 +209,21 @@ pub fn read_file(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("Cannot read {}: {}", path.display(), e))
 }
 
-fn locked_reason(key: &str) -> Option<&'static str> {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn locked_by_build(key: &str) -> bool {
+    !crate::device_link::pins_setting(key) && OVERWRITE_SETTINGS.read().unwrap().contains_key(key)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const SET_BY_ADMIN: &str = "set by the administrator of this device";
+
+fn locked_reason(key: &str, value: &str) -> Option<&'static str> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if crate::device_link::pins_setting(key) {
+        return (Config::get_option(key) != value).then_some(SET_BY_ADMIN);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = value;
     if OVERWRITE_SETTINGS.read().unwrap().contains_key(key) {
         Some("locked by this app's build")
     } else if crate::dashboard::is_option_forced(key) {
@@ -233,7 +252,7 @@ pub fn apply_in_service(text: &str) -> Report {
             .collect(),
     };
     for (key, value) in parsed.values {
-        if let Some(reason) = locked_reason(&key) {
+        if let Some(reason) = locked_reason(&key, &value) {
             report.skipped.push((key, reason.to_owned()));
             continue;
         }
@@ -243,6 +262,10 @@ pub fn apply_in_service(text: &str) -> Report {
             .get(&key)
             .map_or(false, |d| *d == value);
         let stored = if matches_default { String::new() } else { value };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if crate::device_link::pins_setting(&key) {
+            Config::set_stored_option(key.clone(), stored.clone());
+        }
         Config::set_option(key.clone(), stored);
         report.applied.push(key);
     }
@@ -409,8 +432,28 @@ mod desktop {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn store_for_root(text: &str) -> Result<(), String> {
+        let parsed = parse(text)?;
+        if parsed.values.is_empty() && parsed.skipped.is_empty() {
+            return Err("The settings file is empty.".to_owned());
+        }
+        crate::device_link::store_settings(&parsed.values)?;
+        crate::device_link::tell_the_root_service(IPC_NAME, text);
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn store_for_root(_text: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     pub fn cli_import(path: &str) -> i32 {
-        match read_file(Path::new(path)).and_then(|text| import_text(&text)) {
+        let imported = read_file(Path::new(path)).and_then(|text| {
+            store_for_root(&text)?;
+            import_text(&text)
+        });
+        match imported {
             Ok(report) => {
                 print_report(&report);
                 0
@@ -418,6 +461,8 @@ mod desktop {
             Err(e) => {
                 println!("{}", e);
                 log::error!("Settings file not applied: {}", e);
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                crate::device_link::say_if_settings_are_stored();
                 1
             }
         }

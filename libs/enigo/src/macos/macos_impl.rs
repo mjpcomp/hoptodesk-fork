@@ -29,10 +29,15 @@ type CFStringEncoding = u32;
 struct __CFString([u8; 0]);
 type CFStringRef = *const __CFString;
 
+#[repr(C)]
+struct CFCallBacks([u8; 0]);
+
 #[allow(non_upper_case_globals)]
 const kCFStringEncodingUTF8: u32 = 134_217_984;
 #[allow(non_upper_case_globals)]
 const kUCKeyActionDisplay: u16 = 3;
+#[allow(non_upper_case_globals)]
+const kUCKeyActionDown: u16 = 0;
 #[allow(non_upper_case_globals)]
 const kUCKeyTranslateDeadKeysBit: OptionBits = 1 << 31;
 const BUF_LEN: usize = 4;
@@ -87,6 +92,26 @@ extern "C" {
         ...
     ) -> *mut MyCGEvent;
     fn CGEventSourceKeyState(stateID: i32, key: u16) -> bool;
+    fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
+    fn CFStringCreateWithBytes(
+        alloc: *const c_void,
+        bytes: *const u8,
+        numBytes: CFIndex,
+        encoding: CFStringEncoding,
+        isExternalRepresentation: Boolean,
+    ) -> CFStringRef;
+    fn CFDictionaryCreate(
+        allocator: *const c_void,
+        keys: *const *const c_void,
+        values: *const *const c_void,
+        numValues: CFIndex,
+        keyCallBacks: *const CFCallBacks,
+        valueCallBacks: *const CFCallBacks,
+    ) -> CFDictionaryRef;
+    static kCFTypeDictionaryKeyCallBacks: CFCallBacks;
+    static kCFTypeDictionaryValueCallBacks: CFCallBacks;
+    fn TISCreateInputSourceList(properties: CFDictionaryRef, includeAllInstalled: Boolean)
+        -> CFArrayRef;
 }
 
 #[repr(C)]
@@ -578,6 +603,19 @@ impl Enigo {
         }
     }
 
+    #[allow(missing_docs)]
+    pub fn keycode_without_layout(&mut self, key: Key) -> Option<CGKeyCode> {
+        if let Key::Layout(_) = key {
+            return None;
+        }
+        let code = self.key_to_keycode(key);
+        if code == u16::MAX {
+            None
+        } else {
+            Some(code)
+        }
+    }
+
     #[inline]
     fn map_key_board(&mut self, ch: char) -> CGKeyCode {
         if ch == '-' || ch == '=' || ch == '.' || ch == '/' || (ch >= '0' && ch <= '9') {
@@ -778,6 +816,118 @@ unsafe fn get_layout() -> (TISInputSourceRef, *const u8) {
         return (null_mut(), null_mut());
     }
     (keyboard, layout_ptr)
+}
+
+unsafe fn get_layout_of_source(source_id: &str) -> (TISInputSourceRef, *const u8) {
+    let missing: (TISInputSourceRef, *const u8) = (null_mut(), std::ptr::null());
+    let id = CFStringCreateWithBytes(
+        std::ptr::null(),
+        source_id.as_ptr(),
+        source_id.len() as CFIndex,
+        kCFStringEncodingUTF8,
+        0,
+    );
+    if id.is_null() {
+        return missing;
+    }
+    let keys = [kTISPropertyInputSourceID as *const c_void];
+    let values = [id as *const c_void];
+    let filter = CFDictionaryCreate(
+        std::ptr::null(),
+        keys.as_ptr(),
+        values.as_ptr(),
+        1,
+        &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks,
+    );
+    CFRelease(id as CFTypeRef);
+    if filter.is_null() {
+        return missing;
+    }
+    let sources = TISCreateInputSourceList(filter, 1);
+    CFRelease(filter as CFTypeRef);
+    if sources.is_null() {
+        return missing;
+    }
+    let mut found = missing;
+    if CFArrayGetCount(sources) > 0 {
+        let keyboard = CFArrayGetValueAtIndex(sources, 0) as TISInputSourceRef;
+        let layout = TISGetInputSourceProperty(keyboard, kTISPropertyUnicodeKeyLayoutData);
+        if !layout.is_null() {
+            let layout_ptr = CFDataGetBytePtr(layout as _);
+            if !layout_ptr.is_null() {
+                CFRetain(keyboard as CFTypeRef);
+                found = (keyboard, layout_ptr);
+            }
+        }
+    }
+    CFRelease(sources as CFTypeRef);
+    found
+}
+
+#[allow(missing_docs)]
+pub fn layout_typing_map(source_id: Option<&str>) -> Option<Map<char, (CGKeyCode, bool, bool)>> {
+    const LAST_TYPING_KEYCODE: u16 = 50;
+    const JIS_TYPING_KEYCODES: [u16; 2] = [93, 94];
+    const LEVELS: [(u32, bool, bool); 4] = [
+        (0, false, false),
+        (2, true, false),
+        (8, false, true),
+        (10, true, true),
+    ];
+    let mut map = Map::new();
+    unsafe {
+        let (mut keyboard, mut layout) = match source_id {
+            Some(source_id) => get_layout_of_source(source_id),
+            None => (null_mut(), std::ptr::null()),
+        };
+        if keyboard.is_null() || layout.is_null() {
+            (keyboard, layout) = get_layout();
+        }
+        if keyboard.is_null() || layout.is_null() {
+            return None;
+        }
+        let kb_type = LMGetKbdType();
+        let passes = LEVELS
+            .iter()
+            .flat_map(|level| (0..=LAST_TYPING_KEYCODE).map(move |keycode| (*level, keycode)))
+            .chain(
+                LEVELS
+                    .iter()
+                    .flat_map(|level| JIS_TYPING_KEYCODES.iter().map(move |keycode| (*level, *keycode))),
+            );
+        for ((state, shift, option), keycode) in passes {
+            let mut dead_key_state: u32 = 0;
+            let mut buff = [0_u16; BUF_LEN];
+            let mut length: UniCharCount = 0;
+            let status = UCKeyTranslate(
+                layout,
+                keycode,
+                kUCKeyActionDown,
+                state,
+                kb_type as _,
+                0,
+                &mut dead_key_state,
+                BUF_LEN,
+                &mut length,
+                &mut buff,
+            );
+            if status != 0 || dead_key_state != 0 || length != 1 {
+                continue;
+            }
+            if let Some(ch) = char::from_u32(buff[0] as u32) {
+                if !ch.is_control() {
+                    map.entry(ch).or_insert((keycode, shift, option));
+                }
+            }
+        }
+        CFRelease(keyboard);
+    }
+    if map.is_empty() {
+        None
+    } else {
+        Some(map)
+    }
 }
 
 #[inline]

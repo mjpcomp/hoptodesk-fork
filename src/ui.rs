@@ -359,6 +359,23 @@ pub fn start(args: &mut [String]) {
 			}
 		}
 
+        let launched_by_app = !crate::common::take_env_secret(crate::common::ENV_LAUNCHED_BY_APP).is_empty();
+        if cmd == "--connect"
+            && !launched_by_app
+            && pass.is_empty()
+            && tokenexp.is_empty()
+            && kvm_link.is_empty()
+            && !std::env::args().skip(1).any(|arg| arg.contains("://"))
+        {
+            if let Some(found) = crate::dashboard_devices::command_line_secrets(&id) {
+                pass = found.password;
+                tokenexp = found.token;
+                if found.eu_network {
+                    crate::session_network::apply(crate::session_network::EU);
+                }
+            }
+        }
+
         if !kvm_link.is_empty() {
             crate::kvm::link::set_side(&kvm_link, kvm_remembered);
             if !crate::kvm::side_free(&kvm_link) {
@@ -741,6 +758,14 @@ impl UI {
 
     fn update_latest_version(&self) -> String {
         update_check::latest_known()
+    }
+
+    fn update_installs_in_place(&self) -> bool {
+        update_check::installs_in_place()
+    }
+
+    fn update_install_state(&self) -> String {
+        update_check::install_state()
     }
 
 	fn running_qs(&self) -> bool {
@@ -1342,7 +1367,17 @@ impl UI {
 			} else {
 				hbb_common::brand::text("https://dl.hoptodesk.com/HopToDesk.dmg")
 			};
+			if update_check::installs_in_place() {
+				update_check::start_install(url.into_owned());
+				return;
+			}
 			allow_err!(std::process::Command::new("open").arg(&*url).spawn());
+		}
+
+		#[cfg(target_os = "linux")]
+		if update_check::installs_in_place() {
+			update_check::start_install(update_package_url());
+			return;
 		}
 
 		#[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1459,6 +1494,22 @@ impl UI {
 
     fn logs_status(&self) -> String {
         crate::support_logs::status()
+    }
+
+    fn avatar_link_start(&self) {
+        crate::avatar_link::start();
+    }
+
+    fn avatar_link_status(&self) -> String {
+        crate::avatar_link::status()
+    }
+
+    fn avatar_link_cancel(&self) {
+        crate::avatar_link::cancel();
+    }
+
+    fn avatar_link_turn_off(&self) {
+        crate::avatar_link::turn_off();
     }
 
     fn reset_logs(&self) {
@@ -1798,6 +1849,10 @@ impl wireui::EventHandler for UI {
         fn connections_file_info(String);
         fn import_connections(String, String);
         fn logs_status();
+        fn avatar_link_start();
+        fn avatar_link_status();
+        fn avatar_link_cancel();
+        fn avatar_link_turn_off();
         fn reset_logs();
         fn show_in_folder(String);
 		fn run_temp_update();
@@ -1827,6 +1882,8 @@ impl wireui::EventHandler for UI {
         fn update_notice(bool);
         fn check_for_update_now();
         fn update_latest_version();
+        fn update_installs_in_place();
+        fn update_install_state();
         fn running_qs();
         fn is_incoming_only();
         fn is_outgoing_only();
@@ -2238,6 +2295,7 @@ fn launch_remote(id: String, remote_type: String, args: Vec<String>, secrets: Ve
     match std::process::Command::new(cmd)
         .args(&args)
         .envs(secrets.iter().map(|(k, v)| (*k, v.as_str())))
+        .env(crate::common::ENV_LAUNCHED_BY_APP, "1")
         .stdin(Stdio::piped())
         .spawn()
     {

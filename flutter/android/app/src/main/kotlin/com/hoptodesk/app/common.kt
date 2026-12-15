@@ -135,6 +135,9 @@ fun managedEnrollmentToken(context: Context): String? =
 fun managedDeviceName(context: Context): String? =
     managedConfig(context)?.getString("device_name")?.trim()?.takeIf { it.isNotEmpty() }
 
+fun managedKeepScreenOn(context: Context): String =
+    managedConfig(context)?.getString("keep_screen_on")?.trim() ?: ""
+
 fun managedStartOnBoot(context: Context): Boolean =
     when (val value = managedConfig(context)?.get("start_on_boot")) {
         is Boolean -> value

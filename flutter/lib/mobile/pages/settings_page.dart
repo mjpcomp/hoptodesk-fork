@@ -624,8 +624,6 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
         onToggle: bind.mainIsOptionFixed(key: kOptionDisableFloatingWindow)
             ? null
             : onFloatingWindowChanged));
-//hophere
-/*
     enhancementsTiles.add(_getPopupDialogRadioEntry(
       title: 'Keep screen on',
       list: [
@@ -648,7 +646,6 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
               gFFI.serverModel.androidUpdatekeepScreenOn();
             },
     ));
-*/
     final disabledSettings = bind.isDisableSettings();
     final hideSecuritySettings =
         bind.mainGetBuildinOption(key: kOptionHideSecuritySetting) == 'Y';
@@ -1359,6 +1356,7 @@ SettingsTile _getPopupDialogRadioEntry({
 
   return SettingsTile(
     title: Text(translate(title)),
+    enabled: asyncSetter != null,
     onPressed: asyncSetter == null ? null : (context) => showDialog(),
     value: Padding(
       padding: EdgeInsets.symmetric(vertical: 8),

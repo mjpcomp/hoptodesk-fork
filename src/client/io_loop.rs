@@ -1505,7 +1505,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             Some(message::Union::Hash(hash)) => {
                 self.handler
-                    .handle_hash(&self.handler.password.clone(), hash, peer)
+                    .handle_hash(&self.handler.password.get(), hash, peer)
                     .await;
             }
             Some(message::Union::LoginResponse(lr)) => match lr.union {

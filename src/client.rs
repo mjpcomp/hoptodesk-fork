@@ -15,6 +15,7 @@ use magnum_opus::{Channels::*, Decoder as AudioDecoder};
 #[cfg(not(target_os = "linux"))]
 use ringbuf::{ring_buffer::RbBase, Rb};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 use sha2::{Digest, Sha256};
 #[cfg(not(feature = "fips"))]
 use ml_kem::{
@@ -639,7 +640,7 @@ async fn _connect_both(
         let mut peer_lan_ipv4 = None;
         let mut peer_relay_443_only = false;
         let my_nat_type = crate::get_nat_type(100).await;
-        let saved_peer_pk = PeerConfig::load(peer).public_key;
+        let saved_peer_pk = std::mem::take(&mut PeerConfig::load(peer).public_key);
         let mut pk_mismatch_reply: Option<(Vec<u8>, SocketAddr, SocketAddr, Option<SocketAddr>, NatType, bool)> =
             None;
         let mut pk_mismatch_at: Option<std::time::Instant> = None;
@@ -2115,7 +2116,7 @@ impl VideoHandler {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum PasswordSource {
     PersonalAb(Vec<u8>),
-    SharedAb(String),
+    SharedAb(Vec<u8>),
     Undefined,
 }
 
@@ -2138,12 +2139,12 @@ impl PasswordSource {
     }
 
     // Whether the password is shared ab password
-    pub fn is_shared_ab(&self, password: &[u8], hash: &Hash) -> bool {
+    pub fn is_shared_ab(&self, password: &[u8]) -> bool {
         if password.is_empty() {
             return false;
         }
         match self {
-            PasswordSource::SharedAb(p) => Self::equal(p, password, hash),
+            PasswordSource::SharedAb(p) => p == password,
             _ => false,
         }
     }
@@ -2329,7 +2330,7 @@ impl LoginConfigHandler {
     pub fn save_config(&mut self, config: PeerConfig) {
         let mut config = config;
         if config.public_key.is_empty() {
-            config.public_key = PeerConfig::load(&self.id).public_key;
+            config.public_key = std::mem::take(&mut PeerConfig::load(&self.id).public_key);
         }
         config.store(&self.id);
         self.config = config;
@@ -2598,7 +2599,7 @@ impl LoginConfigHandler {
                 self.config.options.insert(name, "Y".to_owned());
             }
             if self.config.public_key.is_empty() {
-                self.config.public_key = PeerConfig::load(&self.id).public_key;
+                self.config.public_key = std::mem::take(&mut PeerConfig::load(&self.id).public_key);
             }
             self.config.store(&self.id);
             return None;
@@ -2990,7 +2991,7 @@ impl LoginConfigHandler {
             if !password.is_empty()
                 && password != password0
                 && !password_is_token
-                && !self.password_source.is_shared_ab(&password, &hash)
+                && !self.password_source.is_shared_ab(&password)
             {
                 config.password = password.clone();
                 log::debug!("remember password of {}", self.id);
@@ -3009,7 +3010,7 @@ impl LoginConfigHandler {
         {
             // sync connected password to personal ab automatically if it is not shared password
             if !config.password.is_empty()
-                && !self.password_source.is_shared_ab(&password, &hash)
+                && !self.password_source.is_shared_ab(&password)
                 && !self.password_source.is_personal_ab(&password)
             {
                 let hash = base64::encode(config.password.clone(), base64::Variant::Original);
@@ -3898,15 +3899,15 @@ pub async fn handle_hash(
     }
     // shared password
     // Currently it's used only when click shared ab peer card
-    let shared_password = lc.write().unwrap().shared_password.take();
+    let shared_password = lc.write().unwrap().shared_password.take().map(Zeroizing::new);
     if let Some(shared_password) = shared_password {
         if !shared_password.is_empty() {
             let mut hasher = Sha256::new();
-            hasher.update(shared_password.clone());
+            hasher.update(shared_password.as_bytes());
             hasher.update(&hash.salt);
             let res = hasher.finalize();
             password = res[..].into();
-            lc.write().unwrap().password_source = PasswordSource::SharedAb(shared_password);
+            lc.write().unwrap().password_source = PasswordSource::SharedAb(password.clone());
         }
     }
     // peer config password
@@ -3921,14 +3922,14 @@ pub async fn handle_hash(
     }
 
     if password.is_empty() {
-        let p = crate::ui_interface::get_builtin_option(keys::OPTION_DEFAULT_CONNECT_PASSWORD);
+        let p = Zeroizing::new(crate::ui_interface::get_builtin_option(keys::OPTION_DEFAULT_CONNECT_PASSWORD));
         if !p.is_empty() {
             let mut hasher = Sha256::new();
-            hasher.update(p.clone());
+            hasher.update(p.as_bytes());
             hasher.update(&hash.salt);
             let res = hasher.finalize();
             password = res[..].into();
-            lc.write().unwrap().password_source = PasswordSource::SharedAb(p); // reuse SharedAb here
+            lc.write().unwrap().password_source = PasswordSource::SharedAb(password.clone());
         }
     }
     
@@ -4053,6 +4054,7 @@ pub async fn handle_login_from_ui(
     remember: bool,
     peer: &mut Stream,
 ) {
+    let password = Zeroizing::new(password);
     let mut hash_password = if password.is_empty() {
         let mut password2 = lc.read().unwrap().password.clone();
         if password2.is_empty() {
@@ -4065,7 +4067,7 @@ pub async fn handle_login_from_ui(
     } else {
         lc.write().unwrap().password_source = Default::default();
         let mut hasher = Sha256::new();
-        hasher.update(password);
+        hasher.update(password.as_bytes());
         hasher.update(&lc.read().unwrap().hash.salt);
         let res = hasher.finalize();
         lc.write().unwrap().remember = remember;

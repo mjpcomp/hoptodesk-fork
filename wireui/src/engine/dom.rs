@@ -1,5 +1,6 @@
 use slotmap::{new_key_type, Key, KeyData, SlotMap};
 use std::collections::HashMap;
+use zeroize::Zeroize;
 
 new_key_type! { pub struct NodeKey; }
 
@@ -138,7 +139,12 @@ impl Node {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
         {
             if slot.1 != value {
-                slot.1 = value.to_string();
+                if name.eq_ignore_ascii_case("value") {
+                    slot.1.zeroize();
+                    slot.1.push_str(value);
+                } else {
+                    slot.1 = value.to_string();
+                }
                 bump_layout_epoch();
             }
         } else {
@@ -283,7 +289,14 @@ impl Document {
         for child in children {
             self.drop_subtree(child);
         }
-        self.arena.remove(key);
+        if let Some(mut node) = self.arena.remove(key) {
+            node.preedit.zeroize();
+            for (name, value) in node.attrs.iter_mut() {
+                if name.eq_ignore_ascii_case("value") {
+                    value.zeroize();
+                }
+            }
+        }
     }
 
     pub fn descendants(&self, from: NodeKey) -> Vec<NodeKey> {

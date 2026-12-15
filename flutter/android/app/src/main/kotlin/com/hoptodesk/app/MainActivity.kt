@@ -48,6 +48,7 @@ import kotlin.concurrent.thread
 class MainActivity : FlutterActivity() {
     companion object {
         var flutterMethodChannel: MethodChannel? = null
+        var isInForeground = false
         private var _rdClipboardManager: RdClipboardManager? = null
         val rdClipboardManager: RdClipboardManager?
             get() = _rdClipboardManager;
@@ -161,6 +162,7 @@ class MainActivity : FlutterActivity() {
                 FFI.setManagedApiUrl(apiUrl)
             }
             FFI.setManagedDeviceName(managedDeviceName(this) ?: "")
+            FFI.setManagedKeepScreenOn(managedKeepScreenOn(this))
         } catch (e: Throwable) {
             Log.e(logTag, "managed config read failed: ${e.message}")
         }
@@ -530,6 +532,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onStop() {
         super.onStop()
+        isInForeground = false
         val disableFloatingWindow = FFI.getLocalOption("disable-floating-window") == "Y"
         if (!disableFloatingWindow && MainService.isReady) {
             startService(Intent(this, FloatingWindowService::class.java))
@@ -538,6 +541,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onStart() {
         super.onStart()
+        isInForeground = true
         stopService(Intent(this, FloatingWindowService::class.java))
     }
 }

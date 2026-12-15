@@ -6,6 +6,18 @@
     <string name="managed_custom_api_url_desc">Link to your api.json with your own signal and TURN servers. Applied on every launch.</string>
     <string name="managed_enrollment_token_desc">Auto-enroll this device into your HopToDesk dashboard on first launch. Paste the managed-deployment token from your dashboard.</string>
     <string name="managed_start_on_boot_title">Start screen sharing on boot</string>
+    <string name="managed_keep_screen_on_title">Keep screen on</string>
+    <string name="managed_keep_screen_on_desc">Choose when the screen stays on. During service is on keeps a kiosk awake and reachable, also on battery. This locks the Keep screen on setting in the app. It needs the Floating window setting on. Leave it unset to let the person on the device choose.</string>
+    <string-array name="managed_keep_screen_on_entries">
+        <item>Never</item>
+        <item>During controlled</item>
+        <item>During service is on</item>
+    </string-array>
+    <string-array name="managed_keep_screen_on_values">
+        <item>never</item>
+        <item>during-controlled</item>
+        <item>service-on</item>
+    </string-array>
     <string name="managed_device_name_title">Device name in the dashboard</string>
     <string name="managed_device_name_desc">Name for this device in your HopToDesk dashboard. Applied when the device joins and each time you change this value. Use a per-device variable, such as the serial number, so each device gets its own name.</string>
     <string name="managed_start_on_boot_desc">When on, screen sharing starts after every restart and the Start on Boot switch in the app is locked on. The device still needs the screen capture permission.</string>

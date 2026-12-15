@@ -1,13 +1,8 @@
 use crate::config::Config;
 use sodiumoxide::base64;
-use std::sync::{Arc, RwLock};
 
 use sodiumoxide::crypto::{box_, secretbox};
 use x25519_dalek::StaticSecret;
-
-lazy_static::lazy_static! {
-	pub static ref PASSWORD_NOT_REMEMBERED: Arc<RwLock<String>> = Arc::new(RwLock::new("".to_owned()));
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VerificationMethod {
@@ -21,16 +16,6 @@ pub enum ApproveMode {
     Both,
     Password,
     Click,
-}
-
-// Should only be called in server
-pub fn update_file_transfer_password(v: String) {
-    *PASSWORD_NOT_REMEMBERED.write().unwrap() = v.clone();
-}
-
-// Should only be called in server
-pub fn file_transfer_password() -> String {
-    PASSWORD_NOT_REMEMBERED.write().unwrap().clone()
 }
 
 // Should only be called in server

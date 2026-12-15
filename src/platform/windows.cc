@@ -227,7 +227,27 @@ extern "C"
         return IsWindows10OrGreater();
     }
 
-    HANDLE LaunchProcessWin(LPCWSTR cmd, DWORD dwSessionId, BOOL as_user, DWORD *pDwTokenPid)
+    static std::wstring EnvironmentRunAsInvoker(LPVOID lpEnvironment)
+    {
+        const wchar_t *layer = L"__COMPAT_LAYER=";
+        const size_t layerLen = wcslen(layer);
+        std::wstring block;
+        for (const wchar_t *entry = (const wchar_t *)lpEnvironment; *entry; entry += wcslen(entry) + 1)
+        {
+            if (_wcsnicmp(entry, layer, layerLen) != 0)
+            {
+                block.append(entry);
+                block.push_back(L'\0');
+            }
+        }
+        block.append(layer);
+        block.append(L"RunAsInvoker");
+        block.push_back(L'\0');
+        block.push_back(L'\0');
+        return block;
+    }
+
+    HANDLE LaunchProcessWin(LPCWSTR cmd, DWORD dwSessionId, BOOL as_user, BOOL as_invoker, DWORD *pDwTokenPid)
     {
         HANDLE hProcess = NULL;
         HANDLE hToken = NULL;
@@ -253,7 +273,14 @@ extern "C"
             {
                 dwCreationFlags |= CREATE_UNICODE_ENVIRONMENT;
             }
-            if (CreateProcessAsUserW(hToken, NULL, buf, NULL, NULL, FALSE, dwCreationFlags, lpEnvironment, NULL, &si, &pi))
+            std::wstring invokerEnvironment;
+            LPVOID lpLaunchEnvironment = lpEnvironment;
+            if (as_invoker && lpEnvironment)
+            {
+                invokerEnvironment = EnvironmentRunAsInvoker(lpEnvironment);
+                lpLaunchEnvironment = (LPVOID)invokerEnvironment.data();
+            }
+            if (CreateProcessAsUserW(hToken, NULL, buf, NULL, NULL, FALSE, dwCreationFlags, lpLaunchEnvironment, NULL, &si, &pi))
             {
                 CloseHandle(pi.hThread);
                 hProcess = pi.hProcess;

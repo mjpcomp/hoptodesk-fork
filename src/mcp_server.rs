@@ -3316,24 +3316,38 @@ fn exec_clear_temp_files() -> Result<String, String> {
 fn exec_update_client(args: &Value) -> Result<String, String> {
     #[cfg(target_os = "linux")]
     {
-        if hbb_common::config::custom_build_id().is_empty() || hbb_common::config::custom_owner().is_empty() {
+        let build_id = hbb_common::config::custom_build_id();
+        let owner = hbb_common::config::custom_owner();
+        let request = if build_id.is_empty() && owner.is_empty() {
+            serde_json::json!({ "release": true })
+        } else if build_id.is_empty() || owner.is_empty() {
             return Err("This device runs a build that cannot update itself; install the new build by hand once".to_string());
-        }
+        } else {
+            args.clone()
+        };
         if !crate::platform::is_installed() {
             return Err("The client is not installed on this device, so it cannot be updated in place".to_string());
         }
         if crate::platform::is_root() {
-            return crate::custom_update::linux::install_as_root(args);
+            return crate::custom_update::linux::install_as_root(&request);
         }
-        let request = args.to_string();
+        let request = request.to_string();
         std::thread::spawn(move || install_update_through_root_service(request))
             .join()
             .map_err(|_| "Service request failed".to_string())?
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
     {
         let _ = args;
-        Err("Client update is supported on Windows and Linux only".to_string())
+        if !hbb_common::config::custom_build_id().is_empty() || !hbb_common::config::custom_owner().is_empty() {
+            return Err("Branded Mac apps are updated by installing the new build by hand".to_string());
+        }
+        crate::mac_update::start_release_update()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = args;
+        Err("Client update is supported on Windows, Mac and Linux only".to_string())
     }
     #[cfg(windows)]
     {
@@ -3443,12 +3457,7 @@ fn script_interpreter(shell: &str) -> Option<(&'static str, &'static [&'static s
 }
 
 fn write_new_private_file(path: &std::path::Path, contents: &[u8]) -> Result<(), String> {
-    let mut file = hbb_common::fs::create_private_file(path)
-        .map_err(|e| format!("Could not save {}: {}", path.display(), e))?;
-    file.write_all(contents).map_err(|e| {
-        std::fs::remove_file(path).ok();
-        format!("Could not save {}: {}", path.display(), e)
-    })
+    hbb_common::fs::write_private_file(path, contents).map_err(|e| format!("Could not save {}: {}", path.display(), e))
 }
 
 fn exec_run_script(args: &Value) -> Result<String, String> {
@@ -3710,7 +3719,7 @@ pub fn restart_service_as_root(name: &str) -> Result<String, String> {
 
 #[cfg(target_os = "linux")]
 #[tokio::main(flavor = "current_thread")]
-async fn install_update_through_root_service(request: String) -> Result<String, String> {
+pub(crate) async fn install_update_through_root_service(request: String) -> Result<String, String> {
     let mut stream = crate::ipc::connect(1000, crate::POSTFIX_SERVICE)
         .await
         .map_err(|e| format!("Service not reachable: {}", e))?;

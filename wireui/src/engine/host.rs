@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use zeroize::Zeroizing;
 
 pub struct EventBinding {
     pub name: String,
@@ -267,11 +268,11 @@ fn node_from_sv(engine: &EngineRef, val: &SV) -> Option<NodeKey> {
 /// The child-index path (relative to `root`) and current value of the first
 /// focused `<input>` in the subtree, if any. Used to carry a focused text field
 /// across a Reactor re-render, which rebuilds the whole subtree from scratch.
-fn focused_input_path(e: &Engine, root: NodeKey) -> Option<(Vec<usize>, String, String)> {
-    fn rec(e: &Engine, node: NodeKey, path: &mut Vec<usize>) -> Option<(Vec<usize>, String, String)> {
+fn focused_input_path(e: &Engine, root: NodeKey) -> Option<(Vec<usize>, Zeroizing<String>, String)> {
+    fn rec(e: &Engine, node: NodeKey, path: &mut Vec<usize>) -> Option<(Vec<usize>, Zeroizing<String>, String)> {
         let n = e.doc.arena.get(node)?;
         if is_text_editable(n) && n.states.focus {
-            return Some((path.clone(), n.attr("value").unwrap_or("").to_string(), n.tag.clone()));
+            return Some((path.clone(), Zeroizing::new(n.attr("value").unwrap_or("").to_string()), n.tag.clone()));
         }
         let children = n.children.clone();
         for (i, c) in children.into_iter().enumerate() {
@@ -2278,14 +2279,12 @@ fn make_view_mock(engine: &EngineRef, handler: Option<crate::bridge::SharedHandl
             if sym(0, "put") {
                 if let Some(v) = argv.get(1) {
                     let text = to_display(v);
-                    let _ = arboard::Clipboard::new().and_then(|mut c| c.set_text(text));
+                    crate::engine::clipboard::set_text(text);
                 }
                 Ok(SV::Undefined)
             } else {
                 // #get (default): return the clipboard text ("" on any failure).
-                let text = arboard::Clipboard::new()
-                    .and_then(|mut c| c.get_text())
-                    .unwrap_or_default();
+                let text = crate::engine::clipboard::get_text().unwrap_or_default();
                 Ok(SV::Str(text.into()))
             }
         }),
@@ -3956,18 +3955,18 @@ pub fn edit_menu_click(engine: &EngineRef, hit: Option<NodeKey>) -> bool {
         Some("cut") => {
             let sel = { selected_text(&engine.borrow()) };
             if let Some(t) = sel {
-                let _ = arboard::Clipboard::new().and_then(|mut c| c.set_text(t));
+                crate::engine::clipboard::set_text(t);
                 insert_text(engine, "");
             }
         }
         Some("copy") => {
             let sel = { selected_text(&engine.borrow()) };
             if let Some(t) = sel {
-                let _ = arboard::Clipboard::new().and_then(|mut c| c.set_text(t));
+                crate::engine::clipboard::set_text(t);
             }
         }
         Some("paste") => {
-            if let Ok(t) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+            if let Some(t) = crate::engine::clipboard::get_text() {
                 let clean: String = t.chars().filter(|c| !c.is_control()).collect();
                 if !clean.is_empty() {
                     insert_text(engine, &clean);
@@ -5634,10 +5633,10 @@ fn byte_of_char(s: &str, ci: usize) -> usize {
 }
 
 // The focused editable's (key, value, caret clamped, selection range) or None.
-fn edit_ctx(e: &Engine) -> Option<(NodeKey, String, usize, Option<(usize, usize)>)> {
+fn edit_ctx(e: &Engine) -> Option<(NodeKey, Zeroizing<String>, usize, Option<(usize, usize)>)> {
     let key = focused_input(e)?;
     let node = e.doc.arena.get(key)?;
-    let value = node.attr("value").unwrap_or("").to_string();
+    let value = Zeroizing::new(node.attr("value").unwrap_or("").to_string());
     let n = value.chars().count();
     let caret = node.caret.min(n);
     let sel = node.sel_anchor.map(|a| {
@@ -5666,6 +5665,9 @@ pub fn set_selection(engine: &EngineRef, key: NodeKey, start: usize, end: usize)
 }
 
 pub fn selected_text(e: &Engine) -> Option<String> {
+    if focused_input_is_password(e) {
+        return None;
+    }
     let (_, value, _, sel) = edit_ctx(e)?;
     let (s, en) = sel?;
     Some(

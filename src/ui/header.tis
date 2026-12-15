@@ -557,13 +557,24 @@ class Header: Reactor.Component {
     }
 
     event click $(#show-my-screen) {
+        var question = translate("Are you sure you want to show your screen") + "?";
+        var several = view.screens > 1;
+        if (several) {
+            var main_only = handler.show_my_screen_main_monitor();
+            question = "<div>" + question + "</div><div .form style=\"margin-top: 8px;\"><select name=\"monitors\" style=\"width: *;\">"
+                + "<option value=\"all\"" + (main_only ? "" : " selected") + ">" + translate("All my monitors") + "</option>"
+                + "<option value=\"main\"" + (main_only ? " selected" : "") + ">" + translate("Only my main monitor") + "</option>"
+                + "</select></div>";
+        }
         msgbox(
             "Switch sides confirmation",
             translate("Show my screen"),
-            translate("Are you sure you want to show your screen") + "?",
+            question,
             "",
             function(res=null) {
-                if (res != null) switchAfterNote(function() { handler.show_my_screen_handler(); });
+                if (res == null) return;
+                var main_only = several && res.monitors == "main";
+                switchAfterNote(function() { handler.show_my_screen_handler(main_only); });
             }
         );
     }

@@ -186,15 +186,6 @@ class FloatingWindowService : Service(), View.OnTouchListener {
         layoutParams.x = lastLayoutX
         layoutParams.y = lastLayoutY
 
-        val keepScreenOnOption = FFI.getLocalOption("keep-screen-on").lowercase()
-        keepScreenOn = when (keepScreenOnOption) {
-            "never" -> KeepScreenOn.NEVER
-            "service-on" -> KeepScreenOn.SERVICE_ON
-            else -> KeepScreenOn.DURING_CONTROLLED
-        }
-        Log.d(logTag, "keepScreenOn option: $keepScreenOnOption, value: $keepScreenOn")
-        updateKeepScreenOnLayoutParams()
-
         windowManager.addView(floatingView, layoutParams)
         moveToScreenSide()
     }
@@ -399,9 +390,23 @@ class FloatingWindowService : Service(), View.OnTouchListener {
         SERVICE_ON,
     }
 
+    private fun readKeepScreenOn() {
+        val option = FFI.getLocalOption("keep-screen-on").lowercase()
+        val value = when (option) {
+            "never" -> KeepScreenOn.NEVER
+            "service-on" -> KeepScreenOn.SERVICE_ON
+            else -> KeepScreenOn.DURING_CONTROLLED
+        }
+        if (value != keepScreenOn) {
+            Log.d(logTag, "keepScreenOn option: $option, value: $value")
+            keepScreenOn = value
+        }
+    }
+
     private val handler = Handler(Looper.getMainLooper())
     private val runnable = object : Runnable {
         override fun run() {
+            readKeepScreenOn()
             if (updateKeepScreenOnLayoutParams()) {
                 windowManager.updateViewLayout(floatingView, layoutParams)
             }

@@ -1,3 +1,4 @@
+use crate::custom_update::is_version;
 use hbb_common::{
     api::ApiError,
     config::{Config2, LocalConfig},
@@ -62,13 +63,6 @@ pub(super) fn is_standard_app() -> bool {
 
 pub(super) fn is_newer(version: &str) -> bool {
     get_version_number(crate::VERSION) < get_version_number(version)
-}
-
-fn is_version(v: &str) -> bool {
-    !v.is_empty()
-        && v
-            .split('.')
-            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
 }
 
 fn now_secs() -> u64 {
@@ -213,4 +207,117 @@ pub(super) fn remote_update_due() -> bool {
             false
         }
     }
+}
+
+lazy_static::lazy_static! {
+    static ref INSTALL_STATE: Mutex<&'static str> = Mutex::new("");
+}
+
+pub(super) fn install_state() -> String {
+    INSTALL_STATE.lock().unwrap().to_string()
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn installs_in_place() -> bool {
+    is_standard_app()
+        && hbb_common::config::custom_build_id().is_empty()
+        && crate::platform::is_installed()
+        && std::env::var_os("APPDIR").is_none()
+        && (std::path::Path::new("/usr/bin/dpkg").exists() || std::path::Path::new("/usr/bin/rpm").exists())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn installs_in_place() -> bool {
+    is_standard_app() && crate::mac_update::can_install_in_place()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(super) fn installs_in_place() -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+const INSTALLED_APP: &str = "/usr/bin/hoptodesk";
+
+#[cfg(target_os = "linux")]
+pub(super) fn start_install(download_url: String) {
+    {
+        let mut state = INSTALL_STATE.lock().unwrap();
+        if *state == "installing" {
+            return;
+        }
+        *state = "installing";
+    }
+    std::thread::spawn(move || {
+        let request = serde_json::json!({ "release": true }).to_string();
+        let installed = match crate::mcp_server::install_update_through_root_service(request) {
+            Ok(message) => {
+                log::info!("Update: {}", message);
+                wait_for_newer_install()
+            }
+            Err(err) => {
+                log::error!("Update could not start: {}", err);
+                false
+            }
+        };
+        if installed {
+            log::info!("Update installed, restarting the app");
+            let _ = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("sleep 2; exec {}", INSTALLED_APP)])
+                .spawn();
+            std::process::exit(0);
+        }
+        *INSTALL_STATE.lock().unwrap() = "failed";
+        crate::ui::open_in_browser(&download_url);
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_newer_install() -> bool {
+    let deadline = Instant::now() + Duration::from_secs(15 * 60);
+    std::thread::sleep(Duration::from_secs(3));
+    while crate::custom_update::linux::update_running() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_secs(3));
+    }
+    let output = std::process::Command::new(INSTALLED_APP).arg("--version").output();
+    let installed = output
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    if is_version(&installed) && is_newer(&installed) {
+        return true;
+    }
+    log::error!("Update did not install, the app is still {}", if installed.is_empty() { crate::VERSION } else { installed.as_str() });
+    false
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn start_install(download_url: String) {
+    {
+        let mut state = INSTALL_STATE.lock().unwrap();
+        if *state == "installing" {
+            return;
+        }
+        *state = "installing";
+    }
+    std::thread::spawn(move || {
+        match crate::mac_update::start_release_update() {
+            Ok(message) => {
+                log::info!("Update: {}", message);
+                std::thread::sleep(Duration::from_secs(3));
+                while crate::mac_update::swap_running() {
+                    if crate::mac_update::session_open_now() {
+                        let mut state = INSTALL_STATE.lock().unwrap();
+                        if *state == "installing" {
+                            *state = "waiting";
+                        }
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+                log::error!("Update did not install, the app is still {}", crate::VERSION);
+            }
+            Err(err) => log::error!("Update could not start: {}", err),
+        }
+        *INSTALL_STATE.lock().unwrap() = "failed";
+        crate::ui::open_in_browser(&download_url);
+    });
 }

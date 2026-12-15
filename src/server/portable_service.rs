@@ -9,13 +9,14 @@ use hbb_common::{
     ResultType,
 };
 use scrap::{Capturer, Frame, TraitCapturer, TraitPixelBuffer};
-use shared_memory::{Shmem, ShmemConf, ShmemError};
 use std::{
     mem::size_of,
-    ops::{Deref, DerefMut},
     path::Path,
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 use winapi::{
     shared::minwindef::{BOOL, FALSE, TRUE},
@@ -28,6 +29,8 @@ use crate::{
 };
 
 use super::video_qos;
+
+mod mapping;
 
 const SIZE_COUNTER: usize = size_of::<i32>() * 2;
 const FRAME_ALIGN: usize = 64;
@@ -43,89 +46,53 @@ const ADDR_CAPTURE_FRAME_COUNTER: usize = ADDR_CAPTURE_WOULDBLOCK + size_of::<i3
 const ADDR_CAPTURE_FRAME: usize =
     (ADDR_CAPTURE_FRAME_COUNTER + SIZE_COUNTER + FRAME_ALIGN - 1) / FRAME_ALIGN * FRAME_ALIGN;
 
-const IPC_SUFFIX: &str = "_portable_service";
-pub const SHMEM_NAME: &str = "_portable_service";
 const MAX_NACK: usize = 3;
 const MAX_DXGI_FAIL_TIME: usize = 5;
 
 pub struct SharedMemory {
-    inner: Shmem,
+    inner: mapping::Mapping,
 }
 
 unsafe impl Send for SharedMemory {}
 unsafe impl Sync for SharedMemory {}
 
-impl Deref for SharedMemory {
-    type Target = Shmem;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl DerefMut for SharedMemory {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
-    }
-}
-
 impl SharedMemory {
-    pub fn create(name: &str, size: usize) -> ResultType<Self> {
-        let flink = Self::flink(name.to_string())?;
-        let shmem = match ShmemConf::new()
-            .size(size)
-            .flink(&flink)
-            .force_create_flink()
-            .create()
+    pub fn create(size: usize) -> ResultType<Self> {
+        let inner = mapping::Mapping::create(size)?;
+        log::info!("Create shared memory, size:{}", size);
+        Ok(SharedMemory { inner })
+    }
+
+    pub fn open_owned_by(owner_pid: u32) -> ResultType<Self> {
+        let inner = mapping::Mapping::open(owner_pid)?;
+        if inner.len() < ADDR_CAPTURE_FRAME {
+            bail!("Shared memory of {} bytes is too small", inner.len());
+        }
+        log::info!("Open shared memory of process {}, size:{}", owner_pid, inner.len());
+        Ok(SharedMemory { inner })
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.inner.as_ptr()
+    }
+
+    pub fn write(&self, addr: usize, data: &[u8]) -> bool {
+        if addr
+            .checked_add(data.len())
+            .map_or(true, |end| end > self.len())
         {
-            Ok(m) => m,
-            Err(ShmemError::LinkExists) => {
-                bail!(
-                    "Unable to force create shmem flink {}, which should not happen.",
-                    flink
-                )
-            }
-            Err(e) => {
-                bail!("Unable to create shmem flink {} : {}", flink, e);
-            }
-        };
-        log::info!("Create shared memory, size:{}, flink:{}", size, flink);
-        set_path_permission(Path::new(&flink), "F").ok();
-        Ok(SharedMemory { inner: shmem })
-    }
-
-    pub fn open_existing(name: &str) -> ResultType<Self> {
-        let flink = Self::flink(name.to_string())?;
-        let shmem = match ShmemConf::new().flink(&flink).allow_raw(true).open() {
-            Ok(m) => m,
-            Err(e) => {
-                bail!("Unable to open existing shmem flink {} : {}", flink, e);
-            }
-        };
-        log::info!("open existing shared memory, flink:{:?}", flink);
-        Ok(SharedMemory { inner: shmem })
-    }
-
-    pub fn write(&self, addr: usize, data: &[u8]) {
+            return false;
+        }
         unsafe {
-            debug_assert!(addr + data.len() <= self.inner.len());
-            let ptr = self.inner.as_ptr().add(addr);
+            let ptr = self.as_ptr().add(addr);
             let shared_mem_slice = slice::from_raw_parts_mut(ptr, data.len());
             shared_mem_slice.copy_from_slice(data);
         }
-    }
-
-    fn flink(name: String) -> ResultType<String> {
-        let mut dir = crate::platform::user_accessible_folder()?;
-        dir = dir.join(hbb_common::config::APP_NAME.read().unwrap().clone());
-        if !dir.exists() {
-            std::fs::create_dir(&dir)?;
-            set_path_permission(&dir, "F").ok();
-        }
-        Ok(dir
-            .join(format!("shared_memory{}", name))
-            .to_string_lossy()
-            .to_string())
+        true
     }
 }
 
@@ -233,10 +200,27 @@ pub mod server {
     }
 
     pub fn run_portable_service() {
-        let shmem = match SharedMemory::open_existing(SHMEM_NAME) {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(e) => {
+                log::error!("Failed to start portable service runtime: {:?}", e);
+                return;
+            }
+        };
+        let (stream, owner_pid) = match runtime.block_on(ipc::connect_portable_service(1000)) {
+            Ok(connected) => connected,
+            Err(e) => {
+                log::error!("Failed to connect portable service ipc:{:?}", e);
+                return;
+            }
+        };
+        let shmem = match SharedMemory::open_owned_by(owner_pid) {
             Ok(shmem) => Arc::new(shmem),
             Err(e) => {
-                log::error!("Failed to open existing shared memory: {:?}", e);
+                log::error!("Failed to open shared memory: {:?}", e);
                 return;
             }
         };
@@ -249,8 +233,9 @@ pub mod server {
         threads.push(std::thread::spawn(|| {
             run_capture(shmem2);
         }));
-        threads.push(std::thread::spawn(|| {
-            run_ipc_client();
+        threads.push(std::thread::spawn(move || {
+            runtime.block_on(run_ipc_client(stream));
+            *EXIT.lock().unwrap() = true;
         }));
         threads.push(std::thread::spawn(|| {
             run_exit_check();
@@ -384,6 +369,14 @@ pub mod server {
                 match c.as_mut().map(|f| f.frame(spf)) {
                     Some(Ok(f)) => match f {
                         Frame::PixelBuffer(f) => {
+                            if !shmem.write(ADDR_CAPTURE_FRAME, f.data()) {
+                                log::error!(
+                                    "Frame of {} bytes does not fit the shared memory",
+                                    f.data().len()
+                                );
+                                *EXIT.lock().unwrap() = true;
+                                return;
+                            }
                             utils::set_frame_info(
                                 &shmem,
                                 FrameInfo {
@@ -392,7 +385,6 @@ pub mod server {
                                     height: display_height,
                                 },
                             );
-                            shmem.write(ADDR_CAPTURE_FRAME, f.data());
                             shmem.write(ADDR_CAPTURE_WOULDBLOCK, &utils::i32_to_vec(TRUE));
                             utils::increase_counter(shmem.as_ptr().add(ADDR_CAPTURE_FRAME_COUNTER));
                             first_frame_captured = true;
@@ -433,85 +425,71 @@ pub mod server {
         }
     }
 
-    #[tokio::main(flavor = "current_thread")]
-    async fn run_ipc_client() {
+    async fn run_ipc_client(
+        mut stream: ipc::ConnectionTmpl<parity_tokio_ipc::ConnectionClient>,
+    ) {
         use DataPortableService::*;
 
-        let postfix = IPC_SUFFIX;
-
-        match ipc::connect(1000, postfix).await {
-            Ok(mut stream) => {
-                let mut timer =
-                    crate::rustdesk_interval(tokio::time::interval(Duration::from_secs(1)));
-                let mut nack = 0;
-                loop {
-                    tokio::select! {
-                        res = stream.next() => {
-                            match res {
-                                Err(err) => {
-                                    log::error!(
-                                        "ipc{} connection closed: {}",
-                                        postfix,
-                                        err
-                                    );
+        let mut timer =
+            crate::rustdesk_interval(tokio::time::interval(Duration::from_secs(1)));
+        let mut nack = 0;
+        loop {
+            tokio::select! {
+                res = stream.next() => {
+                    match res {
+                        Err(err) => {
+                            log::error!("portable service ipc connection closed: {}", err);
+                            break;
+                        }
+                        Ok(Some(Data::DataPortableService(data))) => match data {
+                            Ping => {
+                                allow_err!(
+                                    stream
+                                        .send(&Data::DataPortableService(Pong))
+                                        .await
+                                );
+                            }
+                            Pong => {
+                                nack = 0;
+                            }
+                            ConnCount(Some(n)) => {
+                                if n == 0 {
+                                    log::info!("Connection count equals 0, exit");
+                                    stream.send(&Data::DataPortableService(WillClose)).await.ok();
                                     break;
                                 }
-                                Ok(Some(Data::DataPortableService(data))) => match data {
-                                    Ping => {
-                                        allow_err!(
-                                            stream
-                                                .send(&Data::DataPortableService(Pong))
-                                                .await
-                                        );
-                                    }
-                                    Pong => {
-                                        nack = 0;
-                                    }
-                                    ConnCount(Some(n)) => {
-                                        if n == 0 {
-                                            log::info!("Connection count equals 0, exit");
-                                            stream.send(&Data::DataPortableService(WillClose)).await.ok();
-                                            break;
-                                        }
-                                    }
-                                    Mouse((v, conn, username, argb, simulate, show_cursor)) => {
-                                        if let Ok(evt) = MouseEvent::parse_from_bytes(&v) {
-                                            crate::input_service::handle_mouse_(&evt, conn, username, argb, simulate, show_cursor);
-                                        }
-                                    }
-                                    Pointer((v, conn)) => {
-                                        if let Ok(evt) = PointerDeviceEvent::parse_from_bytes(&v) {
-                                            crate::input_service::handle_pointer_(&evt, conn);
-                                        }
-                                    }
-                                    Key(v) => {
-                                        if let Ok(evt) = KeyEvent::parse_from_bytes(&v) {
-                                            crate::input_service::handle_key_(&evt);
-                                        }
-                                    }
-                                    _ => {}
-                                },
-                                _ => {}
                             }
-                        }
-                        _ = timer.tick() => {
-                            nack+=1;
-                            if nack > MAX_NACK {
-                                log::info!("max ping nack, exit");
-                                break;
+                            Mouse((v, conn, username, argb, simulate, show_cursor)) => {
+                                if let Ok(evt) = MouseEvent::parse_from_bytes(&v) {
+                                    crate::input_service::handle_mouse_(&evt, conn, username, argb, simulate, show_cursor);
+                                }
                             }
-                            stream.send(&Data::DataPortableService(Ping)).await.ok();
-                            stream.send(&Data::DataPortableService(ConnCount(None))).await.ok();
-                        }
+                            Pointer((v, conn)) => {
+                                if let Ok(evt) = PointerDeviceEvent::parse_from_bytes(&v) {
+                                    crate::input_service::handle_pointer_(&evt, conn);
+                                }
+                            }
+                            Key(v) => {
+                                if let Ok(evt) = KeyEvent::parse_from_bytes(&v) {
+                                    crate::input_service::handle_key_(&evt);
+                                }
+                            }
+                            _ => {}
+                        },
+                        _ => {}
                     }
                 }
-            }
-            Err(e) => {
-                log::error!("Failed to connect portable service ipc:{:?}", e);
+                _ = timer.tick() => {
+                    nack+=1;
+                    if nack > MAX_NACK {
+                        log::info!("max ping nack, exit");
+                        break;
+                    }
+                    stream.send(&Data::DataPortableService(Ping)).await.ok();
+                    stream.send(&Data::DataPortableService(ConnCount(None))).await.ok();
+                }
             }
         }
-
-        *EXIT.lock().unwrap() = true;
     }
 }
 
@@ -526,6 +504,7 @@ pub mod client {
         static ref RUNNING: Arc<Mutex<bool>> = Default::default();
         static ref SHMEM: Arc<Mutex<Option<SharedMemory>>> = Default::default();
         static ref SENDER : Mutex<mpsc::UnboundedSender<ipc::Data>> = Mutex::new(client::start_ipc_server());
+        static ref LISTENING: AtomicBool = AtomicBool::new(false);
         static ref QUICK_SUPPORT: Arc<Mutex<bool>> = Default::default();
     }
 
@@ -539,7 +518,15 @@ pub mod client {
         if RUNNING.lock().unwrap().clone() {
             bail!("already running");
         }
-        if SHMEM.lock().unwrap().is_none() {
+        drop(SENDER.lock().unwrap());
+        let started = Instant::now();
+        while !LISTENING.load(Ordering::SeqCst) {
+            if started.elapsed() > Duration::from_secs(3) {
+                bail!("portable service ipc server is not listening");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        {
             let displays = scrap::Display::all()?;
             if displays.is_empty() {
                 bail!("no display available!");
@@ -557,12 +544,16 @@ pub mod client {
                 }
             }
             let shmem_size = utils::align(ADDR_CAPTURE_FRAME + max_pixel * 4, align);
-            // os error 112, no enough space
-            *SHMEM.lock().unwrap() = Some(crate::portable_service::SharedMemory::create(
-                crate::portable_service::SHMEM_NAME,
-                shmem_size,
-            )?);
-            shutdown_hooks::add_shutdown_hook(drop_portable_service_shared_memory);
+            let mut shmem = SHMEM.lock().unwrap();
+            let first = shmem.is_none();
+            if shmem.as_ref().map_or(true, |m| m.len() < shmem_size) {
+                *shmem = None;
+                // os error 112, no enough space
+                *shmem = Some(crate::portable_service::SharedMemory::create(shmem_size)?);
+                if first {
+                    shutdown_hooks::add_shutdown_hook(drop_portable_service_shared_memory);
+                }
+            }
         }
         if let Some(shmem) = SHMEM.lock().unwrap().as_mut() {
             unsafe {
@@ -598,8 +589,15 @@ pub mod client {
                 }
             }
         }
-        let _sender = SENDER.lock().unwrap();
         Ok(())
+    }
+
+    struct ListeningReset;
+
+    impl Drop for ListeningReset {
+        fn drop(&mut self) {
+            LISTENING.store(false, Ordering::SeqCst);
+        }
     }
 
     pub extern "C" fn drop_portable_service_shared_memory() {
@@ -732,21 +730,34 @@ pub mod client {
     async fn start_ipc_server_async(rx: mpsc::UnboundedReceiver<Data>) {
         use DataPortableService::*;
         let rx = Arc::new(tokio::sync::Mutex::new(rx));
-        let postfix = IPC_SUFFIX;
+        let postfix = match ipc::portable_service_postfix() {
+            Ok(postfix) => postfix,
+            Err(err) => {
+                log::error!("Failed to start portable service ipc server: {}", err);
+                return;
+            }
+        };
         let quick_support = QUICK_SUPPORT.lock().unwrap().clone();
 
-        match new_listener(postfix).await {
+        let listener = new_listener(&postfix).await;
+        LISTENING.store(listener.is_ok(), Ordering::SeqCst);
+        let _listening = ListeningReset;
+        match listener {
             Ok(mut incoming) => loop {
                 {
                     tokio::select! {
                         Some(result) = incoming.next() => {
                             match result {
                                 Ok(stream) => {
+                                    let mut stream = Connection::new(stream);
+                                    if !stream.peer_shares_session() {
+                                        log::warn!("Rejected portable service ipc connection");
+                                        continue;
+                                    }
                                     log::info!("Got portable service ipc connection");
                                     let rx_clone = rx.clone();
+                                    let postfix = postfix.clone();
                                     tokio::spawn(async move {
-                                        let mut stream = Connection::new(stream);
-                                        let postfix = postfix.to_owned();
                                         let mut timer = crate::rustdesk_interval(tokio::time::interval(Duration::from_secs(1)));
                                         let mut nack = 0;
                                         let mut rx = rx_clone.lock().await;

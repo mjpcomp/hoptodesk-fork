@@ -4,15 +4,33 @@ use hbb_common::{
     log,
     message_proto::{KeyEvent, MouseEvent},
     protobuf::Message,
-    tokio, ResultType,
+    tokio::{
+        self,
+        io::{AsyncRead, AsyncWrite},
+    },
+    ResultType,
 };
 use scrap::{Capturer, Frame, TraitCapturer, TraitPixelBuffer};
 use std::time::{Duration, Instant};
 
 const WAIT_FOR_CLIENT: Duration = Duration::from_secs(30);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(windows)]
 const AGENT_START_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(target_os = "macos")]
+const CAPTURE_PROCESS_WAIT: Duration = Duration::from_secs(60);
+#[cfg(target_os = "macos")]
+const HOST_RETRY: Duration = Duration::from_secs(2);
+#[cfg(target_os = "macos")]
+const INPUT_QUEUE: usize = 4096;
+#[cfg(target_os = "macos")]
+const INPUT_THREAD_STOP_WAIT: Duration = Duration::from_secs(3);
+#[cfg(target_os = "macos")]
+const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(target_os = "macos")]
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
+#[cfg(windows)]
 pub fn run_agent() {
     if !crate::platform::is_root() {
         log::error!("Session agent refused: not running as SYSTEM");
@@ -29,6 +47,7 @@ pub fn run_agent() {
     serve(sid);
 }
 
+#[cfg(windows)]
 #[tokio::main(flavor = "current_thread")]
 async fn serve(sid: u32) {
     let mut incoming = match ipc::new_session_agent_listener(sid).await {
@@ -47,6 +66,111 @@ async fn serve(sid: u32) {
     };
     drop(incoming);
     let mut conn = ipc::Connection::new(stream);
+    serve_host(&mut conn, sid).await;
+    log::info!("Session agent {}: client gone, exit", sid);
+}
+
+#[cfg(target_os = "macos")]
+pub fn run_agent() {
+    std::thread::spawn(|| {
+        serve();
+        std::process::exit(0);
+    });
+    crate::tray::run_main_loop_for_input();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::main(flavor = "current_thread")]
+async fn serve() {
+    let uid = unsafe { hbb_common::libc::geteuid() } as u32;
+    let stays = crate::shared_mac::mode_on();
+    if stays {
+        log::info!("Shared Mac mode: user {} offers its screen to the root service", uid);
+    }
+    loop {
+        let started = Instant::now();
+        let mut conn = loop {
+            match ipc::connect_capture_host(1000).await {
+                Ok(conn) => break conn,
+                Err(e) if !stays && started.elapsed() > WAIT_FOR_CLIENT => {
+                    log::info!("Session agent of user {}: no host, exit: {}", uid, e);
+                    return;
+                }
+                Err(_) if stays && !crate::shared_mac::still_on() => {
+                    log::info!("Shared Mac mode was turned off, user {} stops offering its screen", uid);
+                    std::process::exit(1);
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+            }
+        };
+        prepare_input();
+        serve_host(&mut conn, uid).await;
+        if !stays {
+            log::info!("Session agent of user {}: host gone, exit", uid);
+            return;
+        }
+        tokio::time::sleep(HOST_RETRY).await;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_input() {
+    rdev::set_mouse_extra_info(enigo::ENIGO_INPUT_EXTRA_VALUE);
+    rdev::set_keyboard_extra_info(enigo::ENIGO_INPUT_EXTRA_VALUE);
+    crate::input_service::reset_input_ondisconn();
+}
+
+#[cfg(windows)]
+fn inject_mouse(evt: &MouseEvent, conn_id: i32) {
+    crate::input_service::handle_mouse_(evt, conn_id, String::new(), 0, true, false);
+}
+
+#[cfg(target_os = "macos")]
+fn inject_mouse(evt: &MouseEvent, conn_id: i32) {
+    crate::input_service::handle_mouse(evt, conn_id, String::new(), 0, true, false);
+}
+
+#[cfg(windows)]
+fn inject_key(evt: &KeyEvent) {
+    crate::input_service::handle_key_(evt);
+}
+
+#[cfg(target_os = "macos")]
+fn inject_key(evt: &KeyEvent) {
+    crate::input_service::handle_key(evt);
+}
+
+#[cfg(windows)]
+fn inject_pointer(evt: &hbb_common::message_proto::PointerDeviceEvent, conn_id: i32) {
+    crate::input_service::handle_pointer_(evt, conn_id);
+}
+
+#[cfg(target_os = "macos")]
+fn inject_pointer(evt: &hbb_common::message_proto::PointerDeviceEvent, conn_id: i32) {
+    crate::input_service::handle_pointer(evt, conn_id);
+}
+
+#[cfg(windows)]
+fn accept_session(technician_id: String, technician_name: String, record: bool) -> bool {
+    if record
+        && !crate::ui_interface::video_save_directory_locked()
+        && !crate::platform::recording_dir_ready(&crate::ui_interface::video_save_directory(true))
+    {
+        return false;
+    }
+    super::connection::set_agent_session(technician_id, technician_name, record);
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn accept_session(_technician_id: String, _technician_name: String, record: bool) -> bool {
+    !record
+}
+
+async fn serve_host<T>(conn: &mut ipc::ConnectionTmpl<T>, sid: u32)
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
     let displays = crate::display_service::try_get_displays()
         .map(|d| d.len())
         .unwrap_or(0);
@@ -73,12 +197,12 @@ async fn serve(sid: u32) {
                 }
                 DataSessionAgent::Mouse(v) => {
                     if let Ok(evt) = MouseEvent::parse_from_bytes(&v) {
-                        crate::input_service::handle_mouse_(&evt, 0, String::new(), 0, true, false);
+                        inject_mouse(&evt, 0);
                     }
                 }
                 DataSessionAgent::Key(v) => {
                     if let Ok(evt) = KeyEvent::parse_from_bytes(&v) {
-                        crate::input_service::handle_key_(&evt);
+                        inject_key(&evt);
                     }
                 }
                 DataSessionAgent::Bind {
@@ -88,17 +212,11 @@ async fn serve(sid: u32) {
                     technician_name,
                     record,
                 } => {
-                    if record
-                        && !crate::ui_interface::video_save_directory_locked()
-                        && !crate::platform::recording_dir_ready(
-                            &crate::ui_interface::video_save_directory(true),
-                        )
-                    {
+                    if !accept_session(technician_id, technician_name, record) {
                         log::error!("Session agent {}: cannot record privately, refusing", sid);
                         break;
                     }
-                    super::connection::set_agent_session(technician_id, technician_name, record);
-                    stream_session(&mut conn, conn_id, display).await;
+                    stream_session(conn, conn_id, display).await;
                     wait_for_recordings_to_close().await;
                     break;
                 }
@@ -108,10 +226,12 @@ async fn serve(sid: u32) {
             _ => break,
         }
     }
-    log::info!("Session agent {}: client gone, exit", sid);
 }
 
-async fn stream_session(conn: &mut ipc::Connection, conn_id: i32, display: usize) {
+async fn stream_session<T>(conn: &mut ipc::ConnectionTmpl<T>, conn_id: i32, display: usize)
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
     use super::{video_service, ConnInner};
     use scrap::codec::{Encoder, EncodingUpdate};
     let server = super::new();
@@ -124,12 +244,17 @@ async fn stream_session(conn: &mut ipc::Connection, conn_id: i32, display: usize
     let (tx_video, mut rx_video) = tokio::sync::mpsc::unbounded_channel();
     let screenshot_tx = tx.clone();
     let inner = ConnInner::new(conn_id, Some(tx), Some(tx_video));
-    let noperms = vec![
+    #[allow(unused_mut)]
+    let mut noperms = vec![
         super::audio_service::NAME,
         crate::clipboard::CLIPBOARD_NAME,
         super::input_service::NAME_WINDOW_FOCUS,
         super::display_service::NAME,
     ];
+    #[cfg(all(target_os = "macos", feature = "unix-file-copy-paste"))]
+    if crate::shared_mac::mode_on() {
+        noperms.push(crate::clipboard::FILE_CLIPBOARD_NAME);
+    }
     {
         let mut s = server.write().unwrap();
         s.try_add_monitor_video_service(display);
@@ -146,6 +271,12 @@ async fn stream_session(conn: &mut ipc::Connection, conn_id: i32, display: usize
             conn.send_raw(bytes.into()).await.ok();
         }
     }
+    #[cfg(target_os = "macos")]
+    prepare_input();
+    #[cfg(target_os = "macos")]
+    let mut input = InputThread::start(conn_id);
+    #[cfg(target_os = "macos")]
+    let _cursor_tracker = super::input_service::try_start_record_cursor_pos();
     log::info!("Session agent: streaming display {} to conn {}", display, conn_id);
     loop {
         tokio::select! {
@@ -176,6 +307,9 @@ async fn stream_session(conn: &mut ipc::Connection, conn_id: i32, display: usize
                                     }
                                 }
                             } else {
+                                #[cfg(target_os = "macos")]
+                                input.queue(msg);
+                                #[cfg(not(target_os = "macos"))]
                                 handle_bound_input(msg, conn_id);
                             }
                         }
@@ -185,6 +319,11 @@ async fn stream_session(conn: &mut ipc::Connection, conn_id: i32, display: usize
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        input.stop().await;
+        super::input_service::try_stop_record_cursor_pos();
+    }
     server.write().unwrap().remove_connection(&inner);
     Encoder::update(EncodingUpdate::Remove(conn_id));
     video_service::VIDEO_QOS
@@ -192,6 +331,52 @@ async fn stream_session(conn: &mut ipc::Connection, conn_id: i32, display: usize
         .unwrap()
         .on_connection_close(conn_id);
     log::info!("Session agent: stream to conn {} ended", conn_id);
+}
+
+#[cfg(target_os = "macos")]
+struct InputThread {
+    tx: std::sync::mpsc::SyncSender<hbb_common::message_proto::Message>,
+    stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    drop_logged: bool,
+    done: std::thread::JoinHandle<()>,
+}
+
+#[cfg(target_os = "macos")]
+impl InputThread {
+    fn start(conn_id: i32) -> Self {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<hbb_common::message_proto::Message>(INPUT_QUEUE);
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_seen = stopped.clone();
+        let done = std::thread::spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                if stop_seen.load(SeqCst) {
+                    break;
+                }
+                handle_bound_input(msg, conn_id);
+            }
+            super::prelogin_input_mac::release_modifiers();
+            crate::input_service::reset_input_ondisconn();
+        });
+        Self { tx, stopped, drop_logged: false, done }
+    }
+
+    fn queue(&mut self, msg: hbb_common::message_proto::Message) {
+        if self.tx.try_send(msg).is_err() && !self.drop_logged {
+            self.drop_logged = true;
+            log::warn!("Session agent: input was dropped, the input queue is full");
+        }
+    }
+
+    async fn stop(self) {
+        self.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(self.tx);
+        let done = self.done;
+        let joined = tokio::task::spawn_blocking(move || done.join());
+        if tokio::time::timeout(INPUT_THREAD_STOP_WAIT, joined).await.is_err() {
+            log::warn!("Session agent: the input thread did not stop in time");
+        }
+    }
 }
 
 fn permission_switch(msg: &hbb_common::message_proto::Message) -> Option<(&'static str, bool)> {
@@ -372,10 +557,10 @@ fn handle_bound_input(msg: hbb_common::message_proto::Message, conn_id: i32) {
             crate::clipboard::update_clipboard(mcb.clipboards, ClipboardSide::Host);
         }
         Some(message::Union::MouseEvent(evt)) => {
-            crate::input_service::handle_mouse_(&evt, conn_id, String::new(), 0, true, false);
+            inject_mouse(&evt, conn_id);
         }
         Some(message::Union::PointerDeviceEvent(evt)) => {
-            crate::input_service::handle_pointer_(&evt, conn_id);
+            inject_pointer(&evt, conn_id);
         }
         Some(message::Union::KeyEvent(mut evt)) => {
             let press = evt.press && !is_session_action_key(&evt);
@@ -383,10 +568,10 @@ fn handle_bound_input(msg: hbb_common::message_proto::Message, conn_id: i32) {
             if press {
                 evt.down = true;
             }
-            crate::input_service::handle_key_(&evt);
+            inject_key(&evt);
             if press {
                 evt.down = false;
-                crate::input_service::handle_key_(&evt);
+                inject_key(&evt);
             }
         }
         _ => {}
@@ -404,6 +589,7 @@ fn is_session_action_key(evt: &hbb_common::message_proto::KeyEvent) -> bool {
 }
 
 fn snapshot(display: usize) -> ResultType<(usize, usize, Vec<u8>)> {
+    #[cfg(windows)]
     crate::platform::try_change_desktop();
     let mut displays = crate::display_service::try_get_displays()?;
     if display >= displays.len() {
@@ -442,14 +628,18 @@ fn snapshot(display: usize) -> ResultType<(usize, usize, Vec<u8>)> {
                 if started.elapsed() > SNAPSHOT_TIMEOUT {
                     bail!("No frame: {}", e);
                 }
+                #[cfg(windows)]
                 if crate::platform::windows::desktop_changed() {
                     crate::platform::try_change_desktop();
                 }
+                #[cfg(target_os = "macos")]
+                std::thread::sleep(Duration::from_millis(20));
             }
         }
     }
 }
 
+#[cfg(windows)]
 pub fn run_probe(args: &[String]) -> i32 {
     if !crate::platform::is_elevated(None).unwrap_or(false) {
         eprintln!("Run this from an elevated administrator prompt");
@@ -468,6 +658,7 @@ pub fn run_probe(args: &[String]) -> i32 {
     probe(sid, out.clone(), video_secs)
 }
 
+#[cfg(windows)]
 #[tokio::main(flavor = "current_thread")]
 async fn probe(sid: u32, out: String, video_secs: u64) -> i32 {
     match ipc::connect(1000, crate::POSTFIX_SERVICE).await {
@@ -553,10 +744,190 @@ async fn probe(sid: u32, out: String, video_secs: u64) -> i32 {
         tokio::time::sleep(Duration::from_millis(300)).await;
         return 0;
     }
-    count_stream(&mut conn, video_secs).await
+    count_stream(&mut conn, video_secs, "").await
 }
 
-async fn count_stream(conn: &mut ipc::ConnectionTmpl<parity_tokio_ipc::ConnectionClient>, secs: u64) -> i32 {
+#[cfg(target_os = "macos")]
+pub fn run_probe(args: &[String]) -> i32 {
+    if !crate::platform::is_root() {
+        eprintln!("Run this with sudo");
+        return 5;
+    }
+    let Some(out) = args.first() else {
+        eprintln!("Usage: --session-agent-probe <out.png> [video seconds] [rounds] [key codes to press, as 0,11,8]");
+        return 2;
+    };
+    let video_secs = args.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let rounds = args.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1).max(1);
+    let key_codes = args.get(3).cloned().unwrap_or_default();
+    probe(out.clone(), video_secs, rounds, key_codes)
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::main(flavor = "current_thread")]
+async fn probe(out: String, video_secs: u64, rounds: u32, key_codes: String) -> i32 {
+    let mut incoming = match ipc::new_capture_host_listener() {
+        Ok(incoming) => incoming,
+        Err(e) => {
+            eprintln!("Could not listen: {}", e);
+            return 7;
+        }
+    };
+    let code = probe_rounds(&mut incoming, &out, video_secs, rounds, &key_codes).await;
+    ipc::remove_capture_host_socket();
+    drop(incoming);
+    code
+}
+
+#[cfg(target_os = "macos")]
+async fn probe_rounds(
+    incoming: &mut parity_tokio_ipc::Incoming,
+    out: &str,
+    video_secs: u64,
+    rounds: u32,
+    key_codes: &str,
+) -> i32 {
+    for round in 1..=rounds {
+        let Some((mut conn, uid, displays)) = next_capture_process(incoming).await else {
+            eprintln!("No capture process connected");
+            return 8;
+        };
+        println!("round {}: capture process of user {} with {} display(s)", round, uid, displays);
+        let file = if rounds == 1 {
+            out.to_owned()
+        } else {
+            format!("{}.{}", out, round)
+        };
+        let code = probe_round(&mut conn, &file, video_secs, round, key_codes).await;
+        if code != 0 {
+            return code;
+        }
+    }
+    0
+}
+
+#[cfg(target_os = "macos")]
+async fn next_capture_process(
+    incoming: &mut parity_tokio_ipc::Incoming,
+) -> Option<(ipc::Connection, u32, usize)> {
+    let deadline = Instant::now() + CAPTURE_PROCESS_WAIT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let stream = match tokio::time::timeout(left, incoming.next()).await {
+            Ok(Some(Ok(stream))) => stream,
+            Ok(Some(Err(_))) => continue,
+            _ => return None,
+        };
+        let mut conn = ipc::Connection::new(stream);
+        let Some(uid) = conn.peer_uid().filter(|_| conn.peer_is_own_app("capture")) else {
+            eprintln!("Refused a caller that is not this app for root or the console user");
+            continue;
+        };
+        let hello_wait = left.min(Duration::from_secs(5)).as_millis() as u64;
+        match conn.next_timeout(hello_wait).await {
+            Ok(Some(Data::SessionAgent(DataSessionAgent::Hello { sid, displays }))) if sid == uid => {
+                return Some((conn, uid, displays));
+            }
+            _ => eprintln!("Dropped a caller of user {} that did not introduce itself", uid),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn probe_round(
+    conn: &mut ipc::Connection,
+    out: &str,
+    video_secs: u64,
+    round: u32,
+    key_codes: &str,
+) -> i32 {
+    if conn
+        .send(&Data::SessionAgent(DataSessionAgent::Snapshot(0)))
+        .await
+        .is_err()
+    {
+        return 10;
+    }
+    let (width, height) = match conn.next_timeout(15000).await {
+        Ok(Some(Data::SessionAgent(DataSessionAgent::SnapshotPng { width, height, png }))) => {
+            if let Err(e) = write_new_private_png(out, &png) {
+                eprintln!("Could not write {}: {}", out, e);
+                return 11;
+            }
+            println!("snapshot {}x{} written to {}", width, height, out);
+            (width, height)
+        }
+        Ok(Some(Data::SessionAgent(DataSessionAgent::Failed(e)))) => {
+            eprintln!("Snapshot failed: {}", e);
+            return 12;
+        }
+        _ => {
+            eprintln!("No snapshot");
+            return 12;
+        }
+    };
+    let divisor = (round + 1) as usize;
+    let target = ((width / divisor) as i32, (height / divisor) as i32);
+    let mouse = MouseEvent {
+        mask: crate::common::input::MOUSE_TYPE_MOVE,
+        x: target.0,
+        y: target.1,
+        ..Default::default()
+    };
+    let Ok(v) = mouse.write_to_bytes() else {
+        return 10;
+    };
+    if conn
+        .send(&Data::SessionAgent(DataSessionAgent::Mouse(v)))
+        .await
+        .is_err()
+    {
+        return 10;
+    }
+    println!("mouse sent to {},{}", target.0, target.1);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    if video_secs == 0 {
+        return 0;
+    }
+    count_stream(conn, video_secs, key_codes).await
+}
+
+#[cfg(target_os = "macos")]
+fn write_new_private_png(path: &str, png: &[u8]) -> std::io::Result<()> {
+    if png.len() > MAX_SNAPSHOT_BYTES || !png.starts_with(PNG_SIGNATURE) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the capture process did not send a PNG of a sane size",
+        ));
+    }
+    hbb_common::fs::write_private_file(std::path::Path::new(path), png)
+}
+
+fn key_presses(codes: &str) -> Vec<Vec<u8>> {
+    use hbb_common::message_proto::{KeyboardMode, Message as Msg};
+    codes
+        .split(',')
+        .filter_map(|code| code.trim().parse::<u32>().ok())
+        .flat_map(|code| [(code, true), (code, false)])
+        .filter_map(|(code, down)| {
+            let mut evt = KeyEvent::new();
+            evt.set_chr(code);
+            evt.down = down;
+            evt.mode = KeyboardMode::Map.into();
+            let mut msg = Msg::new();
+            msg.set_key_event(evt);
+            msg.write_to_bytes().ok()
+        })
+        .collect()
+}
+
+async fn count_stream<T>(conn: &mut ipc::ConnectionTmpl<T>, secs: u64, key_codes: &str) -> i32
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
     use hbb_common::message_proto::{message, video_frame, Message as Msg};
     if conn
         .send(&Data::SessionAgent(DataSessionAgent::Bind {
@@ -570,6 +941,11 @@ async fn count_stream(conn: &mut ipc::ConnectionTmpl<parity_tokio_ipc::Connectio
         .is_err()
     {
         return 13;
+    }
+    for key in key_presses(key_codes) {
+        if conn.send_raw(key.into()).await.is_err() {
+            return 13;
+        }
     }
     let deadline = Instant::now() + Duration::from_secs(secs);
     let (mut frames, mut cursors, mut positions, mut other, mut bytes) = (0, 0, 0, 0, 0usize);

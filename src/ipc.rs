@@ -44,6 +44,8 @@ use crate::{common::is_server, privacy_mode, rendezvous_mediator::RendezvousMedi
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 #[path = "ipc/auth.rs"]
 mod ipc_auth;
+#[cfg(target_os = "linux")]
+pub(crate) use ipc_auth::is_allowed_service_peer_uid;
 
 #[cfg(windows)]
 #[path = "ipc/windows.rs"]
@@ -52,6 +54,28 @@ mod ipc_windows;
 #[cfg(windows)]
 pub fn dir_is_private(path: &std::path::Path) -> bool {
     ipc_windows::dir_is_private(path)
+}
+
+#[cfg(windows)]
+pub(crate) fn current_user_sid_string() -> ResultType<String> {
+    ipc_windows::current_process_user_sid_string()
+}
+
+#[cfg(windows)]
+pub(crate) fn portable_service_postfix() -> ResultType<String> {
+    let sid = crate::platform::windows::get_current_process_session_id()
+        .ok_or_else(|| hbb_common::anyhow::anyhow!("Failed to read the current session"))?;
+    Ok(ipc_windows::portable_service_postfix(sid))
+}
+
+#[cfg(windows)]
+pub(crate) async fn connect_portable_service(
+    ms_timeout: u64,
+) -> ResultType<(ConnectionTmpl<ConnClient>, u32)> {
+    let path = Config::ipc_path(&portable_service_postfix()?);
+    let (client, server_pid) =
+        timeout(ms_timeout, ipc_windows::connect_portable_service(&path)).await??;
+    Ok((ConnectionTmpl::new(client), server_pid))
 }
 
 #[cfg(windows)]
@@ -371,6 +395,7 @@ pub enum Data {
     SessionAgent(DataSessionAgent),
     SwitchSidesRequest(String),
     ShowMyScreenRequest(String),
+    ShowMyScreenMainMonitorRequest(String),
     SwitchSidesReturn(String),
     SwitchSidesAuth(String),
     SupportLogBundle(Option<String>),
@@ -390,7 +415,7 @@ pub enum Data {
     #[cfg(windows)]
     SyncWinCpuUsage(Option<f64>),
     FileTransferLog((String, String)),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     ControlledSessionCount(usize),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     TicketReplyCounter(u64),
@@ -466,6 +491,8 @@ pub enum Data {
     KvmLinkToken(String),
     #[cfg(not(any(target_os = "android", target_os = "ios", feature = "flutter")))]
     KvmLinkOwned(Option<bool>),
+    #[cfg(windows)]
+    WindowsShuttingDown,
 }
 
 // ── IPC transport layer ── (not available on iOS) ──────────────────────
@@ -633,6 +660,11 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
                                         && admin_only_applies(&standing)
                                     {
                                         allow_err!(stream.send(&config_without_secrets()).await);
+                                        continue;
+                                    }
+                                    #[cfg(target_os = "linux")]
+                                    if !trusted && needs_trust_on_linux(&postfix, &data) {
+                                        refuse(data, &mut stream).await;
                                         continue;
                                     }
                                     handle(data, &mut stream, trusted).await;
@@ -883,6 +915,15 @@ fn open_to_any_peer(data: &Data) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn needs_trust_on_linux(postfix: &str, data: &Data) -> bool {
+    match data {
+        Data::Socks(None) => true,
+        Data::Close => postfix == crate::POSTFIX_SERVICE,
+        _ => false,
+    }
+}
+
 #[cfg(not(target_os = "ios"))]
 fn first_refusal(kind: &str, pid: Option<u32>) -> bool {
     static LOGGED: std::sync::Mutex<Vec<(String, Option<u32>)>> =
@@ -905,7 +946,7 @@ async fn refuse(data: Data, stream: &mut Connection) {
         allow_err!(stream.send(&Data::Config((name, None))).await);
         return;
     }
-    let request = format!("{:?}", data);
+    let request = zeroize::Zeroizing::new(format!("{:?}", data));
     let kind = request.split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default();
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     let pid = stream.peer_pid();
@@ -976,6 +1017,13 @@ async fn handle(data: Data, stream: &mut Connection, trusted: bool) {
         Data::TamperAttempt(reason) => {
             if crate::is_server() {
                 crate::dashboard::queue_tamper_attempt(&reason);
+            }
+        }
+        #[cfg(windows)]
+        Data::WindowsShuttingDown => {
+            if crate::is_server() && stream.peer_is_elevated() {
+                allow_err!(tokio::task::spawn_blocking(|| crate::power::going_down("shutdown")).await);
+                allow_err!(stream.send(&Data::WindowsShuttingDown).await);
             }
         }
         Data::SystemInfo(_) => {
@@ -1070,14 +1118,17 @@ async fn handle(data: Data, stream: &mut Connection, trusted: bool) {
                 } else if name == "temporary-password" {
 					value = Some(password::temporary_password());
                 } else if name == "permanent-password" {
-                    value = Some(Config::get_permanent_password());
+                    #[cfg(target_os = "linux")]
+                    let withheld = Config::permanent_password_is_pinned() && stream.peer_uid() != Some(0);
+                    #[cfg(not(target_os = "linux"))]
+                    let withheld = false;
+                    value = (!withheld).then(Config::get_permanent_password);
                 } else if name == "guest-password" {
                     value = Some(Config::get_guest_password());
                 } else if name == "salt" {
                     value = Some(Config::get_salt());
                 } else if name == "password-file-transfer" {
-                    let id_password = password::file_transfer_password();
-                    value = Some(id_password.clone());
+                    value = Some(String::new());
                 } else if name == "rendezvous_server" {
                     value = Config::get_rendezvous_server().await;
                 } else if name == "rendezvous_servers" {
@@ -1102,6 +1153,8 @@ async fn handle(data: Data, stream: &mut Connection, trusted: bool) {
                 allow_err!(stream.send(&Data::Config((name, value))).await);
             }
             Some(value) => {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                crate::device_link::refresh_settings();
                 if name == crate::settings_file::IPC_NAME {
                     #[cfg(windows)]
                     if !stream.peer_is_elevated() {
@@ -1124,6 +1177,10 @@ async fn handle(data: Data, stream: &mut Connection, trusted: bool) {
                 } else if name == "temporary-password" {
 					password::update_temporary_password();
                 } else if name == "permanent-password" {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    if stream.peer_uid() == Some(0) {
+                        Config::set_stored_permanent_password(&value);
+                    }
                     Config::set_permanent_password(&value);
                 } else if name == "guest-password" {
                     Config::set_guest_password(&value);
@@ -1133,8 +1190,6 @@ async fn handle(data: Data, stream: &mut Connection, trusted: bool) {
                     crate::audio_service::set_voice_call_input_device(Some(value), true);
                 } else if name == "unlock-pin" {
                     Config::set_unlock_pin(&value);
-                } else if name == "password-file-transfer" {
-                    password::update_file_transfer_password(value.clone());
                 } else if name == "custom-api-url" {
                     set_option_async(&name, &value).await;
                     api::erase_api().await;
@@ -1174,6 +1229,8 @@ async fn handle(data: Data, stream: &mut Connection, trusted: bool) {
                 let value = {
                     let mut value = value;
                     crate::dashboard::keep_server_key(&mut value, &pre_opts);
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    crate::device_link::keep_root_values(&mut value, &Config2::get().options);
                     value
                 };
                 let clears_dashboard_link = pre_opts
@@ -1184,6 +1241,8 @@ async fn handle(data: Data, stream: &mut Connection, trusted: bool) {
                         .get("dashboard_user_id")
                         .map(|v| v.is_empty())
                         .unwrap_or(true);
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                let clears_dashboard_link = clears_dashboard_link && !crate::device_link::manages_link();
                 Config::set_options(value);
                 if clears_dashboard_link {
                     crate::dashboard::remove_enrollment_artifacts();
@@ -1243,15 +1302,22 @@ async fn handle(data: Data, stream: &mut Connection, trusted: bool) {
         }
         #[cfg(target_os = "linux")]
         Data::RestartService { name, .. } => {
-            let unit = name.clone();
-            let (output, error) = match tokio::task::spawn_blocking(move || {
-                crate::mcp_server::restart_service_as_root(&unit)
-            })
-            .await
-            {
-                Ok(Ok(output)) => (Some(output), None),
-                Ok(Err(error)) => (None, Some(error)),
-                Err(_) => (None, Some("Service request failed".to_string())),
+            let peer_uid = stream.peer_uid();
+            let (output, error) = if !reboot_request_allowed(peer_uid) {
+                log::warn!("IPC: refused a restart of the unit {} for uid {:?}", name, peer_uid);
+                (None, Some("Not allowed".to_string()))
+            } else {
+                log::info!("IPC: restarting the unit {} for uid {:?}", name, peer_uid);
+                let unit = name.clone();
+                match tokio::task::spawn_blocking(move || {
+                    crate::mcp_server::restart_service_as_root(&unit)
+                })
+                .await
+                {
+                    Ok(Ok(output)) => (Some(output), None),
+                    Ok(Err(error)) => (None, Some(error)),
+                    Err(_) => (None, Some("Service request failed".to_string())),
+                }
             };
             allow_err!(stream.send(&Data::RestartService { name, output, error }).await);
         }
@@ -1276,6 +1342,18 @@ async fn handle(data: Data, stream: &mut Connection, trusted: bool) {
         }
         #[cfg(not(windows))]
         Data::SyncConfig(Some((config, config2))) => {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let (config, config2) = {
+                let mut config2 = config2;
+                let current = Config2::get().options;
+                crate::device_link::keep_root_values(&mut config2.options, &current);
+                if crate::device_link::is_login_screen_account(stream.peer_uid()) {
+                    crate::device_link::keep_root_settings(&mut config2.options, &current);
+                    (config.with_permanent_password(&Config::stored_permanent_password()), config2)
+                } else {
+                    (config, config2)
+                }
+            };
             let _chk = CheckIfRestart::new();
             let unattended_before = Config::get_option("unattended-access");
             Config::set(config);
@@ -1284,11 +1362,20 @@ async fn handle(data: Data, stream: &mut Connection, trusted: bool) {
             allow_err!(stream.send(&Data::SyncConfig(None)).await);
         }
         Data::SyncConfig(None) => {
+            #[allow(unused_mut)]
+            let mut config2 = Config2::get();
+            #[allow(unused_mut)]
+            let mut config = Config::get();
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                crate::device_link::overlay(&mut config2.options);
+                if crate::device_link::is_login_screen_account(stream.peer_uid()) {
+                    config = crate::device_link::with_admin_settings(config, &mut config2.options);
+                }
+            }
             allow_err!(
                 stream
-                    .send(&Data::SyncConfig(Some(
-                        (Config::get(), Config2::get()).into()
-                    )))
+                    .send(&Data::SyncConfig(Some((config, config2).into())))
                     .await
             );
         }
@@ -1326,7 +1413,16 @@ async fn handle(data: Data, stream: &mut Connection, trusted: bool) {
         }
         Data::ShowMyScreenRequest(id) => {
             let uuid = uuid::Uuid::new_v4();
-            crate::server::insert_switch_sides_uuid(id, uuid.clone(), crate::server::SwitchKind::ViewOnly);
+            crate::server::insert_switch_sides_uuid(id, uuid.clone(), crate::server::SwitchKind::ViewOnly { main_monitor_only: false });
+            allow_err!(
+                stream
+                    .send(&Data::ShowMyScreenRequest(uuid.to_string()))
+                    .await
+            );
+        }
+        Data::ShowMyScreenMainMonitorRequest(id) => {
+            let uuid = uuid::Uuid::new_v4();
+            crate::server::insert_switch_sides_uuid(id, uuid.clone(), crate::server::SwitchKind::ViewOnly { main_monitor_only: true });
             allow_err!(
                 stream
                     .send(&Data::ShowMyScreenRequest(uuid.to_string()))
@@ -1359,7 +1455,7 @@ async fn handle(data: Data, stream: &mut Connection, trusted: bool) {
                     .await
             );
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         Data::ControlledSessionCount(_) => {
             allow_err!(
                 stream
@@ -1527,6 +1623,66 @@ pub async fn connect_session_agent(
 ) -> ResultType<ConnectionTmpl<ConnClient>> {
     let path = Config::ipc_path(&session_agent_postfix(sid));
     let client = timeout(ms_timeout, ipc_windows::connect_session_agent(&path, sid)).await??;
+    Ok(ConnectionTmpl::new(client))
+}
+
+#[cfg(target_os = "macos")]
+const CAPTURE_HOST_SOCKET: &str = "capture";
+#[cfg(target_os = "macos")]
+const SOCKET_PATH_LIMIT: usize = 103;
+
+#[cfg(target_os = "macos")]
+fn capture_host_path() -> std::path::PathBuf {
+    crate::device_link::path().with_file_name(CAPTURE_HOST_SOCKET)
+}
+
+#[cfg(target_os = "macos")]
+pub fn new_capture_host_listener() -> ResultType<Incoming> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    if !crate::platform::runs_as_root() {
+        bail!("only root listens for capture processes");
+    }
+    let path = capture_host_path();
+    let (Some(dir), Some(text)) = (path.parent(), path.to_str()) else {
+        bail!("no usable socket path");
+    };
+    if text.len() > SOCKET_PATH_LIMIT {
+        bail!("{} is too long for a socket", text);
+    }
+    if let Err(e) = crate::platform::ensure_root_only_folder(dir) {
+        bail!(e);
+    }
+    match std::fs::symlink_metadata(&path) {
+        Ok(old) if !old.file_type().is_socket() => bail!("{} is in the way", text),
+        Ok(_) if std::os::unix::net::UnixStream::connect(&path).is_ok() => {
+            bail!("another process already listens at {}", text)
+        }
+        Ok(_) => std::fs::remove_file(&path)?,
+        Err(_) => {}
+    }
+    let incoming = Endpoint::new(text.to_owned()).incoming()?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))?;
+    log::info!("Listening for capture processes at {}", text);
+    Ok(incoming)
+}
+
+#[cfg(target_os = "macos")]
+pub fn remove_capture_host_socket() {
+    std::fs::remove_file(capture_host_path()).ok();
+}
+
+#[cfg(target_os = "macos")]
+pub async fn connect_capture_host(ms_timeout: u64) -> ResultType<ConnectionTmpl<ConnClient>> {
+    use std::os::unix::io::AsRawFd;
+    let client = timeout(ms_timeout, Endpoint::connect(capture_host_path())).await??;
+    let fd = client.as_raw_fd();
+    let host_uid = ipc_auth::peer_uid_from_fd(fd);
+    if host_uid != Some(0) {
+        bail!("the capture host is not root: uid={:?}", host_uid);
+    }
+    if ipc_auth::peer_is_another_executable(ipc_auth::peer_pid_from_fd(fd), host_uid, "capture") {
+        bail!("the capture host is another program");
+    }
     Ok(ConnectionTmpl::new(client))
 }
 
@@ -1748,7 +1904,7 @@ impl Connection {
         }
     }
 
-    fn peer_uid(&self) -> Option<u32> {
+    pub(crate) fn peer_uid(&self) -> Option<u32> {
         #[cfg(windows)]
         {
             None
@@ -1772,6 +1928,12 @@ impl Connection {
     #[cfg(not(windows))]
     fn peer_is_trusted(&self) -> bool {
         ipc_auth::peer_is_trusted(self.peer_uid())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn peer_shares_session(&self) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        ipc_auth::peer_shares_session(self.inner.get_ref().as_raw_handle())
     }
 
     #[cfg(target_os = "macos")]
@@ -1804,6 +1966,11 @@ where
         Self {
             inner: Framed::new(conn, BytesCodec::new()),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn limit_frame_size(&mut self, bytes: usize) {
+        self.inner.codec_mut().set_max_packet_length(bytes);
     }
 
     pub async fn send(&mut self, data: &Data) -> ResultType<()> {
@@ -1894,6 +2061,14 @@ where
             None => bail!("Connection lost"),
         }
     }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn next_raw(&mut self) -> ResultType<bytes::BytesMut> {
+        match self.inner.next().await {
+            Some(Ok(res)) => Ok(res),
+            _ => bail!("Connection lost"),
+        }
+    }
 }
 
 #[cfg(not(target_os = "ios"))]
@@ -1909,6 +2084,17 @@ where
     pub async fn send_raw(&mut self, data: Bytes) -> ResultType<()> {
         self.inner.send(data).await?;
         Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::main(flavor = "current_thread")]
+pub async fn controlled_session_count() -> Option<usize> {
+    let mut c = connect(1_000, "").await.ok()?;
+    c.send(&Data::ControlledSessionCount(0)).await.ok()?;
+    match c.next_timeout(1_000).await.ok()? {
+        Some(Data::ControlledSessionCount(n)) => Some(n),
+        _ => None,
     }
 }
 
@@ -2259,6 +2445,23 @@ pub async fn connect_to_user_session(usid: Option<u32>) -> ResultType<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+#[tokio::main(flavor = "current_thread")]
+pub async fn tell_service_windows_shuts_down() -> ResultType<()> {
+    let mut stream = connect(500, crate::POSTFIX_SERVICE).await?;
+    timeout(500, stream.send(&Data::WindowsShuttingDown)).await??;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::main(flavor = "current_thread")]
+pub async fn tell_server_windows_shuts_down() -> ResultType<()> {
+    let mut stream = connect(500, "").await?;
+    timeout(500, stream.send(&Data::WindowsShuttingDown)).await??;
+    stream.next_timeout(1500).await?;
+    Ok(())
+}
+
 #[cfg(not(target_os = "ios"))]
 #[tokio::main(flavor = "current_thread")]
 pub async fn notify_server_to_check_hwcodec() -> ResultType<()> {
@@ -2383,6 +2586,17 @@ async fn handle_wayland_screencast_restore_token(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proxy_read_and_service_close_need_a_trusted_caller() {
+        assert!(needs_trust_on_linux(crate::POSTFIX_SERVICE, &Data::Close));
+        assert!(needs_trust_on_linux(crate::POSTFIX_SERVICE, &Data::Socks(None)));
+        assert!(needs_trust_on_linux("", &Data::Socks(None)));
+        assert!(!needs_trust_on_linux(crate::POSTFIX_SERVICE, &Data::Options(None)));
+        assert!(!needs_trust_on_linux("", &Data::Close));
+    }
+
     #[test]
     fn verify_ffi_enum_data_size() {
         println!("{}", std::mem::size_of::<Data>());

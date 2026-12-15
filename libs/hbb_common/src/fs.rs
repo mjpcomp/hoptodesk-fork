@@ -111,6 +111,36 @@ pub fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
+pub fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut file = create_private_file(path)?;
+    std::io::Write::write_all(&mut file, contents).map_err(|e| {
+        std::fs::remove_file(path).ok();
+        e
+    })
+}
+
+#[cfg(unix)]
+pub fn replace_file(path: &Path, contents: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "no folder or file name"));
+    };
+    let staged = dir.join(format!(".{}.{}", name.to_string_lossy(), std::process::id()));
+    std::fs::remove_file(&staged).ok();
+    let stored = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(crate::libc::O_NOFOLLOW)
+        .open(&staged)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, contents).and_then(|_| file.sync_all()))
+        .and_then(|_| std::fs::rename(&staged, path));
+    if stored.is_err() {
+        std::fs::remove_file(&staged).ok();
+    }
+    stored
+}
+
 #[cfg(target_os = "linux")]
 fn owned_dir(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -149,7 +179,7 @@ pub fn private_temp_dir() -> PathBuf {
 
 pub fn write_private_temp_file(prefix: &str, ext: &str, contents: &[u8]) -> std::io::Result<PathBuf> {
     let path = std::env::temp_dir().join(format!("{}-{}.{}", prefix, random_suffix(), ext));
-    std::io::Write::write_all(&mut create_private_file(&path)?, contents)?;
+    write_private_file(&path, contents)?;
     Ok(path)
 }
 
@@ -1939,6 +1969,48 @@ mod home_tests {
         assert_eq!(expand_home(Path::new("~a/b")), PathBuf::from("~a/b"));
         assert_eq!(expand_home(Path::new("/a/~")), PathBuf::from("/a/~"));
         assert_eq!(read_dir(Path::new("~"), false).unwrap().path, get_string(&home));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod private_file_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("htd-private-file-{}-{}", name, std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_private_file_is_new_and_closed_to_others() {
+        let dir = scratch("new");
+        let path = dir.join("file");
+        write_private_file(&path, b"first").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let refused = write_private_file(&path, b"second");
+        let kept = std::fs::read(&path).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(mode, 0o600);
+        assert!(refused.is_err());
+        assert_eq!(kept, b"first");
+    }
+
+    #[test]
+    fn a_replaced_file_has_the_new_text_and_mode_and_no_staged_copy() {
+        let dir = scratch("replace");
+        let path = dir.join("file");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        replace_file(&path, b"new", 0o600).unwrap();
+        let text = std::fs::read(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(text, b"new");
+        assert_eq!(mode, 0o600);
+        assert_eq!(names, vec![std::ffi::OsString::from("file")]);
     }
 }
 

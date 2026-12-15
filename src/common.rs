@@ -652,6 +652,7 @@ pub const ENV_PEER_TOKEN: &str = "HOPTODESK_PEER_TOKEN";
 pub const ENV_PEER_CONN_TOKEN: &str = "HOPTODESK_PEER_CONN_TOKEN";
 pub const ENV_INVITE_PASSWORD: &str = "HOPTODESK_INVITE_PASSWORD";
 pub const ENV_ALLOW_SELF_CONNECT: &str = "HOPTODESK_ALLOW_SELF_CONNECT";
+pub const ENV_LAUNCHED_BY_APP: &str = "HOPTODESK_LAUNCHED_BY_APP";
 
 pub fn take_env_secret(key: &str) -> String {
     let value = std::env::var(key).unwrap_or_default();
@@ -714,10 +715,14 @@ fn me_command() -> std::io::Result<std::process::Command> {
     if let Ok(appdir) = std::env::var("APPDIR") {
         let appimage_cmd = std::path::Path::new(&appdir).join("AppRun");
         if appimage_cmd.exists() {
-            return Ok(std::process::Command::new(appimage_cmd));
+            let mut cmd = std::process::Command::new(appimage_cmd);
+            cmd.env(ENV_LAUNCHED_BY_APP, "1");
+            return Ok(cmd);
         }
     }
-    Ok(std::process::Command::new(std::env::current_exe()?))
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.env(ENV_LAUNCHED_BY_APP, "1");
+    Ok(cmd)
 }
 
 #[inline]

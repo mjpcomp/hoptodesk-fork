@@ -56,6 +56,7 @@ mod tray;
 mod whiteboard;
 
 pub mod dashboard;
+pub mod power;
 pub mod dashboard_devices;
 pub mod desk;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -82,8 +83,14 @@ pub mod drop_history;
 pub mod session_history;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod support_logs;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod avatar_link;
 #[cfg(not(target_os = "ios"))]
 pub mod settings_file;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod device_link;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod settings_give_back;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod connections_file;
 
@@ -103,6 +110,12 @@ pub mod local_activity;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod custom_update;
+
+#[cfg(target_os = "macos")]
+pub mod mac_update;
+
+#[cfg(target_os = "macos")]
+pub mod shared_mac;
 
 #[cfg(windows)]
 pub mod ocr_winrt;

@@ -302,6 +302,7 @@ impl CmConnectionManager {
             if let Ok(exe) = std::env::current_exe() {
                 let mut cmd = std::process::Command::new(exe);
                 cmd.arg("--connect");
+                cmd.env(crate::common::ENV_LAUNCHED_BY_APP, "1");
                 cmd.arg(client.peer_id);
                 cmd.env(
                     crate::common::ENV_PEER_PASSWORD,

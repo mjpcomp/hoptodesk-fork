@@ -33,6 +33,7 @@ use std::{
     time::SystemTime,
 };
 use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::client::io_loop::Remote;
 use crate::client::{
@@ -91,9 +92,30 @@ pub fn take_print_result() -> Option<(String, String)> {
 const CHANGE_RESOLUTION_VALID_TIMEOUT_SECS: u64 = 15;
 
 #[derive(Clone, Default)]
+pub struct PresetPassword(Arc<Mutex<Zeroizing<String>>>);
+
+impl PresetPassword {
+    pub fn new(password: String) -> Self {
+        Self(Arc::new(Mutex::new(Zeroizing::new(password))))
+    }
+
+    pub fn get(&self) -> Zeroizing<String> {
+        Zeroizing::new(self.0.lock().unwrap().as_str().to_owned())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().is_empty()
+    }
+
+    pub fn clear(&self) {
+        self.0.lock().unwrap().zeroize();
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct Session<T: InvokeUiSession> {
     pub id: String, // peer id
-    pub password: String,
+    pub password: PresetPassword,
 	pub tokenexp: String,
     pub args: Vec<String>,
     pub lc: Arc<RwLock<LoginConfigHandler>>,
@@ -1844,7 +1866,7 @@ impl<T: InvokeUiSession> Session<T> {
     pub fn switch_sides(&self) {}
 
     #[cfg(any(target_os = "ios"))]
-    pub fn show_my_screen(&self) {}
+    pub fn show_my_screen(&self, _main_monitor_only: bool) {}
 
     #[cfg(any(target_os = "ios"))]
     pub fn return_switched_session(&self) -> bool {
@@ -1863,8 +1885,15 @@ impl<T: InvokeUiSession> Session<T> {
 
     #[cfg(not(any(target_os = "ios")))]
     #[tokio::main(flavor = "current_thread")]
-    pub async fn show_my_screen(&self) {
+    pub async fn show_my_screen(&self, main_monitor_only: bool) {
         if hbb_common::config::is_outgoing_only() {
+            return;
+        }
+        if main_monitor_only
+            && self
+                .request_switch(crate::ipc::Data::ShowMyScreenMainMonitorRequest(self.get_id()))
+                .await
+        {
             return;
         }
         self.request_switch(crate::ipc::Data::ShowMyScreenRequest(self.get_id()))
@@ -2279,6 +2308,7 @@ impl<T: InvokeUiSession> Interface for Session<T> {
     
     fn handle_peer_info(&self, mut pi: PeerInfo) {
         log::debug!("handle_peer_info :{:?}", pi);
+        self.password.clear();
         #[cfg(windows)]
         if self.lc.read().unwrap().own_server_session {
             let own_sid = crate::platform::get_current_process_session_id();

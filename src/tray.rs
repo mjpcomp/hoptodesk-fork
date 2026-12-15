@@ -33,7 +33,7 @@ pub fn start_tray() {
 }
 
 #[cfg(target_os = "macos")]
-fn run_main_loop_for_input() {
+pub(crate) fn run_main_loop_for_input() {
     use core_foundation::runloop::{kCFRunLoopDefaultMode, CFRunLoopRunInMode};
     loop {
         unsafe {

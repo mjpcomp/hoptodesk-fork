@@ -44,6 +44,7 @@ lazy_static::lazy_static! {
 
 pub static LAUNCH_DISPLAY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 pub static DISPLAY_CHILD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const SHOW_MY_SCREEN_MAIN_MONITOR: &str = "show-my-screen-main-monitor";
 static OPENED_PEER_WINDOWS: AtomicBool = AtomicBool::new(false);
 pub static LAUNCH_MONITOR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 pub static LAUNCH_CASCADE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
@@ -133,12 +134,11 @@ fn tell_file_transfer_window(
     use std::io::Write;
     let mut window = FILE_TRANSFER_WINDOW.lock().unwrap();
     if !matches!(window.as_mut().map(|child| child.try_wait()), Some(Ok(None))) {
-        let mut secrets = vec![
-            (crate::common::ENV_PEER_PASSWORD, password.to_owned()),
-            (crate::common::ENV_PEER_TOKEN, tokenexp.to_owned()),
-        ];
+        let mut secrets = vec![(crate::common::ENV_PEER_TOKEN, tokenexp.to_owned())];
         if let Some(token) = conn_token {
             secrets.push((crate::common::ENV_PEER_CONN_TOKEN, token));
+        } else if !password.is_empty() {
+            secrets.push((crate::common::ENV_PEER_PASSWORD, password.to_owned()));
         }
         let network = crate::session_network::child_args();
         let mut args = vec!["--file-transfer", id];
@@ -940,7 +940,8 @@ impl wireui::EventHandler for RemoteSession {
         fn ctrl_alt_del();
         fn transfer_file();
         fn switch_sides_handler();
-        fn show_my_screen_handler();
+        fn show_my_screen_handler(bool);
+        fn show_my_screen_main_monitor();
         fn return_switched_session();
         fn is_watching_shared_screen();
         fn remote_print();
@@ -1103,7 +1104,7 @@ impl RemoteSession {
 
         let session: Session<RemoteUiHandler> = Session {
             id: id.clone(),
-            password: password.clone(),
+            password: crate::ui_session_interface::PresetPassword::new(password),
             tokenexp: tokenexp.clone(),
             args,
             ui_handler: handler,
@@ -1160,8 +1161,8 @@ impl RemoteSession {
             crate::send_file::listen(move |path| {
                 let line = format!("send_to_downloads:{}", path);
                 let token = lc.read().unwrap().get_child_window_token();
-                tell_file_transfer_window(&id, &password, &tokenexp, token.clone(), &line);
-                tell_file_transfer_window(&id, &password, &tokenexp, token, "focus");
+                tell_file_transfer_window(&id, &password.get(), &tokenexp, token.clone(), &line);
+                tell_file_transfer_window(&id, &password.get(), &tokenexp, token, "focus");
                 crate::send_file::Delivery::Sent
             });
         }
@@ -1412,9 +1413,9 @@ impl RemoteSession {
         let token = self.lc.read().unwrap().get_child_window_token();
         for path in paths {
             let line = format!("send_to_downloads:{}", path);
-            tell_file_transfer_window(&id, &self.password, &self.tokenexp, token.clone(), &line);
+            tell_file_transfer_window(&id, &self.password.get(), &self.tokenexp, token.clone(), &line);
         }
-        tell_file_transfer_window(&id, &self.password, &self.tokenexp, token, "focus");
+        tell_file_transfer_window(&id, &self.password.get(), &self.tokenexp, token, "focus");
     }
 
     fn paste_on_remote(&self) {
@@ -1812,7 +1813,7 @@ impl RemoteSession {
 
     fn transfer_file(&mut self) {
         let token = self.lc.read().unwrap().get_child_window_token();
-        tell_file_transfer_window(&self.get_id(), &self.password, &self.tokenexp, token, "focus");
+        tell_file_transfer_window(&self.get_id(), &self.password.get(), &self.tokenexp, token, "focus");
     }
 
     fn get_launch_display(&self) -> i32 {
@@ -1855,6 +1856,19 @@ impl RemoteSession {
             && unix_millis().saturating_sub(signalled_ms) < 10_000
     }
 
+    fn child_window_secrets(&self) -> Vec<(&'static str, String)> {
+        let mut secrets: Vec<(&'static str, String)> = Vec::new();
+        if !self.tokenexp.is_empty() {
+            secrets.push((crate::common::ENV_PEER_TOKEN, self.tokenexp.clone()));
+        }
+        if let Some(token) = self.lc.read().unwrap().get_child_window_token() {
+            secrets.push((crate::common::ENV_PEER_CONN_TOKEN, token));
+        } else if !self.password.is_empty() {
+            secrets.push((crate::common::ENV_PEER_PASSWORD, self.password.get().to_string()));
+        }
+        secrets
+    }
+
     fn can_open_display_window(&self) -> bool {
         !self.password.is_empty()
             || !self.tokenexp.is_empty()
@@ -1867,16 +1881,7 @@ impl RemoteSession {
         let monitor = (monitor >= 0).then(|| monitor.to_string());
         let cascade = (cascade > 0).then(|| cascade.to_string());
         let mut args = vec!["--connect", &id];
-        let mut secrets: Vec<(&str, String)> = Vec::new();
-        if !self.password.is_empty() {
-            secrets.push((crate::common::ENV_PEER_PASSWORD, self.password.clone()));
-        }
-        if !self.tokenexp.is_empty() {
-            secrets.push((crate::common::ENV_PEER_TOKEN, self.tokenexp.clone()));
-        }
-        if let Some(token) = self.lc.read().unwrap().get_child_window_token() {
-            secrets.push((crate::common::ENV_PEER_CONN_TOKEN, token));
-        }
+        let secrets = self.child_window_secrets();
         args.push("--display");
         args.push(&display);
         if let Some(monitor) = &monitor {
@@ -1899,19 +1904,21 @@ impl RemoteSession {
         self.switch_sides();
     }
 
-    fn show_my_screen_handler(&mut self) {
-        self.show_my_screen();
+    fn show_my_screen_handler(&mut self, main_monitor_only: bool) {
+        hbb_common::config::LocalConfig::set_option(
+            SHOW_MY_SCREEN_MAIN_MONITOR.to_owned(),
+            if main_monitor_only { "Y" } else { "" }.to_owned(),
+        );
+        self.show_my_screen(main_monitor_only);
+    }
+
+    fn show_my_screen_main_monitor(&self) -> bool {
+        hbb_common::config::LocalConfig::get_option(SHOW_MY_SCREEN_MAIN_MONITOR) == "Y"
     }
     
     fn tunnel(&mut self) {
         let id = self.get_id();
-        let mut secrets: Vec<(&str, String)> = Vec::new();
-        if !self.password.is_empty() {
-            secrets.push((crate::common::ENV_PEER_PASSWORD, self.password.clone()));
-        }
-        if !self.tokenexp.is_empty() {
-            secrets.push((crate::common::ENV_PEER_TOKEN, self.tokenexp.clone()));
-        }
+        let secrets = self.child_window_secrets();
         let mut args = vec!["--port-forward", &id];
         let network = crate::session_network::child_args();
         args.extend(network.iter().map(String::as_str));
@@ -2162,8 +2169,8 @@ impl RemoteSession {
         let id = self.get_id();
         let line = format!("receive_to_downloads:{}\t{}", name, path);
         let token = self.lc.read().unwrap().get_child_window_token();
-        tell_file_transfer_window(&id, &self.password, &self.tokenexp, token.clone(), &line);
-        tell_file_transfer_window(&id, &self.password, &self.tokenexp, token, "focus");
+        tell_file_transfer_window(&id, &self.password.get(), &self.tokenexp, token.clone(), &line);
+        tell_file_transfer_window(&id, &self.password.get(), &self.tokenexp, token, "focus");
     }
 
     fn take_mcp_transfers(&self) -> String {

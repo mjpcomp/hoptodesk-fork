@@ -203,6 +203,14 @@ pub fn get_values_of_seat0_with_gdm_wayland(indices: &[usize]) -> Vec<String> {
     _get_values_of_seat0(indices, false)
 }
 
+pub fn seat0_has_session() -> bool {
+    run_loginctl(None).map_or(false, |output| {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| !ignore_loginctl_line(line) && line.contains("seat0"))
+    })
+}
+
 // Ignore "3 sessions listed."
 fn ignore_loginctl_line(line: &str) -> bool {
     line.contains("sessions") || line.split(" ").count() < 4

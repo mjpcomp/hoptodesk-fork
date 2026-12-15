@@ -826,6 +826,22 @@ fn get_all_term_values(uid: &str) -> Vec<String> {
     terms
 }
 
+#[cfg(target_os = "linux")]
+fn settings_dir_in(home: &str) -> Option<PathBuf> {
+    let own = Config::path("");
+    Some(Path::new(home).join(".config").join(own.file_name()?))
+}
+
+#[cfg(target_os = "linux")]
+fn give_settings_back_to(desktop: &Desktop) {
+    let (Ok(uid), false) = (desktop.uid.trim().parse::<u32>(), desktop.home.is_empty()) else {
+        return;
+    };
+    if let Some(dir) = settings_dir_in(&desktop.home) {
+        crate::settings_give_back::give_back(&dir, Some(uid));
+    }
+}
+
 #[inline]
 fn try_start_server_(desktop: Option<&Desktop>) -> ResultType<Option<Child>> {
     match desktop {
@@ -855,6 +871,8 @@ fn try_start_server_(desktop: Option<&Desktop>) -> ResultType<Option<Child>> {
                 "TERM",
                 get_cur_term(&desktop.uid).unwrap_or_else(|| suggest_best_term()),
             ));
+            #[cfg(target_os = "linux")]
+            give_settings_back_to(desktop);
             run_as_user(
                 vec!["--server"],
                 Some((desktop.uid.clone(), desktop.username.clone())),
@@ -1080,6 +1098,14 @@ pub fn start_os_service() {
         desktop.refresh();
         #[cfg(feature = "drm")]
         update_active_user_lookup_cache(&desktop);
+        #[cfg(target_os = "linux")]
+        crate::server::uinput::service::set_seat_uid(seat_uid_of(&desktop));
+        #[cfg(target_os = "linux")]
+        crate::device_link::set_login_screen_uid(
+            (desktop.is_login_wayland() && desktop.username != "root")
+                .then(|| desktop.uid.trim().parse::<u32>().ok())
+                .flatten(),
+        );
 
         // Duplicate logic here with should_start_server
         // Login wayland will try to start a headless --server.
@@ -1166,6 +1192,14 @@ pub fn start_os_service() {
         allow_err!(ps.kill());
     }
     log::info!("Exit");
+}
+
+#[cfg(target_os = "linux")]
+fn seat_uid_of(desktop: &Desktop) -> Option<u32> {
+    if desktop.username.is_empty() {
+        return None;
+    }
+    desktop.uid.trim().parse().ok()
 }
 
 fn current_uid() -> String {

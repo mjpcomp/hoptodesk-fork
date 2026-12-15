@@ -187,7 +187,34 @@ pub mod service {
     use scrap::wayland::{
         pipewire::RDP_SESSION_INFO, remote_desktop_portal::OrgFreedesktopPortalRemoteDesktop,
     };
-    use std::{collections::HashMap, sync::Mutex};
+    use std::{
+        collections::HashMap,
+        sync::{
+            atomic::{AtomicI64, Ordering},
+            Mutex,
+        },
+    };
+
+    const NO_SEAT_USER: i64 = -1;
+    static SEAT_UID: AtomicI64 = AtomicI64::new(NO_SEAT_USER);
+
+    pub fn set_seat_uid(uid: Option<u32>) {
+        SEAT_UID.store(uid.map_or(NO_SEAT_USER, i64::from), Ordering::SeqCst);
+    }
+
+    fn seat_uid() -> Option<u32> {
+        u32::try_from(SEAT_UID.load(Ordering::SeqCst)).ok()
+    }
+
+    fn first_refusal_of(peer_uid: Option<u32>) -> bool {
+        static LAST_REFUSED: AtomicI64 = AtomicI64::new(NO_SEAT_USER);
+        let uid = peer_uid.map_or(NO_SEAT_USER, i64::from);
+        LAST_REFUSED.swap(uid, Ordering::SeqCst) != uid
+    }
+
+    fn may_inject(peer_uid: Option<u32>) -> bool {
+        peer_uid.is_some_and(|uid| ipc::is_allowed_service_peer_uid(uid, seat_uid()))
+    }
 
     const MODIFIER_SETTLE: std::time::Duration = std::time::Duration::from_millis(5);
 
@@ -772,6 +799,7 @@ pub mod service {
     }
 
     fn spawn_keyboard_handler(mut stream: Connection) {
+        let peer_uid = stream.peer_uid();
         tokio::spawn(async move {
             let mut keyboard = match create_uinput_keyboard() {
                 Ok(keyboard) => keyboard,
@@ -789,6 +817,9 @@ pub mod service {
                                 break;
                             }
                             Ok(Some(data)) => {
+                                if !may_inject(peer_uid) {
+                                    break;
+                                }
                                 match data {
                                     Data::Keyboard(data) => {
                                         handle_keyboard(&mut stream, &mut keyboard, &data).await;
@@ -812,6 +843,7 @@ pub mod service {
         }
         let rng_x = resolution.0.clone();
         let rng_y = resolution.1.clone();
+        let peer_uid = stream.peer_uid();
         tokio::spawn(async move {
             log::info!(
                 "Create uinput mouce with rng_x: ({}, {}), rng_y: ({}, {})",
@@ -836,6 +868,9 @@ pub mod service {
                                 break;
                             }
                             Ok(Some(data)) => {
+                                if !may_inject(peer_uid) {
+                                    break;
+                                }
                                 match data {
                                     Data::Mouse(data) => {
                                         if let DataMouse::Refresh = data {
@@ -879,6 +914,7 @@ pub mod service {
     }
 
     fn spawn_controller_handler(mut stream: ipc::Connection) {
+        let peer_uid = stream.peer_uid();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -888,6 +924,9 @@ pub mod service {
                                 break;
                             }
                             Ok(Some(data)) => {
+                                if !may_inject(peer_uid) {
+                                    break;
+                                }
                                 match data {
                                     Data::Control(data) => match data {
                                         ipc::DataControl::Resolution{
@@ -919,8 +958,21 @@ pub mod service {
                 while let Some(result) = incoming.next().await {
                     match result {
                         Ok(stream) => {
+                            let stream = Connection::new(stream);
+                            let peer_uid = stream.peer_uid();
+                            if !may_inject(peer_uid) {
+                                if first_refusal_of(peer_uid) {
+                                    log::warn!(
+                                        "Refused uinput ipc {} for uid {:?}, the seat user is {:?}",
+                                        postfix,
+                                        peer_uid,
+                                        seat_uid()
+                                    );
+                                }
+                                continue;
+                            }
                             log::debug!("Got new connection of uinput ipc {}", postfix);
-                            handler(Connection::new(stream));
+                            handler(stream);
                         }
                         Err(err) => {
                             log::error!("Couldn't get uinput mouse client: {:?}", err);
@@ -931,6 +983,25 @@ pub mod service {
             Err(err) => {
                 log::error!("Failed to start uinput mouse ipc service: {}", err);
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn only_root_and_the_seat_user_may_inject() {
+            set_seat_uid(Some(1000));
+            assert!(may_inject(Some(0)));
+            assert!(may_inject(Some(1000)));
+            assert!(!may_inject(Some(1001)));
+            assert!(!may_inject(None));
+            set_seat_uid(Some(1001));
+            assert!(!may_inject(Some(1000)));
+            set_seat_uid(None);
+            assert!(may_inject(Some(0)));
+            assert!(!may_inject(Some(1000)));
         }
     }
 

@@ -21,10 +21,12 @@ const FIRST_ARG_COMMANDS: &[&str] = &[
     "--cm",
     "--cm-no-ui",
     "--connect",
+    "--enroll",
     "--export-settings",
     "--extract",
     "--file-transfer",
     "--get-id",
+    "--give-settings-back",
     "--import-config",
     "--import-settings",
     "--install",
@@ -45,16 +47,19 @@ const FIRST_ARG_COMMANDS: &[&str] = &[
     "--service",
     "--session-agent",
     "--session-agent-probe",
+    "--shared-mac",
     "--silent-install",
     "--silent-install-noshortcuts",
     "--terminal",
     "--ticket",
     "--tray",
+    "--unenroll",
     "--uninstall",
     "--uninstall-htd-idd",
     "--uninstall-send-menu",
     "--uninstall-service",
     "--update",
+    "--update-swap",
     "--updatefromremote",
     "--version",
     "--view-camera",
@@ -109,6 +114,10 @@ macro_rules! my_println{
 /// If it returns [`Some`], then the process will continue, and flutter gui will be started.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn core_main() -> Option<Vec<String>> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    crate::device_link::keep_root_out_of_user_homes();
+    #[cfg(windows)]
+    crate::platform::windows::drop_inherited_run_as_invoker();
     wireui::wait_for_relaunching_parent();
     wireui::set_state_dir(Config::path(""));
     #[cfg(target_os = "freebsd")]
@@ -155,9 +164,16 @@ pub fn core_main() -> Option<Vec<String>> {
         crate::send_file::send(std::env::args().skip(2).collect());
         return None;
     }
+    if std::env::args().nth(1).as_deref() == Some("--give-settings-back") {
+        #[cfg(target_os = "macos")]
+        crate::platform::give_settings_back_before_a_host_restart();
+        return None;
+    }
     std::thread::spawn(hbb_common::fs::sweep_stale_bundles);
     hbb_common::config::migrate_peer_keyboard_mode_map_to_auto();
     crate::common::apply_builtin_custom_client();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    crate::device_link::pin_for_root();
     crate::common::apply_managed_enrollment_config();
     std::thread::spawn(crate::dashboard::purge_old_recordings);
 
@@ -328,6 +344,8 @@ pub fn core_main() -> Option<Vec<String>> {
         }
     }
     hbb_common::init_log(false, &log_name);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    crate::device_link::log_state();
     std::thread::spawn(hbb_common::config::remove_stale_store_temps);
     #[cfg(windows)]
     crate::low_memory::watch(&Config::log_path().join(&log_name));
@@ -756,6 +774,18 @@ pub fn core_main() -> Option<Vec<String>> {
 					log::info!("ID changed.");
 				}
 			}
+        } else if args[0] == "--update-swap" {
+            #[cfg(target_os = "macos")]
+            {
+                let result = crate::mac_update::run_swap(args.get(1).map(String::as_str).unwrap_or_default());
+                match &result {
+                    Ok(message) => log::info!("Update: {}", message),
+                    Err(err) => log::error!("Update failed: {}", err),
+                }
+                std::process::exit(if result.is_ok() { 0 } else { 1 });
+            }
+            #[cfg(not(target_os = "macos"))]
+            std::process::exit(crate::core_main::EXIT_UNKNOWN_ARGUMENT);
         } else if args[0] == "--remoteupdate" {
 			#[cfg(windows)]
 			{
@@ -839,6 +869,11 @@ pub fn core_main() -> Option<Vec<String>> {
             return None;
         } else if args[0] == "--service" {
             log::info!("start --service");
+            #[cfg(target_os = "macos")]
+            if crate::shared_mac::is_host() {
+                crate::shared_mac::run_host();
+                return None;
+            }
             #[cfg(windows)]
             if let Err(e) = crate::platform::secure_shared_config_dir() {
                 log::warn!("Failed to secure the shared config dir: {}", e);
@@ -854,16 +889,22 @@ pub fn core_main() -> Option<Vec<String>> {
             crate::start_os_service();
             return None;
         } else if args[0] == "--session-agent" {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             crate::session_agent::run_agent();
             return None;
         } else if args[0] == "--session-agent-probe" {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             std::process::exit(crate::session_agent::run_probe(&args[1..]));
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             return None;
         } else if args[0] == "--server" {
             log::info!("start --server with user {}", crate::username());
+            #[cfg(target_os = "macos")]
+            crate::platform::give_settings_back_to_users();
+            #[cfg(target_os = "macos")]
+            if crate::shared_mac::agent_becomes_capture_process() {
+                crate::shared_mac::become_capture_process();
+            }
             #[cfg(target_os = "macos")]
             if crate::platform::is_root() && !crate::platform::sync_prelogin_identity() {
                 log::info!("exit --server, another server holds the ipc socket");
@@ -917,8 +958,18 @@ pub fn core_main() -> Option<Vec<String>> {
             }
             return None;
         } else if args[0] == "--password" {
+            #[cfg(target_os = "macos")]
+            if crate::shared_mac::still_on() {
+                println!("This Mac shares one ID between its users. Set the password with: --shared-mac password");
+                std::process::exit(1);
+            }
             if args.len() == 2 {
                 if crate::platform::is_installed() && is_root() {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    if let Err(reason) = crate::device_link::store_password(&args[1]) {
+                        println!("{reason}");
+                        std::process::exit(1);
+                    }
                     if let Err(err) = crate::ipc::set_permanent_password(args[1].to_owned()) {
                         println!("{err}");
                     } else {
@@ -927,6 +978,34 @@ pub fn core_main() -> Option<Vec<String>> {
                 } else {
                     println!("Installation and administrative privileges required!");
                 }
+            }
+            return None;
+        } else if args[0] == "--shared-mac" {
+            #[cfg(target_os = "macos")]
+            let code = crate::shared_mac::run_command(&args[1..]);
+            #[cfg(not(target_os = "macos"))]
+            let code = {
+                println!("Not available on this system");
+                1
+            };
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return None;
+        } else if args[0] == "--enroll" || args[0] == "--unenroll" {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let code = if args[0] == "--enroll" {
+                crate::device_link::cli_enroll(&args[1..])
+            } else {
+                crate::device_link::cli_unenroll()
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let code = {
+                println!("Not available on this system");
+                1
+            };
+            if code != 0 {
+                std::process::exit(code);
             }
             return None;
         } else if args[0] == "--import-settings" {
@@ -969,8 +1048,12 @@ pub fn core_main() -> Option<Vec<String>> {
             crate::mcp_server::run_tcp(port);
             return None;
         } else if args[0] == "--get-id" {
-			println!("{}", crate::ipc::get_id());
-			return None;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let id = crate::device_link::id_of_left_home().unwrap_or_else(crate::ipc::get_id);
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let id = crate::ipc::get_id();
+            println!("{}", id);
+            return None;
         } else if args[0] == "--check-hwcodec-config" {
             #[cfg(feature = "nativecodec")]
             crate::ipc::hwcodec_process();

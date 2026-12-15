@@ -993,12 +993,16 @@ fn secret_pair(credentials: Credentials) -> (String, String) {
 }
 
 async fn log_connect(id: &str, label: &str) {
+    log_connect_as(id, label, "app_dashboard_connect", "Connection started from the Dashboard Devices tab in the app").await;
+}
+
+async fn log_connect_as(id: &str, label: &str, action: &str, started_from: &str) {
     api(
         "logActivity",
         json!({
             "action_type": "connect",
-            "action": "app_dashboard_connect",
-            "description": format!("Connection started from the Dashboard Devices tab in the app: {}", label),
+            "action": action,
+            "description": format!("{}: {}", started_from, label),
             "target_type": "device",
             "target_id": id,
             "target_name": label,
@@ -1006,6 +1010,70 @@ async fn log_connect(id: &str, label: &str) {
     )
     .await
     .ok();
+}
+
+#[cfg(not(feature = "flutter"))]
+pub struct CommandLineSecrets {
+    pub password: String,
+    pub token: String,
+    pub eu_network: bool,
+}
+
+#[cfg(not(feature = "flutter"))]
+const COMMAND_LINE_LOOKUP_SECS: u64 = 6;
+
+#[cfg(not(feature = "flutter"))]
+fn plain_device_id(id: &str) -> bool {
+    (6..=20).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+#[cfg(not(feature = "flutter"))]
+fn block_on_with_limit<F: std::future::Future>(
+    work: F,
+    limit: Duration,
+) -> Option<Result<F::Output, tokio::time::error::Elapsed>> {
+    block_on(async move { tokio::time::timeout(limit, work).await })
+}
+
+#[cfg(not(feature = "flutter"))]
+pub fn command_line_secrets(id: &str) -> Option<CommandLineSecrets> {
+    if !plain_device_id(id) || !is_available() || !signed_in() {
+        return None;
+    }
+    let lookup = async {
+        let (context, device) =
+            tokio::try_join!(api("getConnectContext", json!({})), device_details(id))?;
+        let credentials = credentials(&device).await?;
+        Ok::<_, hbb_common::anyhow::Error>((context, device, credentials))
+    };
+    let found = block_on_with_limit(lookup, Duration::from_secs(COMMAND_LINE_LOOKUP_SECS))?;
+    let (context, device, credentials) = match found {
+        Ok(Ok(found)) => found,
+        Ok(Err(err)) => {
+            log::info!("Command line connect: no account sign-in for {}: {}", id, err);
+            return None;
+        }
+        Err(_) => {
+            log::warn!("Command line connect: the dashboard did not answer for {}", id);
+            return None;
+        }
+    };
+    let name = device["name"].as_str().unwrap_or_default().to_owned();
+    let eu_network = on_eu_network(context["network_type"].as_str().unwrap_or_default(), &device);
+    let (password, token) = secret_pair(credentials);
+    if password.is_empty() && token.is_empty() {
+        return None;
+    }
+    name_peer(id, &name);
+    let label = if name.is_empty() { id.to_owned() } else { name };
+    block_on(log_connect_as(
+        id,
+        &label,
+        "app_command_line_connect",
+        "Connection started from the command line in the app",
+    ));
+    log::info!("Command line connect: using the account sign-in for {}", id);
+    Some(CommandLineSecrets { password, token, eu_network })
 }
 
 #[cfg(not(feature = "flutter"))]
@@ -1128,7 +1196,6 @@ fn same_peer(planned: &str, peer_id: &str) -> bool {
         && (peer_id == planned || peer_id.strip_prefix(planned).map_or(false, |rest| rest.starts_with('/')))
 }
 
-#[cfg(feature = "flutter")]
 fn block_on<F: std::future::Future>(work: F) -> Option<F::Output> {
     match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1306,6 +1373,25 @@ pub fn app_wake(id: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "flutter"))]
+    #[test]
+    fn the_lookup_limit_runs_outside_any_runtime() {
+        assert_eq!(block_on_with_limit(async { 7 }, Duration::from_secs(1)).map(|r| r.ok()), Some(Some(7)));
+        let slow = block_on_with_limit(async { tokio::time::sleep(Duration::from_secs(5)).await }, Duration::from_millis(20));
+        assert!(matches!(slow, Some(Err(_))));
+    }
+
+    #[cfg(not(feature = "flutter"))]
+    #[test]
+    fn command_line_lookup_takes_plain_device_ids_only() {
+        for id in ["100000001", "100000002", "abc123"] {
+            assert!(plain_device_id(id), "{id}");
+        }
+        for id in ["", "12345", "192.168.1.5", "100000001@example", "100 000 001", "hoptodesk://connect/100000001", "1234567890123456789012"] {
+            assert!(!plain_device_id(id), "{id}");
+        }
+    }
 
     #[cfg(not(feature = "flutter"))]
     #[test]

@@ -522,6 +522,7 @@ class MainService : Service() {
         systemCapture = true
         _isReady = true
         checkMediaPermission()
+        startFloatingWindowInBackground()
         if (restartCapture) {
             captureRestartPending = false
             startCapture()
@@ -559,6 +560,7 @@ class MainService : Service() {
         mediaProjectionCallback = callback
         _isReady = true
         checkMediaPermission()
+        startFloatingWindowInBackground()
         if (restartCapture) {
             captureRestartPending = false
             startCapture()
@@ -683,6 +685,17 @@ class MainService : Service() {
         stopForeground(true)
         stopService(Intent(this, FloatingWindowService::class.java))
         stopSelf()
+    }
+
+    private fun startFloatingWindowInBackground() {
+        if (MainActivity.isInForeground) return
+        if (FFI.getLocalOption("disable-floating-window") == "Y") return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !android.provider.Settings.canDrawOverlays(this)) return
+        try {
+            startService(Intent(this, FloatingWindowService::class.java))
+        } catch (e: Exception) {
+            Log.e(logTag, "floating window start failed: $e")
+        }
     }
 
     fun checkMediaPermission(): Boolean {

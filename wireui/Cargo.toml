@@ -11,6 +11,7 @@ name = "wireui"
 
 [dependencies]
 log = "0.4"
+zeroize = "1.8"
 regress = "0.10"
 slotmap = "1.0"
 taffy = "0.5"
@@ -48,6 +49,7 @@ arboard = { version = "3", default-features = false }
 rfd = { version = "0.14", default-features = false, features = ["gtk3"] }
 x11-dl = "2.21"
 libc = "0.2"
+wl_arboard = { package = "arboard", path = "../libs/arboard", features = ["wayland-data-control"] }
 
 # Pre-main constructor: on macOS the winit event loop must be created before
 # the client's AppKit calls (show_dock/menubar) initialize NSApplication.

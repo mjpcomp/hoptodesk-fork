@@ -512,6 +512,7 @@ extern "C" {
         cmd: *const u16,
         session_id: DWORD,
         as_user: BOOL,
+        as_invoker: BOOL,
         token_pid: &mut DWORD,
     ) -> HANDLE;
     fn selectInputDesktop() -> BOOL;
@@ -575,7 +576,17 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
         }
         match control_event {
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
-            ServiceControl::Stop | ServiceControl::Preshutdown | ServiceControl::Shutdown => {
+            ServiceControl::Shutdown => {
+                WINDOWS_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+                if let Err(e) = ipc::tell_server_windows_shuts_down() {
+                    log::warn!("Could not tell --server that Windows is shutting down: {}", e);
+                }
+                if let Err(e) = stop_service_loop() {
+                    log::warn!("Could not stop the service loop for the shutdown: {}", e);
+                }
+                ServiceControlHandlerResult::NoError
+            }
+            ServiceControl::Stop | ServiceControl::Preshutdown => {
                 send_close(crate::POSTFIX_SERVICE).ok();
                 ServiceControlHandlerResult::NoError
             }
@@ -592,7 +603,7 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
         // The new state
         current_state: ServiceState::Running,
         // Accept stop events when running
-        controls_accepted: ServiceControlAccept::STOP,
+        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
         // Used to report an error when starting or stopping only, otherwise must be zero
         exit_code: ServiceExitCode::Win32(0),
         // Only used for pending states, otherwise must be zero
@@ -615,13 +626,16 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     let mut incoming = ipc::new_listener(crate::POSTFIX_SERVICE).await?;
     let mut stored_usid = None;
     let mut viewer_seen_at = None;
+    let mut windows_shutting_down_at: Option<Instant> = None;
     loop {
         start_requested_tray(session_id);
+        let restarts_held = WINDOWS_SHUTTING_DOWN.load(Ordering::SeqCst)
+            || windows_shutting_down_at.map_or(false, |at| at.elapsed() < SHUTDOWN_RESTART_HOLD);
         let sids: Vec<_> = get_available_sessions(false)
             .iter()
             .map(|e| e.sid)
             .collect();
-        if !sids.contains(&session_id) || !is_share_rdp() {
+        if !restarts_held && (!sids.contains(&session_id) || !is_share_rdp()) {
             let current_active_session = unsafe { get_current_session(share_rdp()) };
             if current_active_session != NO_CONSOLE_SESSION && session_id != current_active_session {
                 session_id = current_active_session;
@@ -641,6 +655,14 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                             }
                             ipc::Data::SAS => {
                                 send_sas();
+                            }
+                            ipc::Data::WindowsShuttingDown => {
+                                if stream.peer_is_elevated() {
+                                    log::info!("Windows is shutting down: --server is not restarted for {:?}", SHUTDOWN_RESTART_HOLD);
+                                    windows_shutting_down_at = Some(Instant::now());
+                                } else {
+                                    log::warn!("Refused a shutdown notice from a peer that is not elevated");
+                                }
                             }
                             ipc::Data::SessionAgent(ipc::DataSessionAgent::Start(sid)) => {
                                 if !stream.peer_is_elevated() {
@@ -678,6 +700,9 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                 _ => {}
             },
             Err(_) => {
+                if restarts_held {
+                    continue;
+                }
                 // timeout
                 unsafe {
                     let tmp = get_current_session(share_rdp());
@@ -718,7 +743,9 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     }
 
     if !h_process.is_null() {
-        send_close_async("").await.ok();
+        if !WINDOWS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            send_close_async("").await.ok();
+        }
         unsafe { CloseHandle(h_process) };
     }
 
@@ -762,7 +789,18 @@ async fn server_has_connections() -> bool {
     )
 }
 
+static WINDOWS_SHUTTING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[tokio::main(flavor = "current_thread")]
+async fn stop_service_loop() -> ResultType<()> {
+    ipc::connect_for_close(1000, crate::POSTFIX_SERVICE)
+        .await?
+        .send(&ipc::Data::Close)
+        .await
+}
+
 const NO_CONSOLE_SESSION: DWORD = 0xFFFFFFFF;
+const SHUTDOWN_RESTART_HOLD: Duration = Duration::from_secs(60);
 const SESSION_CHANGE_EXIT_WAIT: Duration = Duration::from_secs(3);
 const ENDED_WITH_SESSION: DWORD = 0x40010004;
 
@@ -835,7 +873,7 @@ async fn launch_server(session_id: DWORD, close_first: bool, previous_exit: Opti
         .collect();
     let wstr = wstr.as_ptr();
     let mut token_pid = 0;
-    let h = unsafe { LaunchProcessWin(wstr, session_id, FALSE, &mut token_pid) };
+    let h = unsafe { LaunchProcessWin(wstr, session_id, FALSE, FALSE, &mut token_pid) };
     if h.is_null() {
         log::error!("Failed to launch server: {}", io::Error::last_os_error());
         if token_pid == 0 {
@@ -843,6 +881,12 @@ async fn launch_server(session_id: DWORD, close_first: bool, previous_exit: Opti
         }
     }
     Ok(h)
+}
+
+pub fn drop_inherited_run_as_invoker() {
+    if std::env::var_os("__COMPAT_LAYER").is_some_and(|layer| layer == "RunAsInvoker") {
+        std::env::remove_var("__COMPAT_LAYER");
+    }
 }
 
 pub fn multi_session_enabled() -> bool {
@@ -884,7 +928,7 @@ fn launch_session_agent(session_id: DWORD) -> ResultType<()> {
         .chain(Some(0).into_iter())
         .collect();
     let mut token_pid = 0;
-    let h = unsafe { LaunchProcessWin(wstr.as_ptr(), session_id, FALSE, &mut token_pid) };
+    let h = unsafe { LaunchProcessWin(wstr.as_ptr(), session_id, FALSE, FALSE, &mut token_pid) };
     if h.is_null() {
         bail!("{}", io::Error::last_os_error());
     }
@@ -931,7 +975,7 @@ fn run_exe_in_session(exe: &str, arg: Vec<&str>, session_id: u32) -> ResultType<
         .collect();
     let wstr = wstr.as_ptr();
     let mut token_pid = 0;
-    let h = unsafe { LaunchProcessWin(wstr, session_id, TRUE, &mut token_pid) };
+    let h = unsafe { LaunchProcessWin(wstr, session_id, TRUE, TRUE, &mut token_pid) };
     if h.is_null() {
         if token_pid == 0 {
             bail!(
@@ -993,7 +1037,7 @@ pub fn spawn_as_user(args: &[&str]) -> ResultType<UserProcess> {
     use std::os::windows::ffi::OsStrExt;
     let wstr: Vec<u16> = std::ffi::OsStr::new(&cmd).encode_wide().chain(Some(0)).collect();
     let mut token_pid = 0;
-    let process = unsafe { LaunchProcessWin(wstr.as_ptr(), session_id, TRUE, &mut token_pid) };
+    let process = unsafe { LaunchProcessWin(wstr.as_ptr(), session_id, TRUE, TRUE, &mut token_pid) };
     if process.is_null() {
         bail!("Failed to launch {:?}: {}", args, io::Error::last_os_error());
     }
@@ -1015,7 +1059,7 @@ pub fn run_task_user(arg: Vec<&str>) -> ResultType<Option<std::process::Child>> 
         .collect();
     let wstr = wstr.as_ptr();
     let mut token_pid = 0;
-    let h = unsafe { LaunchProcessWin(wstr, session_id, TRUE, &mut token_pid) };
+    let h = unsafe { LaunchProcessWin(wstr, session_id, TRUE, FALSE, &mut token_pid) };
 
     if h.is_null() {
         if token_pid == 0 {

@@ -19,6 +19,13 @@
         android:description="@string/managed_start_on_boot_desc"
         android:defaultValue="false" />
     <restriction
+        android:key="keep_screen_on"
+        android:restrictionType="choice"
+        android:title="@string/managed_keep_screen_on_title"
+        android:description="@string/managed_keep_screen_on_desc"
+        android:entries="@array/managed_keep_screen_on_entries"
+        android:entryValues="@array/managed_keep_screen_on_values" />
+    <restriction
         android:key="device_name"
         android:restrictionType="string"
         android:title="@string/managed_device_name_title"

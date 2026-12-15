@@ -376,6 +376,11 @@ class MyIdMenu: Reactor.Component {
 			", "", function(el) {
 				if (el) {
 					if (el.type === "custom-nocancel-nook-hasyes-hasno") {
+						if (handler.update_installs_in_place()) {
+							handler.run_temp_update();
+							self.timer(100ms, showUpdateInstalling);
+							return;
+						}
 						view.windowState = View.WINDOW_MINIMIZED;
 						handler.run_temp_update();
 						return;
@@ -879,6 +884,7 @@ class App: Reactor.Component
                         {is_linux && handler.is_installed() ? <div .setting-row tabindex="0" id="toggle-start-on-boot" title={translate("Start on Boot") + " - " + (handler.is_start_on_boot() ? translate("On") : translate("Off"))}><span .setting-name>{translate("Start on Boot")}</span><div class={"toggle-switch " + toggleClass(handler.is_start_on_boot())}><div .toggle-knob /></div></div> : ""}
                         <div .setting-row .setting-action tabindex="0" id="action-tfa" title={translate("Two-Factor Authentication") + " - " + (tfaOn ? translate("On") : translate("Off"))}><span .setting-name>{translate("Two-Factor Authentication")}</span><span .setting-value>{tfaOn ? "On" : "Off"}</span></div>
                         <div class={settingRowClass("allow-new-otp-after-session")} tabindex="0" id="toggle-allow-new-otp-after-session" title={translate("New password after each session") + " - " + (handler.get_option("allow-new-otp-after-session") == "Y" ? translate("On") : translate("Off"))}><span .setting-name>{translate("New password after each session")}</span><div class={"toggle-switch " + toggleClass(handler.get_option("allow-new-otp-after-session") == "Y")}><div .toggle-knob /></div></div>
+                        <div class={settingRowClass("allow-lock-after-session")} tabindex="0" id="toggle-allow-lock-after-session" title={translate("Lock this computer when a session ends") + " - " + (handler.get_option("allow-lock-after-session") == "Y" ? translate("On") : translate("Off"))}><span .setting-name>{translate("Lock this computer when a session ends")}</span><div class={"toggle-switch " + toggleClass(handler.get_option("allow-lock-after-session") == "Y")}><div .toggle-knob /></div></div>
                         <div .setting-row .setting-action tabindex="0" id="action-session-history" title={translate("Connection History")}><span .setting-name>{translate("Connection History")}</span><span .setting-arrow>&#x203A;</span></div>
                         <div .setting-row .setting-action tabindex="0" id="action-guest-access" title={translate("Guest Access") + " - " + (handler.guest_password() != "" ? translate("On") : translate("Off"))}><span .setting-name>{translate("Guest Access")}</span><span .setting-value>{handler.guest_password() != "" ? translate("On") : translate("Off")}</span></div>
                         {is_win || is_osx ? <div class={silentConnectionsLocked() ? "setting-row setting-locked" : "setting-row"} tabindex="0" id="toggle-silent-connections" title={translate("Silent Connections") + " - " + (silentConnectionsOn() ? translate("On") : translate("Off"))}><span .setting-name>{translate("Silent Connections")}</span><div class={"toggle-switch " + toggleClass(silentConnectionsOn())}><div .toggle-knob /></div></div> : ""}
@@ -913,7 +919,7 @@ class App: Reactor.Component
                             : <div .setting-row .setting-action tabindex="0" id="action-dashboard-link" title={translate("Enter Invite Code")}><span .setting-name>{translate("Enter Invite Code")}</span><span .setting-arrow>&#x203A;</span></div>
                         }
                         <div .setting-row .setting-action tabindex="0" id="action-display-name" title={translate("Display Name") + " - " + (handler.get_local_option("display-name") || translate("Not set"))}><span .setting-name>{translate("Display Name")}</span><span .setting-value>{handler.get_local_option("display-name") || translate("Not set")}</span></div>
-                        <div .setting-row .setting-action tabindex="0" id="action-identity-key" title={translate("Identity Key") + " - " + (handler.get_option("avatar-mint-secret") != "" ? translate("On") : translate("Off"))}><span .setting-name>{translate("Identity Key")}</span><span .setting-value>{handler.get_option("avatar-mint-secret") != "" ? translate("On") : translate("Off")}</span></div>
+                        <div .setting-row .setting-action tabindex="0" id="action-identity-key" title={translate("Show my photo") + " - " + photoSettingValue()}><span .setting-name>{translate("Show my photo")}</span><span .setting-value>{photoSettingValue()}</span></div>
                     </div>
                     <div .setting-row .setting-action tabindex="0" id="action-check-updates" title={translate("Check for Updates")}><span .setting-name>{translate("Check for Updates")}</span><span .setting-arrow>&#x203A;</span></div>
                     <div .setting-row .setting-action tabindex="0" id="action-export-settings" title={translate("Export Settings")}><span .setting-name>{translate("Export Settings")}</span><span .setting-arrow>&#x203A;</span></div>
@@ -1896,7 +1902,7 @@ function handleSettingsAction(id) {
     } else if (actionId == "dashboard-link") {
         showDashboardLinkDialog();
     } else if (actionId == "identity-key") {
-        showIdentityKeyDialog();
+        showPhotoDialog();
     } else if (actionId == "display-name") {
         showDisplayNameDialog();
     }
@@ -1927,6 +1933,78 @@ function showDisplayNameDialog() {
         }, 220);
 }
 
+function photoSettingValue() {
+    if (handler.get_option("avatar-mint-secret") == "") return translate("Off");
+    return handler.get_local_option("avatar-identity-name") || translate("On");
+}
+
+function showPhotoDialog() {
+    if (handler.get_option("avatar-mint-secret") != "") {
+        var name = handler.get_local_option("avatar-identity-name");
+        msgbox("custom-nocancel-nook-hasclose-dismissible", translate("Show my photo"), <div .form>
+            <div>{translate("Your photo and name show to the people you connect to.")}</div>
+            {name ? <div style="font-weight: bold; margin-top: 8px;">{name}</div> : ""}
+            <div style="margin-top: 12px;"><span .link .custom-event url="off">{translate("Turn off")}</span></div>
+        </div>, "", function(el) {
+            if (el && el.attributes && el.attributes['url'] == "off") {
+                handler.avatar_link_turn_off();
+                closeMsgbox();
+                showSettingsPanel();
+            }
+        }, 200);
+        return;
+    }
+    msgbox("custom|question", translate("Show my photo"), <div .form>
+        <div>{translate("Show your photo and name to the people you connect to. You approve this in your dashboard, in the browser.")}</div>
+        <div style="margin-top: 12px;"><span .link .custom-event url="key">{translate("Use an identity key instead")}</span></div>
+    </div>, "", function(res=null) {
+        if (res && res.attributes) {
+            if (res.attributes['url'] == "key") self.timer(50ms, showIdentityKeyDialog);
+            return;
+        }
+        if (!res) return;
+        handler.avatar_link_start();
+        self.timer(50ms, waitForPhotoLink);
+    }, 220);
+}
+
+function waitForPhotoLink() {
+    var opened = false;
+    msgbox("custom-nocancel-nook-hasclose|info", translate("Show my photo"), translate("Opening your dashboard..."), "", function() { handler.avatar_link_cancel(); });
+    function check() {
+        var job = {};
+        try { job = JSON.parse(handler.avatar_link_status()); } catch (e) {}
+        if (job.state == "starting") return true;
+        if (job.state == "waiting") {
+            if (!opened) {
+                opened = true;
+                handler.open_url(job.url);
+                msgbox("custom-nocancel-nook-hasclose|info", translate("Show my photo"), <div .form>
+                    <div>{translate("Approve in your browser. Enter this code there:")}</div>
+                    <div style="font-size: 1.6em; font-weight: bold; margin: 8px 0; letter-spacing: 2px;">{job.code}</div>
+                    <div><span .link .custom-event url="reopen">{translate("Open the page again")}</span></div>
+                </div>, "", function(el) {
+                    if (el && el.attributes && el.attributes['url'] == "reopen") handler.open_url(job.url);
+                    else handler.avatar_link_cancel();
+                }, 230);
+            }
+            return true;
+        }
+        if (job.state == "done") {
+            msgbox("custom-nocancel-nook-hasclose|success", translate("Show my photo"), translate("Your photo is on."), "", function() {}, 180);
+            showSettingsPanel();
+        } else if (job.state == "denied") {
+            msgbox("custom-nocancel-nook-hasclose|error", translate("Show my photo"), translate("The request was denied."), "", function() {}, 180);
+        } else if (job.state == "expired") {
+            msgbox("custom-nocancel-nook-hasclose|error", translate("Show my photo"), translate("The request expired. Try again."), "", function() {}, 180);
+        } else if (job.state == "failed") {
+            msgbox("custom-nocancel-nook-hasclose|error", translate("Show my photo"), translate("Could not reach the dashboard. Try again later."), "", function() {}, 180);
+        }
+        return false;
+    }
+    self.timer(500ms, check);
+}
+
 function showIdentityKeyDialog() {
     var hasKey = handler.get_option("avatar-mint-secret") != "";
     msgbox("custom-identity-key-dismissible", translate("Identity Key"),
@@ -1941,7 +2019,7 @@ function showIdentityKeyDialog() {
             if (res && typeof res.identity_key !== 'undefined') {
                 var key = (res.identity_key || "").replace(/\s/g, "").toLowerCase();
                 if (key.length == 0) {
-                    handler.set_option("avatar-mint-secret", "");
+                    handler.avatar_link_turn_off();
                     showSettingsPanel();
                     return;
                 }
@@ -1950,6 +2028,7 @@ function showIdentityKeyDialog() {
                     return;
                 }
                 handler.set_option("avatar-mint-secret", key);
+                handler.set_local_option("avatar-identity-name", "");
                 showSettingsPanel();
             }
         }, 240, 500, false, "size: *; margin: 0;");
@@ -2385,6 +2464,24 @@ self << event keypress $(#settings-panel .settings-close) (evt) {
 
 function showUpdatePopup() {
     myIdMenu.showUpdatePopup();
+}
+
+function showUpdateInstalling() {
+	showingupdate = "1";
+	msgbox("custom-nocancel-nook", translate("Update Available"), "<div .form><div>" + translate("Installing ...") + "</div></div>", "", function() {});
+	self.timer(2s, function() {
+		var state = handler.update_install_state();
+		if (state == "installing") return true;
+		showingupdate = "";
+		if (state == "waiting") {
+			msgbox("custom-nocancel-dismissible|info", translate("Update Available"), translate("The update installs when the session ends."));
+		} else if (state == "failed") {
+			msgbox("custom-nocancel-dismissible|error", translate("Update Available"), translate("The update could not be installed. The download opens in your browser."));
+		} else {
+			closeMsgbox();
+		}
+		return false;
+	});
 }
 
 function showUpdateIfDue(atOpen) {

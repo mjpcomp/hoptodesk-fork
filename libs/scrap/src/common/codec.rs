@@ -695,7 +695,7 @@ impl Decoder {
         if id.is_empty() {
             return (PreferCodec::Auto, Chroma::I420);
         }
-        let options = PeerConfig::load(id).options;
+        let options = std::mem::take(&mut PeerConfig::load(id).options);
         let codec = options
             .get("codec-preference")
             .map_or("".to_owned(), |c| c.to_owned());

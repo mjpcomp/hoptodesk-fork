@@ -693,6 +693,10 @@ fn key_sleep() {
 
 #[inline]
 fn get_modifier_state(key: Key, en: &mut Enigo) -> bool {
+    #[cfg(target_os = "macos")]
+    if is_prelogin_cached() {
+        return false;
+    }
     // https://github.com/rustdesk/rustdesk/issues/332
     // on Linux, if RightAlt is down, RightAlt status is false, Alt status is true
     // but on Windows, both are true
@@ -1887,6 +1891,11 @@ fn release_shift_for_char_input(en: &mut Enigo) {
 fn legacy_keyboard_mode(evt: &KeyEvent) {
     #[cfg(windows)]
     crate::platform::windows::try_change_desktop();
+    #[cfg(target_os = "macos")]
+    if is_prelogin_cached() {
+        prelogin_legacy_key(evt);
+        return;
+    }
     let mut to_release: Vec<Key> = Vec::new();
 
     let mut en = ENIGO.lock().unwrap();
@@ -1974,6 +1983,11 @@ fn translate_keyboard_mode(evt: &KeyEvent) {
             //
             // Try to release shift first.
             // remote: Shift + 1 => 1
+            #[cfg(target_os = "macos")]
+            if is_prelogin_cached() {
+                prelogin_type_text(seq);
+                return;
+            }
             let mut en = ENIGO.lock().unwrap();
 
             #[cfg(target_os = "macos")]
@@ -2369,6 +2383,89 @@ fn is_prelogin_cached() -> bool {
         CHECKED_AT.store(now, Ordering::Relaxed);
     }
     CACHED.load(Ordering::Relaxed)
+}
+
+#[cfg(target_os = "macos")]
+fn refresh_prelogin_layout() {
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    const REFRESH_MS: i64 = 30_000;
+    const WAIT_MS: u64 = 300;
+    static ASKED_AT: AtomicI64 = AtomicI64::new(0);
+    let now = get_time();
+    if now - ASKED_AT.load(Ordering::Relaxed) < REFRESH_MS {
+        return;
+    }
+    ASKED_AT.store(now, Ordering::Relaxed);
+    let loaded = Arc::new(AtomicBool::new(false));
+    let done = loaded.clone();
+    let source_id = crate::server::prelogin_input_mac::login_window_layout_id();
+    QUEUE.exec_async(move || {
+        crate::server::prelogin_input_mac::set_layout(enigo::layout_typing_map(
+            source_id.as_deref(),
+        ));
+        done.store(true, Ordering::Relaxed);
+    });
+    let started = Instant::now();
+    while !loaded.load(Ordering::Relaxed) && started.elapsed() < Duration::from_millis(WAIT_MS) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn prelogin_modifiers(evt: &KeyEvent) -> crate::server::prelogin_input_mac::Modifiers {
+    let has = |keys: &[ControlKey]| {
+        evt.modifiers
+            .iter()
+            .any(|modifier| keys.iter().any(|key| modifier.value() == key.value()))
+    };
+    crate::server::prelogin_input_mac::Modifiers {
+        shift: has(&[ControlKey::Shift, ControlKey::RShift]),
+        option: has(&[ControlKey::Alt, ControlKey::RAlt]),
+        control: has(&[ControlKey::Control, ControlKey::RControl]),
+        command: has(&[ControlKey::Meta, ControlKey::RWin]),
+        caps_lock: has(&[ControlKey::CapsLock]),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn prelogin_type_text(text: &str) {
+    refresh_prelogin_layout();
+    let skipped = crate::server::prelogin_input_mac::type_text(text);
+    if skipped > 0 {
+        log::warn!("Login screen: {} typed characters have no key on this keyboard layout", skipped);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn prelogin_legacy_key(evt: &KeyEvent) {
+    use crate::server::prelogin_input_mac as prelogin;
+    match &evt.union {
+        Some(key_event::Union::ControlKey(ck)) => {
+            if is_function_key(ck) {
+                return;
+            }
+            let code = control_key_value_to_key(ck.value())
+                .and_then(|key| ENIGO.lock().unwrap().keycode_without_layout(key));
+            match code {
+                Some(code) if prelogin::is_modifier(code) => prelogin::key(code, evt.down),
+                Some(code) => prelogin::key_with_modifiers(code, evt.down, &prelogin_modifiers(evt)),
+                None => {}
+            }
+        }
+        Some(key_event::Union::Chr(chr)) => {
+            refresh_prelogin_layout();
+            if let Some(ch) = char::from_u32(*chr) {
+                prelogin::chr(ch, evt.down, &prelogin_modifiers(evt));
+            }
+        }
+        Some(key_event::Union::Unicode(chr)) => {
+            if let Some(ch) = char::from_u32(*chr) {
+                prelogin_type_text(&ch.to_string());
+            }
+        }
+        Some(key_event::Union::Seq(seq)) => prelogin_type_text(seq),
+        _ => {}
+    }
 }
 
 #[cfg(target_os = "macos")]

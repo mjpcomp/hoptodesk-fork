@@ -4161,21 +4161,18 @@ pub fn run_window_source(
                                                 Key::Character(s) if shortcut && s.eq_ignore_ascii_case("c") => {
                                                     let sel = { let e = cw.engine.borrow(); host::selected_text(&e) };
                                                     if let Some(text) = sel {
-                                                        let _ = arboard::Clipboard::new()
-                                                            .and_then(|mut c| c.set_text(text));
+                                                        crate::engine::clipboard::set_text(text);
                                                     }
                                                 }
                                                 Key::Character(s) if shortcut && s.eq_ignore_ascii_case("x") => {
                                                     let sel = { let e = cw.engine.borrow(); host::selected_text(&e) };
                                                     if let Some(text) = sel {
-                                                        let _ = arboard::Clipboard::new()
-                                                            .and_then(|mut c| c.set_text(text));
+                                                        crate::engine::clipboard::set_text(text);
                                                         dirty = host::delete_forward(&cw.engine);
                                                     }
                                                 }
                                                 Key::Character(s) if shortcut && s.eq_ignore_ascii_case("v") => {
-                                                    if let Ok(text) =
-                                                        arboard::Clipboard::new().and_then(|mut c| c.get_text())
+                                                    if let Some(text) = crate::engine::clipboard::get_text()
                                                     {
                                                         let clean = host::clean_pasted_text(
                                                             &text,
@@ -5296,21 +5293,18 @@ pub fn run_window_source(
                                 Key::Character(s) if shortcut && s.eq_ignore_ascii_case("c") => {
                                     let sel = { let e = engine.borrow(); host::selected_text(&e) };
                                     if let Some(text) = sel {
-                                        let _ = arboard::Clipboard::new()
-                                            .and_then(|mut c| c.set_text(text));
+                                        crate::engine::clipboard::set_text(text);
                                     }
                                 }
                                 Key::Character(s) if shortcut && s.eq_ignore_ascii_case("x") => {
                                     let sel = { let e = engine.borrow(); host::selected_text(&e) };
                                     if let Some(text) = sel {
-                                        let _ = arboard::Clipboard::new()
-                                            .and_then(|mut c| c.set_text(text));
+                                        crate::engine::clipboard::set_text(text);
                                         dirty = host::delete_forward(&engine);
                                     }
                                 }
                                 Key::Character(s) if shortcut && s.eq_ignore_ascii_case("v") => {
-                                    if let Ok(text) =
-                                        arboard::Clipboard::new().and_then(|mut c| c.get_text())
+                                    if let Some(text) = crate::engine::clipboard::get_text()
                                     {
                                         let clean = host::clean_pasted_text(
                                             &text,

@@ -40,6 +40,33 @@ pub mod gtk_sudo;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub mod pinch_zoom;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn runs_as_root() -> bool {
+    unsafe { hbb_common::libc::geteuid() == 0 }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn writable_only_by(meta: &std::fs::Metadata, owner: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.uid() == owner && meta.mode() & 0o022 == 0
+}
+
+#[cfg(target_os = "macos")]
+pub fn ensure_root_only_folder(dir: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    if std::fs::symlink_metadata(dir).is_err() {
+        std::fs::DirBuilder::new()
+            .mode(0o755)
+            .create(dir)
+            .map_err(|e| format!("{}: {}", dir.display(), e))?;
+    }
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
+    if !meta.is_dir() || !writable_only_by(&meta, 0) {
+        return Err(format!("{} is not a folder that only root can change", dir.display()));
+    }
+    Ok(())
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use hbb_common::{message_proto::CursorData, ResultType};
 

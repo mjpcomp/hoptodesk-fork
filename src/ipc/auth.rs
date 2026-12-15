@@ -9,7 +9,7 @@ use hbb_common::libc;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::io::RawFd;
 
-#[cfg(all(target_os = "linux", feature = "drm"))]
+#[cfg(target_os = "linux")]
 #[inline]
 pub(crate) fn is_allowed_service_peer_uid(peer_uid: u32, active_uid: Option<u32>) -> bool {
     peer_uid == 0 || active_uid.is_some_and(|uid| uid == peer_uid)
