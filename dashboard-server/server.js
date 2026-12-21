@@ -295,6 +295,7 @@ require('./clientsettings')(ctx);
 require('./backstage')(ctx);
 require('./policy')(ctx);
 require('./passwords')(ctx);
+require('./notes')(ctx);
 require('./tickets')(ctx);
 require('./admins')(ctx);
 

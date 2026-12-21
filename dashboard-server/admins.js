@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const CATALOG = [
   { key: 'devices.view', label: 'View devices', group: 'Devices' },
   { key: 'devices.rename', label: 'Rename devices', group: 'Devices' },
+  { key: 'devices.notes', label: 'Edit device notes', group: 'Devices' },
   { key: 'devices.wake', label: 'Wake devices', group: 'Devices' },
   { key: 'devices.delete', label: 'Remove devices', group: 'Devices' },
   { key: 'devices.invite', label: 'Create invite codes (unrestricted admins only)', group: 'Devices' },
@@ -360,6 +361,7 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
     getSockets: { perm: 'devices.view', run: 'sockets' },
     getSessions: { perm: 'devices.view', kind: 'device_opt', run: 'sessions' },
     setDeviceName: { perm: 'devices.rename', kind: 'device' },
+    saveNote: { perm: 'devices.notes', kind: 'device' },
     deleteDevice: { perm: 'devices.delete', kind: 'device' },
     wakeDevice: { perm: 'devices.wake', kind: 'device' },
     createInvite: { perm: 'devices.invite', kind: 'global' },
