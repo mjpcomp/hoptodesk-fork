@@ -5,17 +5,23 @@ const path = require('path');
 const express = require('express');
 const { DatabaseSync } = require('node:sqlite');
 const { Server } = require('socket.io');
+const { createAuth } = require('./auth');
 
 const PORT = Number(process.env.PORT || 3000);
-const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
+const BIND = process.env.BIND || '0.0.0.0';
 const DB_PATH = process.env.DB_PATH || './dashboard.db';
 const ACCOUNT_ID = process.env.ACCOUNT_ID || 'acct-1';
 const ACCOUNT_NAME = process.env.ACCOUNT_NAME || 'My Organization';
 const MAX_DEVICES = Number(process.env.MAX_DEVICES || 0);
-if (!ADMIN_TOKEN) {
-  console.error('ADMIN_TOKEN is required');
+
+let auth;
+try {
+  auth = createAuth(process.env);
+} catch (e) {
+  console.error(e.message);
   process.exit(1);
 }
+if (auth.mode === 'none') console.warn('WARNING: AUTH_MODE=none, the admin API has no authentication of its own');
 
 const db = new DatabaseSync(DB_PATH);
 db.exec('PRAGMA journal_mode = WAL');
@@ -43,22 +49,19 @@ const safeEq = (a, b) => {
 const parse = (s) => {
   try { return s ? JSON.parse(s) : null; } catch (e) { return null; }
 };
-const isAdmin = (req) => {
-  const h = req.get('authorization') || '';
-  return h.startsWith('Bearer ') && safeEq(h.slice(7), ADMIN_TOKEN);
-};
+const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
 const app = express();
+const tp = process.env.TRUST_PROXY;
+if (tp) app.set('trust proxy', tp === 'true' ? 1 : (/^\d+$/.test(tp) ? Number(tp) : tp));
 app.use(express.urlencoded({ extended: false }));
 app.use(express.json({ limit: '1mb' }));
 app.use((req, res, next) => { console.log(new Date().toISOString(), req.method, req.originalUrl.replace(/device_key=[^&]*/, 'device_key=***')); next(); });
-app.use('/admin', express.static(path.join(__dirname, 'public')));
 
 const server = http.createServer(app);
 const io = new Server(server, { transports: ['websocket'], pingInterval: 25000, pingTimeout: 20000 });
 const nsp = io.of('/device');
 const sockets = new Map();
-const pending = new Map();
 
 function sendTo(deviceId, event, data) {
   const s = sockets.get(deviceId);
@@ -80,6 +83,7 @@ function publicDevice(r) {
   };
 }
 
+// Device-facing actions: protected by invite codes and device keys, never by admin auth.
 const deviceActions = {
   validateInvite(i) {
     const inv = getInvite(i.invite_code);
@@ -137,6 +141,7 @@ const deviceActions = {
   }
 };
 
+// Admin actions: served only on /admin/api. extensions.js and backstage.js add more.
 const adminActions = {
   createInvite(i) {
     const code = rand(8).toUpperCase();
@@ -171,18 +176,6 @@ const adminActions = {
     return { success: true, delivered: sendTo(i.device_id, 'settings:device_name', { name: i.name }) };
   },
 
-  setPolicy(i) {
-    const policy = typeof i.policy === 'string' ? parse(i.policy) : i.policy;
-    if (!policy || typeof policy !== 'object') return { success: false, error: 'policy object required' };
-    const ids = i.device_id ? [String(i.device_id)] : db.prepare('SELECT device_id FROM devices').all().map((r) => r.device_id);
-    let delivered = 0;
-    for (const id of ids) {
-      db.prepare('UPDATE devices SET policy = ? WHERE device_id = ?').run(JSON.stringify(policy), id);
-      if (sendTo(id, 'settings:device_policy', policy)) delivered++;
-    }
-    return { success: true, devices: ids.length, delivered };
-  },
-
   setPassword(i) {
     const change_id = rand(8);
     const delivered = sendTo(String(i.device_id || ''), 'settings:password', { change_id, password: String(i.password || '') });
@@ -200,17 +193,6 @@ const adminActions = {
     return { success: true, ok: true, relays_used: 1 };
   },
 
-  mcp(i) {
-    const device_id = String(i.device_id || '');
-    if (!sockets.has(device_id)) return { success: false, code: 'offline' };
-    const request_id = rand(8);
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => { pending.delete(request_id); resolve({ success: false, code: 'timeout' }); }, 30000);
-      pending.set(request_id, (response) => { clearTimeout(timer); resolve({ success: true, response }); });
-      sendTo(device_id, 'mcp:request', { request_id, actor: i.actor || 'admin', payload: i.payload });
-    });
-  },
-
   deleteDevice(i) {
     const id = String(i.device_id || '');
     sendTo(id, 'unlinked', {});
@@ -219,21 +201,29 @@ const adminActions = {
   }
 };
 
-app.all('/api', async (req, res) => {
+async function dispatch(table, req, res, extra) {
   const action = String(req.query.action || (req.body && req.body.action) || '');
-  const input = Object.assign({}, req.query, req.body || {});
+  const input = Object.assign({}, req.query, req.body || {}, extra || {});
   try {
-    if (deviceActions[action]) return res.json(await deviceActions[action](input));
-    if (adminActions[action]) {
-      if (!isAdmin(req)) return res.status(401).json({ success: false, error: 'unauthorized' });
-      return res.json(await adminActions[action](input));
-    }
-    return res.status(404).json({ success: false, code: 'not_supported', error: 'unsupported action' });
+    if (!own(table, action)) return res.status(404).json({ success: false, code: 'not_supported', error: 'unsupported action' });
+    return res.json(await table[action](input));
   } catch (e) {
     console.error('api', action, e);
     return res.status(500).json({ success: false, error: 'server_error' });
   }
+}
+
+app.get('/healthz', (req, res) => res.json({ ok: true }));
+
+app.all('/api', (req, res) => dispatch(deviceActions, req, res));
+
+app.all('/admin/api', async (req, res) => {
+  const a = await auth.authenticate(req);
+  if (!a.ok) return res.status(401).json({ success: false, error: 'unauthorized' });
+  return dispatch(adminActions, req, res, { _user: a.user });
 });
+
+app.use('/admin', express.static(path.join(__dirname, 'public')));
 
 nsp.on('connection', (socket) => {
   const accountId = String(socket.handshake.query.dashboard_user_id || '');
@@ -256,8 +246,7 @@ nsp.on('connection', (socket) => {
       return;
     }
     deviceId = row.device_id;
-    const old = sockets.get(deviceId);
-    if (old && old !== socket) old.disconnect(true);
+    // The app and the Windows service both register the same device; extensions.js tracks every socket.
     sockets.set(deviceId, socket);
     db.prepare(`UPDATE devices SET online = 1, last_seen = ?, computer_name = ?, os = ?, mac = ?, local_ip = ?, system = ?
       WHERE device_id = ?`).run(now(), d.computer_name || row.computer_name, d.os || row.os, d.mac_address || row.mac,
@@ -287,10 +276,6 @@ nsp.on('connection', (socket) => {
   socket.on('host_restarting', () => socket.emit('host_restarting_ack', {}));
   socket.on('app_restarted', () => socket.emit('app_restarted_ack', {}));
   socket.on('log_token:request', () => socket.emit('log_token', { token: rand(16) }));
-  socket.on('mcp:response', (d) => {
-    const cb = d && pending.get(d.request_id);
-    if (cb) { pending.delete(d.request_id); cb(d.response); }
-  });
   socket.on('settings:password_result', (d) => console.log('password change', JSON.stringify(d)));
   socket.on('site_off', () => {
     if (deviceId) db.prepare('UPDATE devices SET online = 0 WHERE device_id = ?').run(deviceId);
@@ -304,7 +289,15 @@ nsp.on('connection', (socket) => {
   });
 });
 
+const ctx = { db, nsp, sockets, sendTo, adminActions, parse, now };
+require('./extensions')(ctx);
+require('./backstage')(ctx);
+
 db.prepare('UPDATE devices SET online = 0, in_session = 0').run();
-server.listen(PORT, () => console.log('dashboard-server listening on ' + PORT));
+server.listen(PORT, BIND, () => console.log('dashboard-server listening on ' + BIND + ':' + PORT + ' (admin auth: ' + auth.mode + ')'));
 
-
+process.on('SIGTERM', () => {
+  io.close();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 3000).unref();
+});
