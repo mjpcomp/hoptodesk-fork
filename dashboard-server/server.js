@@ -291,6 +291,7 @@ nsp.on('connection', (socket) => {
 
 const ctx = { db, nsp, sockets, sendTo, adminActions, deviceActions, auth, parse, now };
 require('./extensions')(ctx);
+require('./clientsettings')(ctx);
 require('./backstage')(ctx);
 require('./policy')(ctx);
 require('./tickets')(ctx);
