@@ -146,11 +146,11 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
   if (origLink) {
     adminActions.getConnectionLink = (i) => {
       const type = i.type === 'filetransfer' ? 'filetransfer' : 'connect';
-      if (type === 'connect' && !can(i._admin, 'remote.saved_password')) {
+      if (!can(i._admin, 'remote.saved_password')) {
         const id = String(i.device_id || '');
         if (!/^[0-9A-Za-z_.@-]{1,40}$/.test(id)) return fail('invalid device id');
         audit(i._user, id, 'connection_link', 'connect without the stored password', 'ok');
-        return { success: true, url: 'hoptodesk://connect/' + encodeURIComponent(id), with_password: false };
+        return { success: true, url: 'hoptodesk://' + type + '/' + encodeURIComponent(id), with_password: false };
       }
       return origLink(i);
     };
