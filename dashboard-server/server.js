@@ -295,8 +295,6 @@ require('./backstage')(ctx);
 require('./policy')(ctx);
 require('./tickets')(ctx);
 require('./admins')(ctx);
-require('./admins')(ctx);
-require('./admins')(ctx);
 
 db.prepare('UPDATE devices SET online = 0, in_session = 0').run();
 server.listen(PORT, BIND, () => console.log('dashboard-server listening on ' + BIND + ':' + PORT + ' (admin auth: ' + auth.mode + ')'));
