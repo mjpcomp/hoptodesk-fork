@@ -1,0 +1,121 @@
+===== dashboard.rs 3765-3845 =====
+                                        log::error!("Dashboard: invalid MAC address for WoL: {}", target_mac);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "mcp:request" => {
+                        if let Some(data) = arr.get(1) {
+                            let request_id = data["request_id"].as_str().unwrap_or("").to_string();
+                            if follows_service() {
+                                log::info!("Dashboard: MCP request (id={}) left to the service process", request_id);
+                                return Ok(None);
+                            }
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            if tools_need_the_administrators_link() {
+                                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                                let refusal = crate::device_link::login_screen_tools_refusal();
+                                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                                let refusal = Some("Not available while no user is logged in".to_owned());
+                                if let Some(reason) = refusal {
+                                    log::info!("Dashboard: MCP request (id={}) refused at the login screen: {}", request_id, reason);
+                                    return Ok(Some(("mcp:response".to_string(), serde_json::json!({
+                                        "request_id": request_id,
+                                        "response": {"error": reason}
+                                    }))));
+                                }
+                            }
+                            let payload = &data["payload"];
+                            let payload_str = payload.to_string();
+                            log::info!("Dashboard: MCP request (id={})", request_id);
+                            note_ai_activity(data);
+                            #[cfg(target_os = "ios")]
+                            {
+                                let _ = payload_str;
+                                return Ok(Some(("mcp:response".to_string(), serde_json::json!({
+                                    "request_id": request_id,
+                                    "response": {"error": "not supported on iOS"}
+                                }))));
+                            }
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            {
+                                if crate::mcp_server::runs_in_background(payload) {
+                                    std::thread::spawn(move || {
+                                        let mcp_resp = crate::mcp_server::handle_mcp_request(&payload_str)
+                                            .unwrap_or_else(|| r#"{"error":"no response"}"#.to_string());
+                                        let resp_val: serde_json::Value = serde_json::from_str(&mcp_resp).unwrap_or_default();
+                                        if let Some(tx) = BACKGROUND_MCP_TX.lock().unwrap().as_ref() {
+                                            let _ = tx.send(("mcp:response".to_string(), serde_json::json!({
+                                                "request_id": request_id,
+                                                "response": resp_val
+                                            })));
+                                        }
+                                    });
+                                    return Ok(None);
+                                }
+                                let mcp_resp = crate::mcp_server::handle_mcp_request(&payload_str)
+                                    .unwrap_or_else(|| r#"{"error":"no response"}"#.to_string());
+                                let resp_val: serde_json::Value = serde_json::from_str(&mcp_resp).unwrap_or_default();
+                                return Ok(Some(("mcp:response".to_string(), serde_json::json!({
+                                    "request_id": request_id,
+                                    "response": resp_val
+                                }))));
+                            }
+                            #[cfg(target_os = "android")]
+                            {
+                                let tx = _mcp_tx.clone();
+                                std::thread::spawn(move || {
+                                    let mcp_resp = crate::mcp_android::handle_mcp_request(&payload_str)
+                                        .unwrap_or_else(|| r#"{"error":"no response"}"#.to_string());
+                                    let resp_val: serde_json::Value = serde_json::from_str(&mcp_resp).unwrap_or_default();
+                                    let _ = tx.send(("mcp:response".to_string(), serde_json::json!({
+                                        "request_id": request_id,
+                                        "response": resp_val
+                                    })));
+                                });
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    _ => {
+                        log::debug!("Dashboard: unknown event '{}': {}", event, json_str);
+===== mcp_server.rs: runs_in_background + handle_mcp_request =====
+143: pub fn handle_mcp_request(json_str: &str) -> Option<String> {
+159: let method = request["method"].as_str().unwrap_or("");
+168: "tools/list" => handle_tools_list(),
+169: "tools/call" => handle_tools_call(&request),
+175: "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+177: "jsonrpc": "2.0",
+397: "jsonrpc": "2.0",
+407: "name": SERVER_NAME,
+416: "jsonrpc": "2.0",
+419: { "name": "device_health_check", "description": "Check device health: CPU, memory, disk, and connectivity status" },
+420: { "name": "automate_ui_task", "description": "Step-by-step UI automation using screenshot, find, click, and verify pattern" },
+421: { "name": "monitor_screen", "description": "Watch a screen region for changes and report when something happens" },
+422: { "name": "connect_and_verify", "description": "Connect to a remote peer and verify the session is working properly" },
+423: { "name": "diagnose_connection", "description": "Diagnose why a remote connection is failing or performing poorly" },
+424: { "name": "file_operations", "description": "Transfer and manage files between local and remote devices" },
+425: { "name": "run_maintenance", "description": "Run standard maintenance tasks: clear temp files, check updates, restart services" },
+426: { "name": "screen_interaction", "description": "Best practice pattern for screen interaction: screenshot → identify → click → verify" },
+427: { "name": "batch_device_check", "description": "Check status of multiple devices via dashboard API" }
+474: "jsonrpc": "2.0",
+480: "jsonrpc": "2.0",
+490: "jsonrpc": "2.0",
+495: "name": "Device Info",
+501: "name": "Device Configuration",
+507: "name": "Known Peers",
+513: "name": "Active Connections",
+596: "jsonrpc": "2.0",
+602: "jsonrpc": "2.0",
+620: "name": "Home Directory"
+627: "name": hbb_common::brand::text("HopToDesk Config")
+633: "name": "Temp Directory"
+637: "jsonrpc": "2.0",
+700: "jsonrpc": "2.0",
+704: "jsonrpc": "2.0",
+3456: pub fn runs_in_background(payload: &Value) -> bool {
+3457: if payload["method"] != "tools/call" {
+3948: "name": client.name,
+4006: "name": name,
+4490: "params": { "name": tool_name, "arguments": arguments }
