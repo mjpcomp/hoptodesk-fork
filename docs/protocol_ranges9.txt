@@ -1,0 +1,120 @@
+=== one_time_only ===
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:2629: return serde_json::json!({ "change_id": change_id, "ok": false, "error": "one_time_only" });
+    *prev = Some((idle, total));
+    pct
+}
+
+const DASHBOARD_PASSWORD_MIN_CHARS: usize = 8;
+const DASHBOARD_PASSWORD_MAX_CHARS: usize = 128;
+
+fn apply_dashboard_password(data: &serde_json::Value) -> serde_json::Value {
+    let change_id = data["change_id"].clone();
+    let password = data["password"].as_str().unwrap_or_default();
+    let chars = password.chars().count();
+    if chars < DASHBOARD_PASSWORD_MIN_CHARS || chars > DASHBOARD_PASSWORD_MAX_CHARS {
+        return serde_json::json!({ "change_id": change_id, "ok": false, "error": "invalid_password" });
+    }
+    if !hbb_common::password_security::permanent_enabled() {
+    }
+    #[cfg(target_os = "macos")]
+    if crate::shared_mac::is_host() {
+        if let Err(e) = crate::device_link::keep_password(password) {
+            log::error!("Dashboard: the administrator password was not stored: {}", e);
+            return serde_json::json!({ "change_id": change_id, "ok": false, "error": "not_kept" });
+        }
+    }
+    Config::set_permanent_password(password);
+    let ok = Config::get_permanent_password() == password;
+    log::info!("Dashboard: connection password change {}", if ok { "applied" } else { "not kept" });
+    if ok {
+        serde_json::json!({ "change_id": change_id, "ok": true })
+    } else {
+        serde_json::json!({ "change_id": change_id, "ok": false, "error": "not_kept" })
+=== attachment crypto ===
+dashboard.rs:1956: fn encrypt_attachment(data: &[u8], dashboard_user_id: &str) -> Vec<u8> {
+    let key: [u8; 32] = Sha256::digest(dashboard_user_id.as_bytes()).into();
+    let mut out = Vec::with_capacity(4 + data.len());
+    out.extend_from_slice(ATTACHMENT_MAGIC);
+    for (i, &b) in data.iter().enumerate() {
+        out.push(b ^ key[i % 32]);
+    }
+    out
+}
+
+fn get_mac_address() -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        mac_address::get_mac_address()
+            .ok()
+            .flatten()
+            .map(|m| m.to_string())
+            .unwrap_or_default()
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    "".to_string()
+}
+
+const LOCAL_IP_CONFIG_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn read_local_ip_config(local_ip: &str) -> &'static str {
+    if local_ip.is_empty() {
+        return "";
+    }
+    let ip = local_ip.to_string();
+    let lookup = tokio::task::spawn_blocking(move || crate::ip_config::local_ip_config(&ip));
+=== ticket.tis ===
+            el.html = "<div .loading>" + translate("Loading...") + "</div>";
+        }
+        var result = handler.get_conversation(ticket_id.toString());
+        try {
+            var messages = parseData(result);
+            if (messages && messages.length > 0) {
+                if (messages.length != last_message_count) {
+                    var html = "";
+                    for (var m in messages) {
+                        var cls = m.is_customer == 1 ? "customer" : "support";
+                        var author = m.author_name || (m.is_customer == 1 ? translate("You") : translate("Support"));
+                        var time = m.created_at || "";
+                        if (time.length > 16) time = time.substr(0, 16);
+                        html += "<div .message ." + cls + ">";
+                        html += "<div .author>" + htmlEscape(author) + "</div>";
+                        html += "<div .text>" + htmlEscape(m.message || "") + "</div>";
+                        html += "<div .time>" + htmlEscape(time) + "</div>";
+                        html += "</div>";
+                    }
+                    el.html = html;
+                    el.scrollTo(0, 100000);
+                    last_message_count = messages.length;
+                }
+            } else {
+                el.html = "<div .loading>" + translate("No messages") + "</div>";
+                last_message_count = 0;
+    if (st == "closed") return translate("ticket_status_closed");
+    if (st == "waiting") return translate("ticket_status_waiting");
+    return st || "";
+}
+
+function parseData(jsonStr) {
+    if (!jsonStr || jsonStr == "") return null;
+    return JSON.parse(jsonStr);
+}
+
+function htmlEscape(str) {
+    if (!str) return "";
+    str = str.toString();
+    var out = "";
+    for (var i = 0; i < str.length; i++) {
+        var ch = str.charAt(i);
+        if (ch == "&") out += "&amp;";
+        else if (ch == "<") out += "&lt;";
+        else if (ch == ">") out += "&gt;";
+        else if (ch == "\"") out += "&quot;";
+        else out += ch;
+    }
+    return out;
+}
+
+function formatSize(bytes) {
+    if (bytes < 1024) return bytes + " B";
+    if (bytes < 1024 * 1024) return (bytes / 1024).toInteger() + " KB";
+    return (bytes / (1024 * 1024)).toFixed(1) + " MB";
