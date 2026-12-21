@@ -13,13 +13,15 @@
 <div class='tools'>
 <input id='q' placeholder='Search name, ID, OS'>
 <select id='status'><option value=''>All</option><option value='online'>Online</option><option value='offline'>Offline</option></select>
+<select id='gfilter'><option value=''>All groups</option><option value='none'>No group</option></select>
 <button id='refresh' class='alt'>Refresh</button>
 <span class='grow'></span>
 <span id='count' class='note'></span>
+<button id='bulkpw' class='alt' disabled>Set password for selected</button>
 <button id='invite'>New invite code</button>
 </div>
 <table>
-<thead><tr><th>Status</th><th>Device</th><th>Health</th><th>Group</th><th>Password</th><th>Actions</th></tr></thead>
+<thead><tr><th><input type='checkbox' id='selall' title='Select all shown'></th><th>Status</th><th>Device</th><th>Health</th><th>Group</th><th>Password</th><th>Actions</th></tr></thead>
 <tbody id='rows'></tbody>
 </table>
 </div>
@@ -29,6 +31,10 @@
 const { $, el, api, msg } = UI;
 const SAFE_ID = /^[0-9A-Za-z_.@-]{1,40}$/;
 let groups = [];
+let devices = [];
+let total = 0;
+const selected = new Set();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function health(hb) {
   if (!hb || hb.cpu_pct == null) return '';
@@ -53,13 +59,13 @@ function launcher(label, type, id, cls) {
 }
 
 async function checkPassword(id) {
-  await new Promise((r) => setTimeout(r, 3500));
+  await sleep(3500);
   const r = await api('getDevices', { search: id, per_page: 5 });
   const d = (r.devices || []).find((x) => x.device_id === id);
   if (d && d.password_status === 'ok') msg('The device accepted the new password and it is stored.');
   else if (d && d.password_status === 'pending') msg('Still waiting for the device to confirm the new password.');
   else msg('The device did not accept the password. It may only allow one-time passwords: switch it to a permanent password in the app.', true);
-  load();
+  load(true);
 }
 
 function passwordCell(dev) {
@@ -67,6 +73,13 @@ function passwordCell(dev) {
   const st = dev.password_status;
   const td = el('td');
   td.append(el('span', { className: 'pill ' + (st === 'ok' ? 'ok' : (st ? 'warn' : '')), textContent: st ? (st === 'ok' ? 'Stored' : 'Stored (' + st + ')') : 'Not stored' }), ' ');
+  if (st && UI.allowed('passwords.reveal')) {
+    td.append(el('button', { textContent: 'View', className: 'small alt', onclick: async () => {
+      const r = await api('revealPassword', { device_id: id });
+      if (r.success) prompt('Stored password for ' + id + (r.status === 'ok' ? '' : ' (the device has not confirmed it yet)') + '. Copy it:', r.password);
+      else msg('Could not show the password: ' + (r.error || r.code), true);
+    } }), ' ');
+  }
   if (!UI.allowed('passwords.manage')) return td;
   td.append(
     el('button', { textContent: 'Change', className: 'small alt', onclick: async () => {
@@ -84,12 +97,12 @@ function passwordCell(dev) {
       const r = await api('savePassword', { device_id: id, password: pw });
       if (r.success) msg(r.link_safe ? 'Saved.' : 'Saved, but it has characters that cannot go in a link, so Connect will still ask.');
       else msg('Could not save: ' + (r.error || r.code), true);
-      load();
+      load(true);
     } }),
     el('button', { textContent: 'Clear', className: 'small alt', onclick: async () => {
       if (!confirm('Forget the stored password for this device?')) return;
       await api('clearPassword', { device_id: id });
-      load();
+      load(true);
     } })
   );
   return td;
@@ -104,47 +117,122 @@ function groupCell(dev) {
   sel.onchange = async () => {
     const r = await api('setDeviceGroup', { device_id: dev.device_id, group_id: sel.value === '' ? null : Number(sel.value) });
     if (r.success) msg('Group updated and policy applied.');
-    else { msg('Failed: ' + (r.error || r.code), true); load(); }
+    else { msg('Failed: ' + (r.error || r.code), true); load(true); }
   };
   return el('td', {}, sel);
 }
 
-async function load() {
-  if (document.activeElement && document.activeElement.tagName === 'SELECT') return;
+function visible() {
+  const f = $('#gfilter').value;
+  return devices.filter((d) => f === '' || (f === 'none' ? d.group_id == null : String(d.group_id) === f));
+}
+
+function syncSelection() {
+  const list = visible();
+  $('#selall').checked = list.length > 0 && list.every((d) => selected.has(d.device_id));
+  const b = $('#bulkpw');
+  b.textContent = selected.size ? 'Set password for ' + selected.size + ' selected' : 'Set password for selected';
+  b.disabled = selected.size === 0;
+}
+
+function selectCell(dev) {
+  const td = el('td');
+  if (!UI.allowed('passwords.manage')) return td;
+  const cb = el('input', { type: 'checkbox', checked: selected.has(dev.device_id) });
+  cb.onchange = () => {
+    if (cb.checked) selected.add(dev.device_id); else selected.delete(dev.device_id);
+    syncSelection();
+  };
+  td.append(cb);
+  return td;
+}
+
+function fillGroupFilter() {
+  const sel = $('#gfilter');
+  const cur = sel.value;
+  sel.replaceChildren(el('option', { value: '', textContent: 'All groups' }), el('option', { value: 'none', textContent: 'No group' }));
+  for (const g of groups) sel.append(el('option', { value: String(g.id), textContent: g.name }));
+  sel.value = cur;
+  if (sel.value !== cur) sel.value = '';
+}
+
+function render() {
+  const body = $('#rows');
+  body.replaceChildren();
+  const list = visible();
+  for (const dev of list) {
+    const label = dev.in_session ? 'In session' : (dev.online ? 'Online' : 'Offline');
+    const st = el('td', {}, el('span', { className: 'dot' + (dev.online ? ' on' : '') }), label);
+    const name = el('td', {}, el('div', { textContent: dev.name || dev.computer_name || dev.device_id }),
+      el('div', { className: 'note', textContent: dev.device_id + (dev.os ? ' | ' + dev.os : '') }));
+    const act = el('td');
+    if (SAFE_ID.test(String(dev.device_id))) {
+      if (UI.allowed('remote.connect')) act.append(launcher('Connect', 'connect', dev.device_id, ''));
+      if (UI.allowed('remote.files')) act.append(launcher('Files', 'filetransfer', dev.device_id, 'alt'));
+    }
+    body.append(el('tr', {}, selectCell(dev), st, name, el('td', { textContent: health(dev.heartbeat) }), groupCell(dev), passwordCell(dev), act));
+  }
+  if (!list.length) body.append(el('tr', {}, el('td', { colSpan: 7, className: 'note', textContent: 'No devices' })));
+  $('#count').textContent = list.length + ' devices' + (total > devices.length ? ' (first ' + devices.length + ' of ' + total + ')' : '');
+  syncSelection();
+}
+
+async function load(force) {
+  if (!force && document.activeElement && document.activeElement.tagName === 'SELECT') return;
   try {
     const [d, g] = await Promise.all([
-      api('getDevices', { search: $('#q').value.trim(), status: $('#status').value, per_page: 200 }),
+      api('getDevices', { search: $('#q').value.trim(), status: $('#status').value, per_page: 500 }),
       api('listGroups')
     ]);
     if (!d.success) return msg('Could not load devices: ' + (d.error || d.code), true);
     groups = g.groups || [];
-    const body = $('#rows');
-    body.replaceChildren();
-    for (const dev of d.devices || []) {
-      const label = dev.in_session ? 'In session' : (dev.online ? 'Online' : 'Offline');
-      const st = el('td', {}, el('span', { className: 'dot' + (dev.online ? ' on' : '') }), label);
-      const name = el('td', {}, el('div', { textContent: dev.name || dev.computer_name || dev.device_id }),
-        el('div', { className: 'note', textContent: dev.device_id + (dev.os ? ' | ' + dev.os : '') }));
-      const act = el('td');
-      if (SAFE_ID.test(String(dev.device_id))) {
-        if (UI.allowed('remote.connect')) act.append(launcher('Connect', 'connect', dev.device_id, ''));
-        if (UI.allowed('remote.files')) act.append(launcher('Files', 'filetransfer', dev.device_id, 'alt'));
-      }
-      body.append(el('tr', {}, st, name, el('td', { textContent: health(dev.heartbeat) }), groupCell(dev), passwordCell(dev), act));
-    }
-    if (!(d.devices || []).length) body.append(el('tr', {}, el('td', { colSpan: 6, className: 'note', textContent: 'No devices' })));
-    $('#count').textContent = (d.total || 0) + ' devices';
+    devices = d.devices || [];
+    total = d.total || 0;
+    for (const id of [...selected]) if (!devices.some((x) => x.device_id === id)) selected.delete(id);
+    fillGroupFilter();
+    render();
   } catch (e) {
     msg('Could not load devices: ' + e.message, true);
   }
 }
 
+async function bulkPassword() {
+  const ids = [...selected];
+  if (!ids.length) return;
+  const pw = prompt('New password for ' + ids.length + ' device' + (ids.length === 1 ? '' : 's') + ': 8 or more letters, digits and _ . ~ - only. Leave blank to generate one.');
+  if (pw === null) return;
+  if (!confirm('Change the password on ' + ids.length + ' device' + (ids.length === 1 ? '' : 's') + '?')) return;
+  let r;
+  try { r = await api('setPasswordMany', { device_ids: ids, password: pw || undefined, generate: !pw }); } catch (e) { return msg('Password change failed: ' + e.message, true); }
+  if (!r.success) return msg('Password change failed: ' + (r.error || r.code), true);
+  if (r.password) prompt('Generated password (sent to ' + r.sent + ' devices). Copy it now:', r.password);
+  const bad = (r.results || []).filter((x) => !x.ok);
+  if (bad.length) msg('Not sent to ' + bad.length + ': ' + bad.slice(0, 8).map((x) => x.device_id + ' (' + x.code + ')').join(', ') + (bad.length > 8 ? ', ...' : '') + '. Offline devices need the change repeated once they are back.', true);
+  const sentIds = (r.results || []).filter((x) => x.ok).map((x) => x.device_id);
+  selected.clear();
+  render();
+  if (!sentIds.length) return;
+  msg('Password sent to ' + sentIds.length + ' devices, waiting for them to confirm.');
+  await sleep(4000);
+  await load(true);
+  const okCount = devices.filter((d) => sentIds.includes(d.device_id) && d.password_status === 'ok').length;
+  msg(okCount + ' of ' + sentIds.length + ' devices confirmed the new password.' + (okCount < sentIds.length ? ' Devices that did not confirm may only allow one-time passwords.' : ''), okCount < sentIds.length);
+}
+
 (async () => {
   await UI.boot('devices', 'Devices');
   if (!UI.allowed('devices.invite')) $('#invite').hidden = true;
-  $('#refresh').onclick = load;
-  $('#q').oninput = load;
-  $('#status').onchange = load;
+  if (!UI.allowed('passwords.manage')) { $('#bulkpw').hidden = true; $('#selall').hidden = true; }
+  $('#refresh').onclick = () => load(true);
+  $('#q').oninput = () => load(true);
+  $('#status').onchange = () => load(true);
+  $('#gfilter').onchange = () => render();
+  $('#selall').onchange = () => {
+    const on = $('#selall').checked;
+    for (const d of visible()) { if (on) selected.add(d.device_id); else selected.delete(d.device_id); }
+    render();
+  };
+  $('#bulkpw').onclick = bulkPassword;
   $('#invite').onclick = async () => {
     const r = await api('createInvite', {});
     if (r.success) prompt('New invite code. Copy it:', r.invite_code);
@@ -154,7 +242,7 @@ async function load() {
     const info = await api('getServerInfo');
     if (info && info.success && !info.secrets_enabled) $('#note').textContent = 'Password storage is off: set SECRET_KEY on the server to store connection passwords.';
   } catch (e) { /* the device list reports auth problems */ }
-  load();
+  load(true);
   setInterval(load, 15000);
 })();
 </script>
