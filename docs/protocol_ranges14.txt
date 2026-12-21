@@ -1,0 +1,92 @@
+=== core_main.rs 660-750 ===
+                    click_setup,
+                    _is_elevate,
+                    _is_run_as_system,
+                );
+                return None;
+            }
+        }
+		if args[0] == "--connect" && args.len() >= 2 {
+			if let Some(scheme_end) = args[1].find("://") {
+				let normalized = format!(
+					"{}{}",
+					hbb_common::brand::text("hoptodesk://"),
+					&args[1][scheme_end + 3..]
+				);
+				args[1] = normalized;
+			}
+			let input = &args[1];
+
+			if *input != hbb_common::brand::text("hoptodesk:///") {
+
+				if input.starts_with(&*hbb_common::brand::text("hoptodesk://connect/")) {
+
+					let id_with_password = input.strip_prefix(&*hbb_common::brand::text("hoptodesk://connect/")).unwrap();
+					let mut new_args = args.clone();  // Create a new vector to modify
+
+					let mut parts = id_with_password.splitn(5, '/');
+					if let Some(id) = parts.next().map(str::to_owned) {
+						new_args[1] = id.to_string();
+					}
+					if let Some(password) = parts.next() {
+						new_args.push(crate::dashboard::percent_decode_path(password));
+						
+					}
+
+
+					if let Some(token) = parts.next() {
+						if !token.is_empty() && token.len() != 16 && token.len() != 32 {
+							crate::dashboard::set_pending_quick_connect_token(token);
+						}
+						if token == crate::session_network::LINK_MARKER {
+							new_args.push(crate::session_network::ARG.to_owned());
+							new_args.push(crate::session_network::EU.to_owned());
+						}
+					}
+					if let Some(tokenex) = parts.next() {
+						if !tokenex.is_empty() {
+							crate::client::save_last_token(&new_args[1], tokenex);
+						}
+					}
+					if let Some(name) = parts.next() {
+						let decoded = crate::dashboard::percent_decode_path(name);
+						let alias = decoded.trim();
+						if !alias.is_empty() {
+							crate::ui_interface::set_peer_option(new_args[1].clone(), "alias".to_owned(), alias.to_owned());
+						}
+					}					
+					
+					args = new_args;  // Assign the modified vector back to args
+				} else if input.starts_with(&*hbb_common::brand::text("hoptodesk://filetransfer/")) {
+                    log::info!("Staring file transfer...");
+					if let Some(id) = input.strip_prefix(&*hbb_common::brand::text("hoptodesk://filetransfer/")).map(str::to_owned) {
+						args[1] = id.to_string();
+						args[0] = "--file-transfer".to_string();
+					}
+				} else if input.starts_with(&*hbb_common::brand::text("hoptodesk://sync/")) {
+					log::info!("Staring sync...");
+					if let Some(id) = input.strip_prefix(&*hbb_common::brand::text("hoptodesk://sync/")).map(|s| s.trim_end_matches('/').to_owned()) {
+						if id.len() > 32 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+							std::process::exit(1);
+						}
+						args[1] = id.to_string();
+						if args[1].is_empty() {
+							hbb_common::config::Config::set_option("custom-api-url".to_owned(), "".to_owned());
+						} else {
+							hbb_common::config::Config::set_option("custom-api-url".to_owned(), format!("https://api.hoptodesk.com/?n={}", args[1]));
+						}
+						std::process::exit(0);
+					}
+				} else if let Some(rest) = input.strip_prefix(&*hbb_common::brand::text("hoptodesk://")) {
+					let candidate = rest.split('/').next().unwrap_or("");
+					if !candidate.is_empty() && candidate.chars().all(|c| c.is_ascii_digit()) {
+						args[1] = candidate.to_owned();
+					}
+				}
+			}
+		}
+		if args[0] == "--remove" {
+            if args.len() == 2 {
+                // sleep a while so that process of removed exe exit
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                std::fs::remove_file(&args[1]).ok();
