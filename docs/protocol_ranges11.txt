@@ -1,0 +1,402 @@
+=== command line flags ===
+client.rs:2266: if args.len() > 2 && args[1] == "--connect" {
+client.rs:3110: if args.len() > 2 && args[1] == "--connect" {
+common.rs:66: // Is server process, with "--server" args
+common.rs:67: static ref IS_SERVER: bool = std::env::args().nth(1) == Some("--server".to_owned());
+common.rs:71: static ref IS_CM: bool = std::env::args().nth(1) == Some("--cm".to_owned()) || std::env::args().nth(1) == Some("--cm-no-ui".to_owned());
+common.rs:72: static ref IS_SESSION_AGENT: bool = std::env::args().nth(1) == Some("--session-agent".to_owned());
+common.rs:189: // is server process, with "--server" args
+common.rs:683: if arg_strs == vec!["--install"] || arg_strs == &["--noinstall"] {
+common.rs:981: "--connect-timeout",
+common.rs:992: data.push("--proxy");
+common.rs:1146: crate::run_me(vec!["--connect".to_owned(), url])
+connections_file.rs:570: {"id":"--elevate","platform":"Windows"},
+core_main.rs:16: "--after-install",
+core_main.rs:17: "--before-uninstall",
+core_main.rs:18: "--bench-codec",
+core_main.rs:19: "--changeid",
+core_main.rs:20: "--check-hwcodec-config",
+core_main.rs:21: "--cm",
+core_main.rs:22: "--cm-no-ui",
+core_main.rs:23: "--connect",
+core_main.rs:24: "--enroll",
+core_main.rs:25: "--export-settings",
+core_main.rs:26: "--extract",
+core_main.rs:27: "--file-transfer",
+core_main.rs:28: "--get-id",
+core_main.rs:29: "--give-settings-back",
+core_main.rs:30: "--import-config",
+core_main.rs:31: "--import-settings",
+core_main.rs:32: "--install",
+core_main.rs:33: "--install-service",
+core_main.rs:34: "--invite",
+core_main.rs:35: "--login-window-watch",
+core_main.rs:36: "--mcp",
+core_main.rs:37: "--mcp-port",
+core_main.rs:38: "--password",
+core_main.rs:39: "--play",
+core_main.rs:40: "--port-forward",
+core_main.rs:41: "--portable-service",
+core_main.rs:42: "--qs",
+core_main.rs:43: "--rdp",
+core_main.rs:44: "--remoteupdate",
+core_main.rs:45: "--remove",
+core_main.rs:46: "--send-file",
+core_main.rs:47: "--server",
+core_main.rs:48: "--service",
+core_main.rs:49: "--session-agent",
+core_main.rs:50: "--session-agent-probe",
+core_main.rs:51: "--shared-mac",
+core_main.rs:52: "--silent-install",
+core_main.rs:53: "--silent-install-noshortcuts",
+core_main.rs:54: "--terminal",
+core_main.rs:55: "--ticket",
+core_main.rs:56: "--tray",
+core_main.rs:57: "--unenroll",
+core_main.rs:58: "--uninstall",
+core_main.rs:59: "--uninstall-htd-idd",
+core_main.rs:60: "--uninstall-send-menu",
+core_main.rs:61: "--uninstall-service",
+core_main.rs:62: "--update",
+core_main.rs:63: "--update-swap",
+core_main.rs:64: "--updatefromremote",
+core_main.rs:65: "--version",
+core_main.rs:66: "--view-camera",
+core_main.rs:67: "--whiteboard",
+core_main.rs:142: if raw_args.len() >= 2 && raw_args[1] == "--cups-print-job" {
+core_main.rs:157: if std::env::args().nth(1).as_deref() == Some("--import-config") {
+core_main.rs:167: if std::env::args().nth(1).as_deref() == Some("--send-file") {
+core_main.rs:178: if std::env::args().nth(1).as_deref() == Some("--give-settings-back") {
+core_main.rs:217: if current_arg == "--switch-uuid" || current_arg == "--switch_uuid" {
+core_main.rs:244: "--connect",
+core_main.rs:245: "--play",
+core_main.rs:246: "--file-transfer",
+core_main.rs:247: "--view-camera",
+core_main.rs:248: "--port-forward",
+core_main.rs:249: "--rdp",
+core_main.rs:250: "--select-for-print",
+core_main.rs:257: if current_arg == "--elevate" {
+core_main.rs:260: } else if current_arg == "--run-as-system" {
+core_main.rs:266: } else if current_arg == "--no-server" {
+core_main.rs:282: args.push("--install".to_owned());
+core_main.rs:283: flutter_args.push("--install".to_string());
+core_main.rs:308: args.push("--install".to_owned());
+core_main.rs:309: flutter_args.push("--install".to_string());
+core_main.rs:314: if args.contains(&"--noinstall".to_string()) {
+core_main.rs:320: if args.contains(&"--mcp".to_string())
+core_main.rs:321: || args.contains(&"--get-id".to_string())
+core_main.rs:322: || args.contains(&"--bench-codec".to_string())
+core_main.rs:323: || args.contains(&"--version".to_string())
+core_main.rs:324: || args.contains(&"--import-settings".to_string())
+core_main.rs:325: || args.contains(&"--export-settings".to_string())
+core_main.rs:326: || args.contains(&"--settings-file".to_string())
+core_main.rs:331: if args.len() > 0 && args[0] == "--version" {
+core_main.rs:351: args.insert(0, "--connect".to_owned());
+core_main.rs:354: const NO_LOG_DIR_ARGS: &[&str] = &["--check-hwcodec-config", "--get-id", "--version"];
+core_main.rs:377: if args.first().map_or(true, |arg| arg == "--tray") {
+core_main.rs:384: && args.first().map(String::as_str) != Some("--service")
+core_main.rs:413: || args[0] == "--qs"
+core_main.rs:434: if args[0] == "--uninstall" {
+core_main.rs:438: .position(|a| a == "--uninstall-code")
+core_main.rs:458: return Some(vec!["--uninstall".to_owned()]);
+core_main.rs:464: } else if args[0] == "--uninstall-htd-idd" {
+core_main.rs:469: } else if args[0] == "--uninstall-send-menu" {
+core_main.rs:474: } else if args[0] == "--after-install" {
+core_main.rs:479: } else if args[0] == "--before-uninstall" {
+core_main.rs:490: } else if args[0] == "--silent-install" || args[0] == "--silent-install-noshortcuts" {
+core_main.rs:491: let no_shortcuts = args[0] == "--silent-install-noshortcuts";
+core_main.rs:512: if arg == "--settings-file" && i + 1 >= args.len() {
+core_main.rs:515: } else if arg == "--settings-file" {
+core_main.rs:527: } else if arg == "--enrollment-token" && i + 1 < args.len() {
+core_main.rs:530: } else if arg == "--invite-code" && i + 1 < args.len() {
+core_main.rs:536: } else if arg == "--wait-for-enrollment" {
+core_main.rs:542: } else if arg == "--install-options" && i + 1 < args.len() {
+core_main.rs:545: } else if arg == "--install-path" && i + 1 < args.len() {
+core_main.rs:548: } else if arg == "--no-startup" || arg == "--nostartup" {
+core_main.rs:551: } else if arg == "--launch-after" {
+core_main.rs:554: } else if arg == "--proxy-url" && i + 1 < args.len() {
+core_main.rs:557: } else if arg == "--proxy-username" && i + 1 < args.len() {
+core_main.rs:560: } else if arg == "--proxy-password" && i + 1 < args.len() {
+core_main.rs:626: if args.iter().any(|a| a == "--enrollment-token" || a == "--invite-code") {
+core_main.rs:656: } else if args[0] == "--extract" {
+core_main.rs:658: } else if args[0] == "--portable-service" {
+core_main.rs:667: if args[0] == "--connect" && args.len() >= 2 {
+core_main.rs:722: args[0] = "--file-transfer".to_string();
+core_main.rs:746: if args[0] == "--remove" {
+core_main.rs:753: } else if args[0] == "--tray" {
+core_main.rs:763: let only_tray = !crate::check_process("--tray", true);
+core_main.rs:768: } else if args[0] == "--changeid" {
+core_main.rs:796: } else if args[0] == "--update-swap" {
+core_main.rs:808: } else if args[0] == "--remoteupdate" {
+core_main.rs:811: let mut remoteupdate_arg = vec![String::from("--remoteupdate")];
+core_main.rs:816: } else if cfg!(windows) && (args[0] == "--update" || args[0] == "--updatefromremote") {
+core_main.rs:875: } else if args[0] == "--install-service" {
+core_main.rs:879: } else if args[0] == "--uninstall-service" {
+core_main.rs:889: } else if args[0] == "--service" {
+core_main.rs:910: } else if args[0] == "--session-agent" {
+core_main.rs:914: } else if args[0] == "--session-agent-probe" {
+core_main.rs:919: } else if args[0] == "--server" {
+core_main.rs:963: vec!["--tray"],
+core_main.rs:982: } else if args[0] == "--password" {
+core_main.rs:1005: } else if args[0] == "--shared-mac" {
+core_main.rs:1017: } else if args[0] == "--enroll" || args[0] == "--unenroll" {
+core_main.rs:1019: let code = if args[0] == "--enroll" {
+core_main.rs:1033: } else if args[0] == "--import-settings" {
+core_main.rs:1051: } else if args[0] == "--export-settings" {
+core_main.rs:1063: } else if args[0] == "--mcp" {
+core_main.rs:1066: } else if args[0] == "--mcp-port" {
+core_main.rs:1072: } else if args[0] == "--get-id" {
+core_main.rs:1088: } else if args[0] == "--check-hwcodec-config" {
+core_main.rs:1100: } else if args[0] == "--bench-codec" {
+core_main.rs:1108: } else if args[0] == "--cm" {
+core_main.rs:1112: } else if args[0] == "--cm-no-ui" {
+core_main.rs:1119: } else if args[0] == "--whiteboard" {
+core_main.rs:1131: } else if args[0] == "--ticket" {
+core_main.rs:1226: assert!(!super::is_link_arg("--connect"));
+custom_update.rs:379: .args(["is-active", "--quiet", UPDATE_UNIT])
+custom_update.rs:470: .args(["--collect", "--quiet", "/bin/sh"])
+custom_update.rs:492: .args(["-q", "--quiet", "hoptodesk"])
+custom_update.rs:502: Installer::Rpm => Command::new("rpm").args(["-qp", "--queryformat", "%{VERSION}"]).arg(path).output(),
+dashboard.rs:46: pub const PREVIOUS_EXIT_ARG: &str = "--after-exit";
+device_link.rs:886: const ADMIN_COMMANDS: [&str; 5] = ["--password", "--import-settings", "--enroll", "--unenroll", "--shared-mac"];
+device_link.rs:1139: [flag, address] if flag == "--dashboard" => Some(address.as_str()),
+login_window_watch.rs:6: pub const ARG: &str = "--login-window-watch";
+mac_update.rs:14: pub const SWAP_ARG: &str = "--update-swap";
+mac_update.rs:28: "--connect",
+mac_update.rs:29: "--file-transfer",
+mac_update.rs:30: "--port-forward",
+mac_update.rs:31: "--view-camera",
+mac_update.rs:32: "--terminal",
+mac_update.rs:33: "--rdp",
+mac_update.rs:144: .args(["--verify", "--deep", "--strict", "-R"])
+mac_update.rs:635: .arg("--version")
+mac_update.rs:871: assert_eq!((p.pid, p.uid, first_arg(&p)), (930, 502, "--connect"));
+main.rs:91: &format!(r#""{}" "--connect" "%1""#, exe_path.to_str().expect("Failed to convert executable path to string")),
+main.rs:196: if args.iter().any(|a| a == "--get-id" || a == "--version") {
+mcp_server.rs:3148: let firewall = match run_command("/usr/libexec/ApplicationFirewall/socketfilterfw", &["--getglobalstate"], 10) {
+mcp_server.rs:3444: .arg("--silent-install")
+mcp_server.rs:3550: &["list-units", "--type=service", "--all", "--no-pager", "--no-legend", "--plain"],
+mcp_server.rs:3639: let mut journal_args = vec!["-n", count.as_str(), "-r", "--no-pager", "-o", "json"];
+mcp_server.rs:3641: journal_args.push("--user");
+service_signer.rs:65: .args(["--verify", "-R", &signer.requirement(), &pid])
+session_network.rs:9: pub const ARG: &str = "--session-network";
+settings_file.rs:182: let Some(i) = args.iter().position(|a| a == "--settings-file") else {
+shared_mac.rs:16: const HOST_ARG: &str = "--service";
+shared_mac.rs:17: const AGENT_ARG: &str = "--server";
+shared_mac.rs:18: pub const CAPTURE_ARG: &str = "--session-agent";
+shared_mac.rs:19: pub const COMMAND: &str = "--shared-mac";
+shared_mac.rs:48: const FROM_ARG: &str = "--from";
+shared_mac.rs:49: const KEEP_WINDOW_ARG: &str = "--keep-window";
+shared_mac.rs:126: matches!(command, "--enroll" | "--unenroll" | "--import-settings")
+shared_mac.rs:1354: .arg("--enroll")
+shared_mac.rs:1698: let asked = asked_in(&strings(&["--from", "/tmp/x", "--keep-window", "4242"])).unwrap();
+shared_mac.rs:1702: assert!(asked_in(&strings(&["--keep-window", "0"])).is_none());
+shared_mac.rs:1703: assert!(asked_in(&strings(&["--keep-window", "-5"])).is_none());
+shared_mac.rs:1704: assert!(asked_in(&strings(&["--from"])).is_none());
+shared_mac.rs:1705: assert!(asked_in(&strings(&["--from", "/a", "--from", "/b"])).is_none());
+shared_mac.rs:1707: assert!(asked_in(&strings(&["--other"])).is_none());
+shared_mac.rs:1964: assert!(needs("--enroll") && needs("--unenroll") && needs("--import-settings file"));
+shared_mac.rs:1967: assert!(!needs("--service") && !needs("--get-id"));
+site_switch.rs:13: pub const ARG_OFF: &str = "--site-off";
+site_switch.rs:14: pub const ARG_ON: &str = "--site-on";
+=== invite and dashboard url ===
+\src\client\io_loop.rs:2227: "invalid_invite" => ("custom-error", "The invite code is invalid or expired. Please try again later.", ""),
+\src\client\io_loop.rs:2229: "link_failed" => ("custom-error", "The remote accepted but enrollment failed. They may be offline or unable to reach the dashboard.", ""),
+\src\client\io_loop.rs:2232: "unsupported_platform" => ("custom-info", "This remote platform isn't supported for dashboard enrollment yet.", ""),
+\src\lang\ar.rs:769: ("Invite", "دعوة"),
+\src\lang\ar.rs:770: ("Invite A Device", "ادعو جهاز"),
+\src\lang\ar.rs:775: ("Device ID to invite", "معرف الجهاز المراد دعوته"),
+\src\lang\ar.rs:776: ("Accept invite to connect to this computer?", "قبول الدعوة للاتصال بهذا الكمبيوتر؟"),
+\src\lang\ar.rs:799: ("16-character invite code", "رمز دعوة مكون من 16 حرفاً"),
+\src\lang\ar.rs:812: ("Can not invite yourself.", "لا يمكنك دعوة نفسك."),
+\src\lang\ar.rs:835: ("Enter Invite Code", "أدخل رمز الدعوة"),
+\src\lang\ar.rs:836: ("Enter your invite code to link this device to a dashboard.", "أدخل رمز الدعوة لربط هذا الجهاز بلوحة التحكم."),
+\src\lang\ar.rs:844: ("Invalid invite code. Must be 16 characters (letters and numbers).", "رمز دعوة غير صالح. يجب أن يتكون من 16 حرفاً (أحرف وأرقام)."),
+\src\lang\ar.rs:898: ("The wake signal is sent by another online HopToDesk device on the same local network. You can trigger it from the Discovered tab in any HopToDesk client, or from the dashboard if enrolled.", "يتم إرسال إشارة الإيقاظ بواسطة جهاز HopToDesk آخر متصل على نفس الشبكة المحلية. يمكنك تفعيلها من علامة التبويب «المكتشفة» في أي عميل HopToDesk، أو من لوحة التحكم إذا كنت مسجلاً."),
+\src\lang\ar.rs:905: ("To change, enter a new invite code:", "للتغيير، أدخل رمز دعوة جديد:"),
+\src\lang\ar.rs:916: ("You can find this code in your dashboard invite link.", "يمكنك العثور على هذا الرمز في رابط دعوة لوحة التحكم."),
+\src\lang\ar.rs:949: ("Accept Dashboard Invite?", "قبول دعوة لوحة التحكم؟"),
+\src\lang\ar.rs:951: ("Requesting invite code...", "جارٍ طلب رمز الدعوة..."),
+\src\lang\ar.rs:952: ("The invite code is invalid or expired. Please try again later.", "رمز الدعوة غير صالح أو منتهي الصلاحية. يرجى المحاولة مرة أخرى لاحقًا."),
+\src\lang\ar.rs:953: ("The remote accepted but enrollment failed. They may be offline or unable to reach the dashboard.", "قبل المستخدم البعيد ولكن فشل التسجيل. قد يكون غير متصل أو غير قادر على الوصول إلى لوحة التحكم."),
+\src\lang\ar.rs:959: ("This remote platform isn't supported for dashboard enrollment yet.", "هذه المنصة البعيدة غير مدعومة بعد لتسجيل لوحة التحكم."),
+\src\lang\ar.rs:1257: ("invite_colleague_tip", "لدعوة زميل، أرسل إليه هذا الرابط. يفتحه في المتصفح، ويجب أن يقبله الشخص الموجود على الكمبيوتر البعيد."),
+\src\lang\ar.rs:1298: ("This code links another computer. Use the code made for this computer, or an invite code to add a new one.", "هذا الرمز يربط كمبيوترًا آخر. استخدم الرمز المخصص لهذا الكمبيوتر، أو رمز دعوة لإضافة كمبيوتر جديد."),
+\src\lang\ar.rs:1301: ("Invite not found", "لم يتم العثور على الدعوة"),
+\src\lang\ar.rs:1302: ("This invite has already been used", "تم استخدام هذه الدعوة من قبل"),
+\src\lang\ar.rs:1303: ("This invite has expired", "انتهت صلاحية هذه الدعوة"),
+\src\lang\ar.rs:1349: ("Use the code from Link again in this Mac's device menu, or an invite code for a new device.", "استخدم الرمز من \"Link again\" في قائمة جهاز هذا الـ Mac، أو رمز دعوة لجهاز جديد."),
+\src\lang\be.rs:769: ("Invite", "Запрасіць"),
+\src\lang\be.rs:770: ("Invite A Device", "Запрасіць прыладу"),
+\src\lang\be.rs:775: ("Device ID to invite", "ID прылады для запрашэння"),
+\src\lang\be.rs:776: ("Accept invite to connect to this computer?", "Прыняць запрашэнне на падлучэнне да гэтага кампутара?"),
+\src\lang\be.rs:799: ("16-character invite code", "16-сімвальны код запрашэння"),
+\src\lang\be.rs:812: ("Can not invite yourself.", "Нельга запрасіць самога сябе."),
+\src\lang\be.rs:835: ("Enter Invite Code", "Увядзіце код запрашэння"),
+\src\lang\be.rs:836: ("Enter your invite code to link this device to a dashboard.", "Увядзіце код запрашэння, каб звязаць гэту прыладу з панэллю кіравання."),
+\src\lang\be.rs:844: ("Invalid invite code. Must be 16 characters (letters and numbers).", "Няправільны код запрашэння. Павінен быць 16 сімвалаў (літары і лічбы)."),
+\src\lang\be.rs:898: ("The wake signal is sent by another online HopToDesk device on the same local network. You can trigger it from the Discovered tab in any HopToDesk client, or from the dashboard if enrolled.", "Сігнал абуджэння адпраўляецца іншай анлайн-прыладай HopToDesk у той жа лакальнай сетцы. Вы можаце актываваць яго з укладкі «Знойдзена» ў любым кліенце HopToDesk або з панэлі кіравання, калі вы зарэгістраваны."),
+\src\lang\be.rs:905: ("To change, enter a new invite code:", "Каб змяніць, увядзіце новы код запрашэння:"),
+\src\lang\be.rs:916: ("You can find this code in your dashboard invite link.", "Вы можаце знайсці гэты код у спасылцы запрашэння панэлі кіравання."),
+\src\lang\be.rs:949: ("Accept Dashboard Invite?", "Прыняць запрашэнне ў панэль?"),
+\src\lang\be.rs:951: ("Requesting invite code...", "Запыт кода запрашэння..."),
+\src\lang\be.rs:952: ("The invite code is invalid or expired. Please try again later.", "Код запрашэння несапраўдны або скончыўся. Калі ласка, паспрабуйце пазней."),
+\src\lang\be.rs:953: ("The remote accepted but enrollment failed. They may be offline or unable to reach the dashboard.", "Аддалены карыстальнік пагадзіўся, але рэгістрацыя не атрымалася. Магчыма, ён не ў сетцы або не можа дабрацца да панэлі."),
+\src\lang\be.rs:959: ("This remote platform isn't supported for dashboard enrollment yet.", "Гэтая аддаленая платформа пакуль не падтрымліваецца для рэгістрацыі ў панэлі."),
+\src\lang\be.rs:1257: ("invite_colleague_tip", "Каб запрасіць калегу, адпраўце яму гэту спасылку. Ён адкрые яе ў браўзеры, а чалавек ля аддаленага камп'ютара павінен яго прыняць."),
+\src\lang\be.rs:1298: ("This code links another computer. Use the code made for this computer, or an invite code to add a new one.", "Гэты код звязвае іншы камп'ютар. Выкарыстайце код, створаны для гэтага камп'ютара, або код запрашэння, каб дадаць новы."),
+\src\lang\be.rs:1301: ("Invite not found", "Запрашэнне не знойдзена"),
+\src\lang\be.rs:1302: ("This invite has already been used", "Гэта запрашэнне ўжо выкарыстана"),
+\src\lang\be.rs:1303: ("This invite has expired", "Тэрмін дзеяння гэтага запрашэння скончыўся"),
+\src\lang\be.rs:1349: ("Use the code from Link again in this Mac's device menu, or an invite code for a new device.", "Выкарыстайце код з пункта «Link again» у меню прылады гэтага Mac або код запрашэння для новай прылады."),
+\src\lang\bg.rs:769: ("Invite", "Покани"),
+\src\lang\bg.rs:770: ("Invite A Device", "Поканете устройство"),
+\src\lang\bg.rs:775: ("Device ID to invite", "ID на устройството за покана"),
+\src\lang\bg.rs:776: ("Accept invite to connect to this computer?", "Приемане на покана за свързване с този компютър?"),
+\src\lang\bg.rs:799: ("16-character invite code", "16-знаков код за покана"),
+\src\lang\bg.rs:812: ("Can not invite yourself.", "Не можете да поканите себе си."),
+\src\lang\bg.rs:835: ("Enter Invite Code", "Въведете код за покана"),
+\src\lang\bg.rs:836: ("Enter your invite code to link this device to a dashboard.", "Въведете кода за покана, за да свържете това устройство с контролен панел."),
+\src\lang\bg.rs:844: ("Invalid invite code. Must be 16 characters (letters and numbers).", "Невалиден код за покана. Трябва да е 16 знака (букви и цифри)."),
+\src\lang\bg.rs:898: ("The wake signal is sent by another online HopToDesk device on the same local network. You can trigger it from the Discovered tab in any HopToDesk client, or from the dashboard if enrolled.", "Сигналът за събуждане се изпраща от друго онлайн устройство HopToDesk в същата локална мрежа. Можете да го задействате от раздела „Открит“ във всеки клиент HopToDesk или от контролния панел, ако устройството е регистрирано."),
+\src\lang\bg.rs:905: ("To change, enter a new invite code:", "За промяна въведете нов код за покана:"),
+\src\lang\bg.rs:916: ("You can find this code in your dashboard invite link.", "Можете да намерите този код в линка за покана на контролния панел."),
+\src\lang\bg.rs:949: ("Accept Dashboard Invite?", "Приемане на покана за таблото?"),
+\src\lang\bg.rs:951: ("Requesting invite code...", "Заявяване на код за покана..."),
+\src\lang\bg.rs:952: ("The invite code is invalid or expired. Please try again later.", "Кодът за покана е невалиден или изтекъл. Моля, опитайте отново по-късно."),
+\src\lang\bg.rs:953: ("The remote accepted but enrollment failed. They may be offline or unable to reach the dashboard.", "Отдалеченият потребител прие, но регистрацията се провали. Възможно е да е офлайн или да не може да достигне до таблото."),
+\src\lang\bg.rs:959: ("This remote platform isn't supported for dashboard enrollment yet.", "Тази отдалечена платформа все още не се поддържа за регистрация в таблото."),
+\src\lang\bg.rs:1257: ("invite_colleague_tip", "За да поканите колега, изпратете му тази връзка. Той я отваря в браузър, а човекът на отдалечения компютър трябва да го приеме."),
+\src\lang\bg.rs:1298: ("This code links another computer. Use the code made for this computer, or an invite code to add a new one.", "Този код свързва друг компютър. Използвайте кода, създаден за този компютър, или код за покана, за да добавите нов."),
+\src\lang\bg.rs:1301: ("Invite not found", "Поканата не е намерена"),
+\src\lang\bg.rs:1302: ("This invite has already been used", "Тази покана вече е използвана"),
+\src\lang\bg.rs:1303: ("This invite has expired", "Тази покана е изтекла"),
+\src\lang\bg.rs:1349: ("Use the code from Link again in this Mac's device menu, or an invite code for a new device.", "Използвайте кода от «Link again» в менюто на устройството на този Mac или код за покана за ново устройство."),
+\src\lang\ca.rs:769: ("Invite", "Convidar"),
+\src\lang\ca.rs:770: ("Invite A Device", "Convida un dispositiu"),
+\src\lang\ca.rs:775: ("Device ID to invite", "ID del dispositiu per convidar"),
+\src\lang\ca.rs:776: ("Accept invite to connect to this computer?", "Accepteu la invitació per connectar a aquest ordinador?"),
+\src\lang\ca.rs:799: ("16-character invite code", "Codi d'invitació de 16 caràcters"),
+\src\lang\ca.rs:812: ("Can not invite yourself.", "No podeu convidar-vos a vós mateix."),
+\src\lang\ca.rs:835: ("Enter Invite Code", "Introduïu el codi d'invitació"),
+\src\lang\ca.rs:836: ("Enter your invite code to link this device to a dashboard.", "Introduïu el vostre codi d'invitació per vincular aquest dispositiu al tauler de control."),
+\src\lang\ca.rs:844: ("Invalid invite code. Must be 16 characters (letters and numbers).", "Codi d'invitació no vàlid. Ha de tenir 16 caràcters (lletres i números)."),
+\src\lang\ca.rs:898: ("The wake signal is sent by another online HopToDesk device on the same local network. You can trigger it from the Discovered tab in any HopToDesk client, or from the dashboard if enrolled.", "El senyal de despertar és enviat per un altre dispositiu HopToDesk en línia a la mateixa xarxa local. Podeu activar-lo des de la pestanya Descobert de qualsevol client HopToDesk, o des del tauler de control si esteu registrat."),
+\src\lang\ca.rs:905: ("To change, enter a new invite code:", "Per canviar, introduïu un nou codi d'invitació:"),
+\src\lang\ca.rs:916: ("You can find this code in your dashboard invite link.", "Podeu trobar aquest codi a l'enllaç d'invitació del vostre tauler de control."),
+\src\lang\ca.rs:949: ("Accept Dashboard Invite?", "Accepta la invitació al tauler?"),
+\src\lang\ca.rs:951: ("Requesting invite code...", "Sol·licitant codi d'invitació..."),
+\src\lang\ca.rs:952: ("The invite code is invalid or expired. Please try again later.", "El codi d'invitació no és vàlid o ha caducat. Torna-ho a provar més tard."),
+\src\lang\ca.rs:953: ("The remote accepted but enrollment failed. They may be offline or unable to reach the dashboard.", "L'usuari remot ha acceptat però el registre ha fallat. Pot estar desconnectat o no poder accedir al tauler."),
+\src\lang\ca.rs:959: ("This remote platform isn't supported for dashboard enrollment yet.", "Aquesta plataforma remota encara no és compatible amb el registre al tauler."),
+\src\lang\ca.rs:1257: ("invite_colleague_tip", "Per convidar un company, envieu-li aquest enllaç. L'obre en un navegador, i la persona de l'ordinador remot l'ha d'acceptar."),
+\src\lang\ca.rs:1298: ("This code links another computer. Use the code made for this computer, or an invite code to add a new one.", "Aquest codi vincula un altre ordinador. Feu servir el codi creat per a aquest ordinador, o un codi d'invitació per afegir-ne un de nou."),
+\src\lang\ca.rs:1301: ("Invite not found", "No s'ha trobat la invitació"),
+\src\lang\ca.rs:1302: ("This invite has already been used", "Aquesta invitació ja s'ha utilitzat"),
+\src\lang\ca.rs:1303: ("This invite has expired", "Aquesta invitació ha caducat"),
+\src\lang\ca.rs:1349: ("Use the code from Link again in this Mac's device menu, or an invite code for a new device.", "Feu servir el codi de «Link again» al menú del dispositiu d'aquest Mac, o un codi d'invitació per a un dispositiu nou."),
+\src\lang\cn.rs:776: ("Invite", "邀请"),
+\src\lang\cn.rs:777: ("Invite A Device", "邀请设备"),
+\src\lang\cn.rs:782: ("Device ID to invite", "邀请的设备ID"),
+\src\lang\cn.rs:783: ("Accept invite to connect to this computer?", "接受邀请连接到这台电脑？"),
+\src\lang\cn.rs:806: ("16-character invite code", "16位邀请码"),
+\src\lang\cn.rs:819: ("Can not invite yourself.", "不能邀请自己。"),
+\src\lang\cn.rs:842: ("Enter Invite Code", "输入邀请码"),
+\src\lang\cn.rs:843: ("Enter your invite code to link this device to a dashboard.", "输入邀请码将此设备链接到仪表板。"),
+\src\lang\cn.rs:851: ("Invalid invite code. Must be 16 characters (letters and numbers).", "邀请码无效。必须为16个字符（字母和数字）。"),
+\src\lang\cn.rs:905: ("The wake signal is sent by another online HopToDesk device on the same local network. You can trigger it from the Discovered tab in any HopToDesk client, or from the dashboard if enrolled.", "唤醒信号由同一局域网上的另一台在线HopToDesk设备发送。您可以从任何HopToDesk客户端的“已发现”选项卡触发，或在已注册的情况下从仪表板触发。"),
+\src\lang\cn.rs:912: ("To change, enter a new invite code:", "如需更改，请输入新的邀请码："),
+\src\lang\cn.rs:923: ("You can find this code in your dashboard invite link.", "您可以在仪表板邀请链接中找到此代码。"),
+\src\lang\cn.rs:956: ("Accept Dashboard Invite?", "接受仪表板邀请?"),
+\src\lang\cn.rs:958: ("Requesting invite code...", "正在请求邀请码..."),
+\src\lang\cn.rs:959: ("The invite code is invalid or expired. Please try again later.", "邀请码无效或已过期。请稍后再试。"),
+\src\lang\cn.rs:960: ("The remote accepted but enrollment failed. They may be offline or unable to reach the dashboard.", "远程用户已接受,但注册失败。他们可能离线或无法连接到仪表板。"),
+\src\lang\cn.rs:966: ("This remote platform isn't supported for dashboard enrollment yet.", "此远程平台暂不支持仪表板注册。"),
+\src\lang\cn.rs:1257: ("invite_colleague_tip", "要邀请同事，请把此链接发给对方。对方在浏览器中打开，远程电脑前的人必须接受。"),
+\src\lang\cn.rs:1298: ("This code links another computer. Use the code made for this computer, or an invite code to add a new one.", "此代码用于关联另一台计算机。请使用为此计算机生成的代码，或使用邀请码添加新计算机。"),
+\src\lang\cn.rs:1301: ("Invite not found", "未找到邀请"),
+\src\lang\cn.rs:1302: ("This invite has already been used", "此邀请已被使用"),
+\src\lang\cn.rs:1303: ("This invite has expired", "此邀请已过期"),
+\src\lang\cn.rs:1349: ("Use the code from Link again in this Mac's device menu, or an invite code for a new device.", "请使用此 Mac 设备菜单中“重新关联”的关联码，或新设备的邀请码。"),
+\src\lang\cs.rs:776: ("Invite", "Pozvat"),
+\src\lang\cs.rs:777: ("Invite A Device", "Pozvat zařízení"),
+\src\lang\cs.rs:782: ("Device ID to invite", "ID zařízení k pozvání"),
+\src\lang\cs.rs:783: ("Accept invite to connect to this computer?", "Přijmout pozvání k připojení k tomuto počítači?"),
+\src\lang\cs.rs:806: ("16-character invite code", "16znakový zvací kód"),
+\src\lang\cs.rs:819: ("Can not invite yourself.", "Nemůžete pozvat sami sebe."),
+\src\lang\cs.rs:842: ("Enter Invite Code", "Zadejte zvací kód"),
+\src\lang\cs.rs:843: ("Enter your invite code to link this device to a dashboard.", "Zadejte zvací kód pro propojení tohoto zařízení s panelem."),
+\src\lang\cs.rs:851: ("Invalid invite code. Must be 16 characters (letters and numbers).", "Neplatný zvací kód. Musí mít 16 znaků (písmena a čísla)."),
+\src\lang\cs.rs:905: ("The wake signal is sent by another online HopToDesk device on the same local network. You can trigger it from the Discovered tab in any HopToDesk client, or from the dashboard if enrolled.", "Signál probuzení je odeslán jiným online zařízením HopToDesk ve stejné lokální síti. Můžete jej spustit z karty Objeveno v libovolném klientu HopToDesk nebo z panelu, pokud je zařízení zaregistrováno."),
+\src\lang\cs.rs:912: ("To change, enter a new invite code:", "Pro změnu zadejte nový zvací kód:"),
+\src\lang\cs.rs:923: ("You can find this code in your dashboard invite link.", "Tento kód najdete v odkazu pozvánky vašeho panelu."),
+\src\lang\cs.rs:956: ("Accept Dashboard Invite?", "Přijmout pozvánku na panel?"),
+\src\lang\cs.rs:958: ("Requesting invite code...", "Vyžádání zvacího kódu..."),
+\src\lang\cs.rs:959: ("The invite code is invalid or expired. Please try again later.", "Kód pozvánky je neplatný nebo vypršel. Zkuste to prosím znovu později."),
+\src\lang\cs.rs:960: ("The remote accepted but enrollment failed. They may be offline or unable to reach the dashboard.", "Vzdálený uživatel souhlasil, ale registrace selhala. Možná je offline nebo nemá přístup k panelu."),
+\src\lang\cs.rs:966: ("This remote platform isn't supported for dashboard enrollment yet.", "Tato vzdálená platforma zatím není podporována pro registraci na panel."),
+\src\lang\cs.rs:1257: ("invite_colleague_tip", "Chcete-li pozvat kolegu, pošlete mu tento odkaz. Otevře ho v prohlížeči a osoba u vzdáleného počítače ho musí přijmout."),
+\src\lang\cs.rs:1298: ("This code links another computer. Use the code made for this computer, or an invite code to add a new one.", "Tento kód propojuje jiný počítač. Použijte kód vytvořený pro tento počítač, nebo kód pozvánky pro přidání nového."),
+\src\lang\cs.rs:1301: ("Invite not found", "Pozvánka nebyla nalezena"),
+\src\lang\cs.rs:1302: ("This invite has already been used", "Tato pozvánka už byla použita"),
+\src\lang\cs.rs:1303: ("This invite has expired", "Platnost této pozvánky vypršela"),
+\src\lang\cs.rs:1349: ("Use the code from Link again in this Mac's device menu, or an invite code for a new device.", "Použijte kód z možnosti „Propojit znovu“ v nabídce zařízení tohoto Macu, nebo kód pozvánky pro nové zařízení."),
+\src\lang\da.rs:776: ("Invite", "Inviter"),
+\src\lang\da.rs:777: ("Invite A Device", "Inviter en enhed"),
+\src\lang\da.rs:782: ("Device ID to invite", "Enheds-ID til invitation"),
+\src\lang\da.rs:783: ("Accept invite to connect to this computer?", "Accepter invitation til at forbinde til denne computer?"),
+\src\lang\da.rs:806: ("16-character invite code", "16-tegns invitationskode"),
+\src\lang\da.rs:819: ("Can not invite yourself.", "Du kan ikke invitere dig selv."),
+\src\lang\da.rs:842: ("Enter Invite Code", "Indtast invitationskode"),
+\src\lang\da.rs:843: ("Enter your invite code to link this device to a dashboard.", "Indtast din invitationskode for at forbinde denne enhed til et kontrolpanel."),
+\src\lang\da.rs:851: ("Invalid invite code. Must be 16 characters (letters and numbers).", "Ugyldig invitationskode. Skal være 16 tegn (bogstaver og tal)."),
+\src\lang\da.rs:905: ("The wake signal is sent by another online HopToDesk device on the same local network. You can trigger it from the Discovered tab in any HopToDesk client, or from the dashboard if enrolled.", "Vækkesignalet sendes af en anden online HopToDesk-enhed på det samme lokale netværk. Du kan udløse det fra fanen Fundet i en HopToDesk-klient eller fra kontrolpanelet, hvis enheden er tilmeldt."),
+\src\lang\da.rs:912: ("To change, enter a new invite code:", "For at ændre, indtast en ny invitationskode:"),
+\src\lang\da.rs:923: ("You can find this code in your dashboard invite link.", "Du kan finde denne kode i dit invitationslink fra kontrolpanelet."),
+\src\lang\da.rs:956: ("Accept Dashboard Invite?", "Acceptér dashboard-invitation?"),
+\src\lang\da.rs:958: ("Requesting invite code...", "Anmoder om invitationskode..."),
+\src\lang\da.rs:959: ("The invite code is invalid or expired. Please try again later.", "Invitationskoden er ugyldig eller udløbet. Prøv igen senere."),
+\src\lang\da.rs:960: ("The remote accepted but enrollment failed. They may be offline or unable to reach the dashboard.", "Fjernbrugeren accepterede, men tilmeldingen mislykkedes. De er muligvis offline eller kan ikke nå dashboardet."),
+\src\lang\da.rs:966: ("This remote platform isn't supported for dashboard enrollment yet.", "Denne fjernplatform understøttes endnu ikke til dashboard-tilmelding."),
+\src\lang\da.rs:970: ("{} is inviting this computer to join their dashboard instead. The existing link will be removed.", "{} inviterer denne computer til at deltage i deres dashboard i stedet. Den eksisterende tilknytning vil blive fjernet."),
+\src\lang\da.rs:971: ("{} is inviting this computer to join their dashboard.", "{} inviterer denne computer til at deltage i deres dashboard."),
+\src\lang\da.rs:1119: ("{} is inviting this device to join their dashboard.", "{} inviterer denne enhed til at deltage i deres dashboard."),
+\src\lang\da.rs:1121: ("{} is inviting this device to join their dashboard instead. The existing link will be removed.", "{} inviterer denne enhed til at deltage i deres dashboard i stedet. Den eksisterende tilknytning vil blive fjernet."),
+\src\lang\da.rs:1257: ("invite_colleague_tip", "Send dette link til en kollega for at invitere vedkommende. Kollegaen åbner det i en browser, og personen ved fjerncomputeren skal godkende."),
+\src\lang\da.rs:1298: ("This code links another computer. Use the code made for this computer, or an invite code to add a new one.", "Denne kode tilknytter en anden computer. Brug koden, der er lavet til denne computer, eller en invitationskode for at tilføje en ny."),
+\src\lang\da.rs:1301: ("Invite not found", "Invitationen blev ikke fundet"),
+\src\lang\da.rs:1302: ("This invite has already been used", "Denne invitation er allerede brugt"),
+\src\lang\da.rs:1303: ("This invite has expired", "Denne invitation er udløbet"),
+\src\lang\da.rs:1349: ("Use the code from Link again in this Mac's device menu, or an invite code for a new device.", "Brug koden fra \"Link again\" i denne Macs enhedsmenu eller en invitationskode til en ny enhed."),
+\src\lang\de.rs:776: ("Invite", "Einladen"),
+\src\lang\de.rs:777: ("Invite A Device", "Kontakt einladen"),
+\src\lang\de.rs:782: ("Device ID to invite", "Einzuladende Geräte-ID"),
+\src\lang\de.rs:783: ("Accept invite to connect to this computer?", "Einladung zur Verbindung mit diesem Computer annehmen?"),
+\src\lang\de.rs:806: ("16-character invite code", "16-stelliger Einladungscode"),
+\src\lang\de.rs:819: ("Can not invite yourself.", "Sie können sich nicht selbst einladen."),
+\src\lang\de.rs:842: ("Enter Invite Code", "Einladungscode eingeben"),
+\src\lang\de.rs:843: ("Enter your invite code to link this device to a dashboard.", "Geben Sie Ihren Einladungscode ein, um dieses Gerät mit einem Dashboard zu verknüpfen."),
+\src\lang\de.rs:851: ("Invalid invite code. Must be 16 characters (letters and numbers).", "Ungültiger Einladungscode. Muss 16 Zeichen (Buchstaben und Zahlen) lang sein."),
+\src\lang\de.rs:905: ("The wake signal is sent by another online HopToDesk device on the same local network. You can trigger it from the Discovered tab in any HopToDesk client, or from the dashboard if enrolled.", "Das Wake-Signal wird von einem anderen Online-HopToDesk-Gerät im selben lokalen Netzwerk gesendet. Sie können es über den Tab „Im LAN erkannt“ eines HopToDesk-Clients oder über das Dashboard auslösen."),
+\src\lang\de.rs:912: ("To change, enter a new invite code:", "Zum Ändern geben Sie einen neuen Einladungscode ein:"),
+\src\lang\de.rs:923: ("You can find this code in your dashboard invite link.", "Sie finden diesen Code in Ihrem Dashboard-Einladungslink."),
+\src\lang\de.rs:956: ("Accept Dashboard Invite?", "Dashboard-Einladung annehmen?"),
+\src\lang\de.rs:958: ("Requesting invite code...", "Einladungscode wird angefordert..."),
+\src\lang\de.rs:959: ("The invite code is invalid or expired. Please try again later.", "Der Einladungscode ist ungültig oder abgelaufen. Bitte versuchen Sie es später erneut."),
+\src\lang\de.rs:960: ("The remote accepted but enrollment failed. They may be offline or unable to reach the dashboard.", "Der Remote-Benutzer hat akzeptiert, aber die Registrierung schlug fehl. Möglicherweise ist er offline oder kann das Dashboard nicht erreichen."),
+\src\lang\de.rs:966: ("This remote platform isn't supported for dashboard enrollment yet.", "Diese Remote-Plattform wird für die Dashboard-Registrierung noch nicht unterstützt."),
+\src\lang\de.rs:1265: ("invite_colleague_tip", "Um einen Kollegen einzuladen, senden Sie ihm diesen Link. Er öffnet ihn im Browser, und die Person am entfernten Computer muss ihn annehmen."),
+\src\lang\de.rs:1306: ("This code links another computer. Use the code made for this computer, or an invite code to add a new one.", "Dieser Code verknüpft einen anderen Computer. Verwenden Sie den Code für diesen Computer oder einen Einladungscode, um einen neuen hinzuzufügen."),
+\src\lang\de.rs:1309: ("Invite not found", "Einladung nicht gefunden"),
+\src\lang\de.rs:1310: ("This invite has already been used", "Diese Einladung wurde bereits verwendet"),
+\src\lang\de.rs:1311: ("This invite has expired", "Diese Einladung ist abgelaufen"),
+\src\lang\de.rs:1357: ("Use the code from Link again in this Mac's device menu, or an invite code for a new device.", "Verwenden Sie den Code aus „Erneut verknüpfen“ im Gerätemenü dieses Mac oder einen Einladungscode für ein neues Gerät."),
+\src\lang\el.rs:776: ("Invite", "Προσκαλέστε"),
+\src\lang\el.rs:777: ("Invite A Device", "Προσκαλέστε μια συσκευή"),
+\src\lang\el.rs:782: ("Device ID to invite", "ID συσκευής για πρόσκληση"),
+\src\lang\el.rs:783: ("Accept invite to connect to this computer?", "Αποδοχή πρόσκλησης για σύνδεση με αυτόν τον υπολογιστή;"),
+\src\lang\el.rs:806: ("16-character invite code", "16-ψήφιος κωδικός πρόσκλησης"),
+\src\lang\el.rs:819: ("Can not invite yourself.", "Δεν μπορείτε να προσκαλέσετε τον εαυτό σας."),
+\src\lang\el.rs:842: ("Enter Invite Code", "Εισαγωγή κωδικού πρόσκλησης"),
+\src\lang\el.rs:843: ("Enter your invite code to link this device to a dashboard.", "Εισαγάγετε τον κωδικό πρόσκλησης για να συνδέσετε αυτή τη συσκευή με τον πίνακα ελέγχου."),
+\src\lang\el.rs:851: ("Invalid invite code. Must be 16 characters (letters and numbers).", "Μη έγκυρος κωδικός πρόσκλησης. Πρέπει να είναι 16 χαρακτήρες (γράμματα και αριθμοί)."),
