@@ -1,0 +1,455 @@
+
+===== src\dashboard.rs 1320-1380 =====
+    }
+    let resp: serde_json::Value = client.post(&url).form(&params).send().await?.json().await?;
+    apply_region_from_response(&resp);
+    if resp["success"].as_bool() != Some(true) {
+        let reason = resp["error"].as_str().unwrap_or("");
+        if resp["code"].as_str() == Some("device_limit") {
+            hbb_common::bail!("{}: {}", DEVICE_LIMIT_ERROR_PREFIX, reason);
+        }
+        hbb_common::bail!("{}: {}", REGISTER_ERROR_PREFIX, reason);
+    }
+    store_device_key(&resp["device_key"]);
+    let dashboard_user_id = resp["dashboard_user_id"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    log::info!("Device registered with dashboard successfully (user_id={})", dashboard_user_id);
+
+    if let Some(account_name) = resp["account_name"].as_str() {
+        if !account_name.is_empty() {
+            Config::set_option("dashboard_account_name".to_owned(), account_name.to_owned());
+        }
+    }
+
+    // Apply deployment profile settings if provided
+    if let Some(settings) = resp.get("deployment_settings") {
+        if settings["enable_unattended_access"].as_bool() == Some(true) {
+            Config::set_option("unattended-access".to_owned(), "true".to_owned());
+            log::info!("Deployment profile: enabled unattended access");
+        }
+        if let Some(password) = settings["default_password"].as_str() {
+            if !password.is_empty() {
+                Config::set_permanent_password(password);
+                log::info!("Deployment profile: set default password");
+            }
+        }
+        if settings["enable_auto_record"].as_bool() == Some(true) {
+            Config::set_option("allow-auto-record-incoming".to_owned(), "Y".to_owned());
+            log::info!("Deployment profile: enabled automatic session recording");
+        }
+        if settings["enable_easy_access"].as_bool() == Some(true) {
+            Config::set_option("enable-easy-access".to_owned(), "Y".to_owned());
+            log::info!("Deployment profile: enabled Easy Access");
+        }
+        if let Some(code) = settings["tamper_code"].as_str() {
+            if !code.is_empty() && Config::get_option("tamper-code-hash").is_empty() {
+                let salt = Config::get_auto_password(16);
+                Config::set_option("tamper-code-hash".to_owned(), tamper_code_hash(&salt, code));
+                Config::set_option("tamper-code-salt".to_owned(), salt);
+                log::info!("Deployment profile: stored device uninstall code");
+            }
+        }
+    }
+
+    if let Some(network) = resp.get("network") {
+        if let Some((network_type, api_json)) = network_settings_from_event(network) {
+            if let Err(e) = apply_network_settings(&network_type, &api_json).await {
+                log::warn!("Failed to apply network settings from registration: {}", e);
+            }
+        }
+    }
+
+
+===== src\dashboard.rs 2420-2478 =====
+                    Some(Ok(WsMessage::Text(text))) => {
+                        if text == "2" {
+                            send_ws_message(&mut sender, WsMessage::Text("3".to_string())).await?;
+                            continue;
+                        }
+                        if text == "3" {
+                            continue;
+                        }
+                        if let Some((resp_event, resp_data)) = handle_incoming_message(&text, &mcp_tx)? {
+                            send_socketio_event(&mut sender, &resp_event, &resp_data).await?;
+                        }
+                        if REGISTER_WITH_NEW_KEY.swap(false, Ordering::Relaxed) {
+                            register_data["device_key"] = serde_json::json!(get_device_key());
+                            send_socketio_event(&mut sender, "register", &register_data).await?;
+                        }
+                    }
+                    Some(Ok(WsMessage::Close(_))) => {
+                        log::info!("Dashboard WebSocket closed by server");
+                        break;
+                    }
+                    Some(Err(e)) => {
+                        hbb_common::bail!("Dashboard WebSocket error: {}", e);
+                    }
+                    None => {
+                        log::info!("Dashboard WebSocket stream ended");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            _ = liveness_timer.tick() => {
+                if crate::site_switch::is_off() {
+                    report_site_off(&mut sender, &device_id).await;
+                    break;
+                }
+                if last_ws_data.elapsed() > Duration::from_secs(WS_READ_TIMEOUT_SECS) {
+                    log::warn!("Dashboard WebSocket: no data received for {}s, reconnecting", WS_READ_TIMEOUT_SECS);
+                    break;
+                }
+                if get_dashboard_user_id() != dashboard_user_id {
+                    log::info!("Dashboard link changed, closing WebSocket");
+                    break;
+                }
+            }
+            _ = heartbeat_timer.tick() => {
+                report_session_transition(&mut sender, &device_id, &mut was_in_session).await?;
+                report_local_activity(&mut sender, &device_id, &mut sent_local_activity).await?;
+                let current_in_session = IN_SESSION.load(Ordering::Relaxed);
+
+                let wol_now = !crate::ui_interface::get_option("wol-enabled").is_empty();
+                let (cpu_pct, mem_pct) = collect_device_metrics(&mut metrics_sys);
+                let (disk_pct, disk_free_mb, disks) = collect_disk_usage();
+                let (battery_pct, on_ac) = collect_power_state();
+                let (uptime_secs, boot_time) = collect_uptime_boot(&metrics_sys);
+                let reads_ready = REGISTER_ACKED.load(Ordering::Relaxed);
+                let temps = sensor_temperatures(reads_ready).await;
+                let custom_build_id = hbb_common::config::custom_build_id().parse::<u64>().ok();
+                let mut system = last_system.clone();
+                system["user"] = serde_json::json!(logged_in_user());
+
+===== src\dashboard.rs 2530-2640 =====
+                report_session_transition(&mut sender, &device_id, &mut was_in_session).await?;
+                send_socketio_event(&mut sender, "host_restarting", &serde_json::json!({ "device_id": device_id })).await?;
+            }
+            _ = LINK_CHANGED.notified() => {
+                if get_dashboard_user_id() != dashboard_user_id {
+                    log::info!("Dashboard link changed on this device, closing WebSocket");
+                    break;
+                }
+            }
+            _ = SITE_SWITCHED_OFF.notified() => {
+                if crate::site_switch::is_off() {
+                    report_site_off(&mut sender, &device_id).await;
+                    break;
+                }
+            }
+            _ = local_activity_changed() => {
+                report_local_activity(&mut sender, &device_id, &mut sent_local_activity).await?;
+            }
+            _ = crate::power::going_to_sleep() => {
+                say_goodbye(&mut sender).await;
+                break;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn say_goodbye<S>(sender: &mut S)
+where
+    S: futures::Sink<tokio_tungstenite::tungstenite::Message, Error = tokio_tungstenite::tungstenite::Error>
+        + Unpin,
+{
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+    let goodbye = tokio_tungstenite::tungstenite::Message::Close(Some(CloseFrame {
+        code: CloseCode::Away,
+        reason: "".into(),
+    }));
+    match tokio::time::timeout(GOODBYE_SEND_TIMEOUT, sender.send(goodbye)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => log::warn!("Dashboard: could not say goodbye: {}", e),
+        Err(_) => log::warn!("Dashboard: goodbye timed out"),
+    }
+}
+
+async fn report_site_off<S>(sender: &mut S, device_id: &str)
+where
+    S: futures::Sink<tokio_tungstenite::tungstenite::Message, Error = tokio_tungstenite::tungstenite::Error>
+        + Unpin,
+{
+    log::info!("Dashboard: remote support switched off at the device, closing WebSocket");
+    if let Err(e) = send_socketio_event(sender, "site_off", &serde_json::json!({ "device_id": device_id })).await {
+        log::warn!("Dashboard: could not report the switch: {}", e);
+    }
+}
+
+#[cfg(windows)]
+fn windows_cpu_pct() -> i64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetSystemTimes;
+    static PREV: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+    fn to_u64(t: FILETIME) -> u64 {
+        ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64
+    }
+    let mut idle = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    if unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.is_err() {
+        return 0;
+    }
+    let idle = to_u64(idle);
+    let total = to_u64(kernel) + to_u64(user);
+    let mut prev = PREV.lock().unwrap();
+    let pct = match *prev {
+        Some((prev_idle, prev_total)) if total > prev_total => {
+            let total_delta = total - prev_total;
+            let busy_delta = total_delta.saturating_sub(idle.saturating_sub(prev_idle));
+            ((busy_delta as f64 / total_delta as f64) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as i64
+        }
+        _ => 0,
+    };
+    *prev = Some((idle, total));
+    pct
+}
+
+const DASHBOARD_PASSWORD_MIN_CHARS: usize = 8;
+const DASHBOARD_PASSWORD_MAX_CHARS: usize = 128;
+
+fn apply_dashboard_password(data: &serde_json::Value) -> serde_json::Value {
+    let change_id = data["change_id"].clone();
+    let password = data["password"].as_str().unwrap_or_default();
+    let chars = password.chars().count();
+    if chars < DASHBOARD_PASSWORD_MIN_CHARS || chars > DASHBOARD_PASSWORD_MAX_CHARS {
+        return serde_json::json!({ "change_id": change_id, "ok": false, "error": "invalid_password" });
+    }
+    if !hbb_common::password_security::permanent_enabled() {
+        return serde_json::json!({ "change_id": change_id, "ok": false, "error": "one_time_only" });
+    }
+    #[cfg(target_os = "macos")]
+    if crate::shared_mac::is_host() {
+        if let Err(e) = crate::device_link::keep_password(password) {
+            log::error!("Dashboard: the administrator password was not stored: {}", e);
+            return serde_json::json!({ "change_id": change_id, "ok": false, "error": "not_kept" });
+        }
+    }
+    Config::set_permanent_password(password);
+    let ok = Config::get_permanent_password() == password;
+    log::info!("Dashboard: connection password change {}", if ok { "applied" } else { "not kept" });
+
+===== src\dashboard.rs 3560-3640 =====
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let state: Option<bool> = None;
+    if !REGISTER_ACKED.load(Ordering::Relaxed) || state.is_none() || state == *sent {
+        return Ok(());
+    }
+    let payload = serde_json::json!({ "device_id": device_id, "active": state });
+    send_socketio_event(sender, "local_activity", &payload).await?;
+    *sent = state;
+    Ok(())
+}
+
+async fn send_socketio_event<S>(
+    sender: &mut S,
+    event: &str,
+    data: &serde_json::Value,
+) -> ResultType<()>
+where
+    S: futures::Sink<tokio_tungstenite::tungstenite::Message, Error = tokio_tungstenite::tungstenite::Error>
+        + Unpin,
+{
+    let payload = format!("42/device,[{},{}]", serde_json::json!(event), data);
+    send_ws_message(sender, tokio_tungstenite::tungstenite::Message::Text(payload)).await
+}
+
+fn handle_incoming_message(
+    text: &str,
+    _mcp_tx: &tokio::sync::mpsc::UnboundedSender<(String, serde_json::Value)>,
+) -> ResultType<Option<(String, serde_json::Value)>> {
+    if let Some(json_str) = text.strip_prefix("42/device,") {
+        if let Ok(arr) = serde_json::from_str::<serde_json::Value>(json_str) {
+            if let Some(event) = arr.get(0).and_then(|v| v.as_str()) {
+                match event {
+                    "registered" => {
+                        REGISTER_ACKED.store(true, Ordering::Relaxed);
+                        #[cfg(windows)]
+                        if let Some(code) = *PREVIOUS_SERVER_EXIT.lock().unwrap() {
+                            log::info!("Reporting that the previous --server exited with code {:#x}", code);
+                            _mcp_tx.send(("app_restarted".to_string(), serde_json::json!({ "exit_code": code }))).ok();
+                        }
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        crate::local_activity::CHANGED.notify_one();
+                        if let Some(data) = arr.get(1) {
+                            #[cfg(any(target_os = "linux", target_os = "macos"))]
+                            crate::device_link::confirm_registration(data);
+                            if let Some(uid) = data["dashboard_user_id"].as_str() {
+                                if !uid.is_empty() && get_dashboard_user_id().is_empty() {
+                                    Config::set_option("dashboard_user_id".to_owned(), uid.to_string());
+                                    log::info!("Dashboard: stored dashboard_user_id from WS register ACK");
+                                }
+                            }
+                            if store_device_key(&data["device_key"]) {
+                                refresh_sentinel_key();
+                                REGISTER_WITH_NEW_KEY.store(true, Ordering::Relaxed);
+                            }
+                            if !data["account_access_only"].is_null() {
+                                let locked = data["account_access_only"].as_i64() == Some(1)
+                                    || data["account_access_only"].as_bool() == Some(true);
+                                apply_access_lock(locked);
+                            }
+                            if !data["easy_access"].is_null() {
+                                apply_easy_access(
+                                    data["easy_access"].as_i64() == Some(1)
+                                        || data["easy_access"].as_bool() == Some(true),
+                                );
+                            }
+                            if !data["device_policy"].is_null() {
+                                apply_device_policy(&data["device_policy"]);
+                            }
+                            if let Some(desk) = data.get("desk") {
+                                crate::desk::store(desk);
+                            }
+                            if let Some(name) = data["device_name"].as_str() {
+                                if !name.is_empty() {
+                                    Config::set_option("dashboard_device_name".to_owned(), name.to_string());
+                                    Config::set_option("pending-device-name".to_owned(), String::new());
+                                }
+                            }
+                            if !data["session_notes"].is_null() {
+                                let enabled = data["session_notes"].as_i64() == Some(1)
+                                    || data["session_notes"].as_bool() == Some(true);
+                                apply_session_notes(enabled);
+
+===== src\dashboard.rs 3660-3780 =====
+                    "app_restarted_ack" => {
+                        #[cfg(windows)]
+                        PREVIOUS_SERVER_EXIT.lock().unwrap().take();
+                    }
+                    "host_restarting_ack" => {
+                        if let Some(sent) = RESTART_NOTICE_SENT.lock().unwrap().take() {
+                            sent.send(()).ok();
+                        }
+                    }
+                    "error" => {
+                        if let Some(data) = arr.get(1) {
+                            if data["code"].as_str() == Some("unknown_account")
+                                && data["dashboard_region"].is_object()
+                            {
+                                apply_region_from_response(data);
+                                log::warn!("Dashboard: account lives in another region, reconnecting there");
+                                hbb_common::bail!("Dashboard region changed");
+                            }
+                            if let Some(code) = data["code"].as_str() {
+                                if DEVICE_KEY_ERROR_CODES.contains(&code) {
+                                    if !follows_service() {
+                                        forget_dashboard_link(code);
+                                    }
+                                    hbb_common::bail!("Device key rejected: {}", code);
+                                }
+                            }
+                        }
+                    }
+                    "unlinked" => {
+                        forget_dashboard_link("device has been permanently deleted");
+                        hbb_common::bail!("Device unlinked from dashboard");
+                    }
+                    "settings:access_lock" => {
+                        if let Some(data) = arr.get(1) {
+                            let locked = data["locked"].as_bool() == Some(true);
+                            apply_access_lock(locked);
+                        }
+                    }
+                    "settings:easy_access" => {
+                        if let Some(data) = arr.get(1) {
+                            apply_easy_access(data["enabled"].as_bool() == Some(true));
+                        }
+                    }
+                    "settings:password" => {
+                        if let Some(data) = arr.get(1) {
+                            return Ok(Some(("settings:password_result".to_string(), apply_dashboard_password(data))));
+                        }
+                    }
+                    "settings:desk" => {
+                        if let Some(data) = arr.get(1) {
+                            crate::desk::store(&data["desk"]);
+                        }
+                    }
+                    "settings:session_notes" => {
+                        if let Some(data) = arr.get(1) {
+                            apply_session_notes(data["enabled"].as_bool() == Some(true));
+                        }
+                    }
+                    "settings:device_name" => {
+                        if let Some(data) = arr.get(1) {
+                            if let Some(name) = data["name"].as_str() {
+                                Config::set_option("dashboard_device_name".to_owned(), name.to_string());
+                                Config::set_option("pending-device-name".to_owned(), String::new());
+                            }
+                        }
+                    }
+                    "settings:device_policy" => {
+                        if let Some(data) = arr.get(1) {
+                            apply_device_policy(data);
+                        }
+                    }
+                    "settings:network" => {
+                        if let Some(data) = arr.get(1) {
+                            if let Some(event) = network_settings_from_event(data) {
+                                queue_network_settings(event);
+                            }
+                        }
+                    }
+                    "ticket:reply" => {
+                        if let Some(data) = arr.get(1) {
+                            log::info!("Dashboard: ticket reply notification: {}", data);
+                            TICKET_REPLY_COUNTER.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    "ticket:status" => {
+                        if let Some(data) = arr.get(1) {
+                            log::info!("Dashboard: ticket status notification: {}", data);
+                            TICKET_STATUS_COUNTER.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    "wol:send" => {
+                        if let Some(data) = arr.get(1) {
+                            if let Some(target_mac) = data["target_mac"].as_str() {
+                                log::info!("Dashboard: WoL request for MAC {}", target_mac);
+                                #[cfg(not(target_os = "ios"))]
+                                {
+                                    if let Ok(mac_addr) = target_mac.parse() {
+                                        let interfaces = default_net::get_interfaces();
+                                        for iface in &interfaces {
+                                            for ipv4 in iface.ipv4.iter().filter(|a| crate::lan::can_send_wol_from(&a.addr)) {
+                                                log::info!("Sending WoL magic packet via {}", ipv4.addr);
+                                                allow_err!(wol::send_wol(mac_addr, None, Some(std::net::IpAddr::V4(ipv4.addr))));
+                                            }
+                                        }
+                                    } else {
+                                        log::error!("Dashboard: invalid MAC address for WoL: {}", target_mac);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "mcp:request" => {
+                        if let Some(data) = arr.get(1) {
+                            let request_id = data["request_id"].as_str().unwrap_or("").to_string();
+                            if follows_service() {
+                                log::info!("Dashboard: MCP request (id={}) left to the service process", request_id);
+                                return Ok(None);
+                            }
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            if tools_need_the_administrators_link() {
+                                #[cfg(any(target_os = "linux", target_os = "macos"))]
+2287: "{}?dashboard_user_id={}&EIO=4&transport=websocket",
+2330: hbb_common::bail!("Expected Engine.IO open packet, got: {}", open_text);
+2333: send_ws_message(&mut sender, WsMessage::Text("40/device,".to_string())).await?;
+2340: if !ack_text.starts_with("40/device") {
+2421: if text == "2" {
+2422: send_ws_message(&mut sender, WsMessage::Text("3".to_string())).await?;
+2425: if text == "3" {
+3079: use windows::Win32::System::IO::DeviceIoControl;
+3081: DeviceIoControl(
+3571: async fn send_socketio_event<S>(
+3580: let payload = format!("42/device,[{},{}]", serde_json::json!(event), data);
+3588: if let Some(json_str) = text.strip_prefix("42/device,") {
