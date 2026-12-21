@@ -1,0 +1,109 @@
+=== constants ===
+13: const DASHBOARD_API_URL: &str = "https://dashboard.hoptodesk.com/api";
+14: const DASHBOARD_WS_URL: &str = "wss://dashboard.hoptodesk.com/socket.io/";
+214: fn apply_dashboard_endpoint(key: &str, field: &serde_json::Value, scheme: &str, path: &str) {
+227: async fn refresh_dashboard_endpoints() {
+=== dashboard.rs 160-262 ===
+        if !code.is_empty() {
+            return code;
+        }
+    }
+    if let Ok(code) = std::fs::read_to_string(Config::shared_path("InviteCode.toml")) {
+        let code = code.trim().to_string();
+        if !code.is_empty() {
+            return code;
+        }
+    }
+    String::new()
+}
+
+pub fn get_dashboard_user_id() -> String {
+    Config::get_option("dashboard_user_id")
+}
+
+fn dashboard_ws_url() -> String {
+    let v = Config::get_option("dashboard-ws-url");
+    if v.is_empty() { DASHBOARD_WS_URL.to_string() } else { v }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn builtin_addresses() -> (String, String) {
+    (DASHBOARD_API_URL.to_owned(), DASHBOARD_WS_URL.to_owned())
+}
+
+pub(crate) fn dashboard_api_base() -> String {
+    let v = Config::get_option("dashboard-api-url");
+    if v.is_empty() { DASHBOARD_API_URL.to_string() } else { v }
+}
+
+pub fn dashboard_origin() -> String {
+    dashboard_api_base()
+        .trim_end_matches('/')
+        .trim_end_matches("/api")
+        .to_string()
+}
+
+pub fn portal_url(slug: &str) -> String {
+    if slug.is_empty() {
+        String::new()
+    } else {
+        format!("{}/portal/{}", web_base_url().trim_end_matches('/'), slug)
+    }
+}
+
+pub fn web_base_url() -> String {
+    dashboard_api_base()
+        .trim_end_matches('/')
+        .trim_end_matches("/api")
+        .to_string()
+}
+
+fn apply_dashboard_endpoint(key: &str, field: &serde_json::Value, scheme: &str, path: &str) {
+    if Config::get_option("dashboard-region-pinned") == "Y" {
+        return;
+    }
+    let desired = match (field["host"].as_str(), field["port"].as_str()) {
+        (Some(host), Some(port)) => format!("{}://{}:{}{}", scheme, host, port, path),
+        _ => String::new(),
+    };
+    if Config::get_option(key) != desired {
+        Config::set_option(key.to_owned(), desired);
+    }
+}
+
+async fn refresh_dashboard_endpoints() {
+    let map = match hbb_common::api::call_api().await {
+        Ok(m) => m,
+        Err(_) => return,
+    };
+    apply_dashboard_endpoint("dashboard-ws-url", &map["dashboardws"], "wss", "/socket.io/");
+    apply_dashboard_endpoint("dashboard-api-url", &map["dashboardapi"], "https", "/api");
+}
+
+fn apply_region_from_response(resp: &serde_json::Value) {
+    let region = &resp["dashboard_region"];
+    if let (Some(api), Some(ws)) = (region["api"].as_str(), region["ws"].as_str()) {
+        if api.starts_with("https://") && ws.starts_with("wss://") {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            crate::device_link::follow_region(api, ws);
+            Config::set_option("dashboard-api-url".to_owned(), api.to_owned());
+            Config::set_option("dashboard-ws-url".to_owned(), ws.to_owned());
+            Config::set_option("dashboard-region-pinned".to_owned(), "Y".to_owned());
+        }
+    }
+}
+
+pub async fn validate_invite(invite_code: &str) -> ResultType<(String, String, String, String)> {
+    refresh_dashboard_endpoints().await;
+    let client = crate::common::make_http_client();
+    let url = format!(
+        "{}?action=validateInvite&invite_code={}",
+        dashboard_api_base(), invite_code
+    );
+    let resp: serde_json::Value = client.get(&url).send().await?.json().await?;
+    if resp["success"].as_bool() != Some(true) {
+        hbb_common::bail!("{}: {}", INVITE_ERROR_PREFIX, invite_refusal(&resp));
+    }
+    apply_region_from_response(&resp);
+    let invite = &resp["invite"];
+    let enrollment_token = invite["enrollment_token"]
