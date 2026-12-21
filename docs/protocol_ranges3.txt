@@ -1,0 +1,397 @@
+===== fn apply_device_policy (line 901) =====
+fn apply_device_policy(data: &serde_json::Value) {
+    for (field, option) in POLICY_OPTIONS.iter() {
+        let denied = data[*field].as_bool() == Some(false);
+        let value = if denied { "N" } else { "" };
+        let key = policy_option_key(option);
+        if Config::get_option(&key) != value {
+            Config::set_option(key, value.to_owned());
+            log::info!(
+                "Dashboard: device policy {} {}",
+                option,
+                if denied { "blocked" } else { "released" }
+            );
+        }
+    }
+
+    apply_forced_option(
+        POLICY_FORCED_RECORDING,
+        data["recording"].as_bool() == Some(true),
+        "allow-auto-record-incoming",
+        "Y",
+    );
+
+    let countdown = if cfg!(any(target_os = "android", target_os = "ios")) {
+        0
+    } else {
+        data["approval_countdown"].as_u64().unwrap_or(0).min(MAX_APPROVAL_COUNTDOWN_SECS)
+    };
+    set_policy_option(
+        POLICY_APPROVAL_COUNTDOWN,
+        &if countdown > 0 { countdown.to_string() } else { String::new() },
+    );
+    apply_forced_option(
+        POLICY_REQUIRE_APPROVAL,
+        countdown == 0 && data["require_approval"].as_bool() == Some(true),
+        "approve-mode",
+        "click",
+    );
+    apply_forced_option(
+        POLICY_DIRECT_CONNECTIONS,
+        data["direct_connections"].as_bool() == Some(true),
+        OPTION_DIRECT_CONNECTIONS,
+        "Y",
+    );
+    apply_forced_option(
+        POLICY_REMOTE_PRINTING_ON,
+        policy_can_force_printing()
+            && data["remote_printing_on"].as_bool() == Some(true)
+            && data["remote_printing"].as_bool() != Some(false),
+        OPTION_REMOTE_PRINTING,
+        "Y",
+    );
+    for (field, option) in [
+        ("skip_approval_file_transfer", POLICY_SKIP_FILE_TRANSFER_APPROVAL),
+        ("skip_approval_terminal", POLICY_SKIP_TERMINAL_APPROVAL),
+    ] {
+        set_policy_option(option, if data[field].as_bool() == Some(true) { "Y" } else { "" });
+    }
+
+    set_policy_option(
+        POLICY_SETTINGS_ADMIN_ONLY,
+        if data["settings_admin_only"].as_bool() == Some(true) { "Y" } else { "" },
+    );
+    store_strictest_rights(&data["session_rights_strictest"]);
+    set_policy_option(
+        POLICY_KEEP_SCREEN_ON,
+        if data["keep_screen_on"].as_bool() == Some(true) { "Y" } else { "" },
+    );
+    #[cfg(target_os = "android")]
+    sync_keep_screen_on_lock();
+
+    apply_forced_option(
+        POLICY_LOCK_AFTER_SESSION,
+        data["lock_after_session"].as_bool() == Some(true),
+        OPTION_LOCK_AFTER_SESSION,
+        "Y",
+    );
+
+    let had_retention = !Config::get_option(POLICY_RECORDING_RETENTION).is_empty();
+    let retention = data["recording_retention_days"].as_u64().unwrap_or(0);
+    set_policy_option(
+        POLICY_RECORDING_RETENTION,
+        &if retention > 0 { retention.to_string() } else { String::new() },
+    );
+    if retention > 0 {
+        force_user_option("recording-retention-days", &retention.to_string(), had_retention);
+    } else if had_retention {
+        restore_user_option("recording-retention-days");
+    }
+
+    let had_timeout = !Config::get_option(POLICY_SESSION_TIMEOUT).is_empty();
+    let timeout = data["session_timeout"].as_u64().unwrap_or(0);
+    set_policy_option(
+        POLICY_SESSION_TIMEOUT,
+        &if timeout > 0 { timeout.to_string() } else { String::new() },
+    );
+    if timeout > 0 {
+        force_user_option("allow-auto-disconnect", "Y", had_timeout);
+===== fn network_settings_from_event (line 1665) =====
+fn network_settings_from_event(data: &serde_json::Value) -> Option<(String, serde_json::Value)> {
+    let network_type = data["network_type"].as_str().unwrap_or("").to_string();
+    if network_type.is_empty() {
+        return None;
+    }
+    Some((network_type, data["api_json"].clone()))
+}
+
+pub fn get_prefilled_enrollment_token() -> String {
+    std::fs::read_to_string(Config::shared_path("EnrollmentToken.toml"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
+}
+
+pub fn set_prefilled_enrollment_token(token: &str) {
+    let token = token.trim();
+    if token.is_empty() {
+        return;
+    }
+    let p = Config::shared_path("EnrollmentToken.toml");
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&p, token);
+}
+
+pub async fn link_device() -> ResultType<()> {
+    let invite_code = get_invite_code();
+    let prefilled_token = get_prefilled_enrollment_token();
+
+    if invite_code.is_empty() && prefilled_token.is_empty() {
+        hbb_common::bail!("No invite code or enrollment token set");
+    }
+
+    let (enrollment_token, dashboard_user_id) = if !prefilled_token.is_empty() {
+        log::info!("Using pre-supplied enrollment token");
+        (prefilled_token, String::new())
+    } else {
+        log::info!("Linking device with invite code: {}...", &invite_code[..invite_code.len().min(8)]);
+        let (t, u, _, name) = validate_invite(&invite_code).await?;
+        if !name.is_empty() {
+            Config::set_option("dashboard_account_name".to_owned(), name);
+        }
+        (t, u)
+    };
+    if !enrollment_token.is_empty() {
+        log::info!("Got enrollment token for secure registration");
+    }
+
+    let mut device_id = Config::get_id();
+    for _ in 0..15 {
+        if !device_id.is_empty() {
+            break;
+        }
+        hbb_common::sleep(1.0).await;
+        device_id = Config::get_id();
+    }
+    if device_id.is_empty() {
+        hbb_common::bail!("Device ID not available after waiting");
+    }
+
+    let device_name = crate::common::display_hostname();
+    let os_name = std::env::consts::OS;
+    let mac = get_mac_address();
+    let resolved_user_id = register_device(&enrollment_token, &invite_code, &device_id, &device_name, os_name, &mac).await?;
+
+    let final_user_id = if !resolved_user_id.is_empty() {
+        resolved_user_id
+    } else {
+        dashboard_user_id
+    };
+    if !final_user_id.is_empty() {
+        Config::set_option("dashboard_user_id".to_owned(), final_user_id.clone());
+        Config::set_option("dashboard_device_id".to_owned(), device_id.clone());
+        log::info!("Dashboard user ID stored: {}", final_user_id);
+        #[cfg(target_os = "android")]
+        queue_managed_device_name(true);
+    }
+
+    if !invite_code.is_empty() {
+        if let Err(e) = get_network_settings(&invite_code).await {
+            log::warn!("Failed to get network settings: {}", e);
+        }
+    }
+
+    write_enrollment_sentinel("");
+    Ok(())
+}
+
+fn enrollment_artifact_digest() -> String {
+    let artifact = {
+        let token = get_prefilled_enrollment_token();
+        if token.is_empty() {
+            get_invite_code()
+        } else {
+===== fn apply_network_settings (line 1556) =====
+pub async fn apply_network_settings(
+    network_type: &str,
+    api_json: &serde_json::Value,
+) -> ResultType<()> {
+    let custom = network_type == "custom";
+    if custom && !api_json.is_object() {
+        log::warn!("Ignoring custom network settings without an api_json object");
+        return Ok(());
+    }
+
+    let _guard = NETWORK_APPLY_LOCK.lock().await;
+    let changed = if custom {
+        write_managed_api_json(api_json)?
+    } else {
+        remove_managed_api_json()
+    };
+    if changed {
+        reload_network_config().await;
+    }
+    Ok(())
+}
+
+pub fn seed_builtin_network(network: &serde_json::Value) {
+    let api_json = &network["api_json"];
+    if network["network_type"].as_str() != Some("custom") || !api_json.is_object() {
+        return;
+    }
+    let Ok(content) = managed_api_json_content(api_json) else {
+        return;
+    };
+    let digest = format!("{:x}", Sha256::digest(content.as_bytes()));
+    let marker = Config::shared_path("BuiltinNetwork.toml");
+    let seeded = std::fs::read_to_string(&marker)
+        .map(|s| s.trim() == digest)
+        .unwrap_or(false);
+    if seeded && (is_linked() || !runs_without_service() || managed_network_present()) {
+        return;
+    }
+    if let Err(e) = write_managed_api_json(api_json) {
+        log::warn!("Failed to apply built-in network config: {}", e);
+        return;
+    }
+    log::info!("Applied built-in network config");
+    if let Some(parent) = marker.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    std::fs::write(&marker, digest).ok();
+}
+
+async fn release_account_network() {
+    let result = match crate::common::builtin_network() {
+        Some(api_json) => apply_network_settings("custom", &api_json).await,
+        None => apply_network_settings(&hbb_common::brand::text("hoptodesk"), &serde_json::Value::Null).await,
+    };
+    if let Err(e) = result {
+        log::warn!("Failed to release the account network: {}", e);
+    }
+}
+
+async fn release_network_when_unlinked() {
+    let other_process_linked =
+        cfg!(not(any(target_os = "android", target_os = "ios"))) && has_enrollment_sentinel();
+    if is_linked()
+        || !get_invite_code().is_empty()
+        || !get_prefilled_enrollment_token().is_empty()
+        || other_process_linked
+    {
+        return;
+    }
+    release_account_network().await;
+}
+
+#[tokio::main(flavor = "current_thread")]
+pub async fn release_network_if_unlinked() {
+    release_network_when_unlinked().await;
+}
+
+fn start_shared_network_watch() {
+    let current = read_shared_network_store();
+    *LAST_SHARED_NETWORK.lock().unwrap() = current.clone();
+    tokio::spawn(async move {
+        if let Some(on_disk) = current.and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok()) {
+            if hbb_common::api::call_api().await.ok().as_ref() != Some(&on_disk) {
+                let _guard = NETWORK_APPLY_LOCK.lock().await;
+                log::info!("Loaded network config differs from the shared store, reloading");
+                reload_network_config().await;
+            }
+        }
+        loop {
+            hbb_common::sleep(SHARED_NETWORK_WATCH_SECS).await;
+            let latest = read_shared_network_store();
+            let changed = {
+                let mut last = LAST_SHARED_NETWORK.lock().unwrap();
+                if *last == latest {
+                    false
+                } else {
+                    *last = latest;
+===== fn report_session_transition (line 3497) =====
+async fn report_session_transition<S>(
+    sender: &mut S,
+    device_id: &str,
+    was_in_session: &mut bool,
+) -> ResultType<()>
+where
+    S: futures::Sink<tokio_tungstenite::tungstenite::Message, Error = tokio_tungstenite::tungstenite::Error>
+        + Unpin,
+{
+    let current_in_session = IN_SESSION.load(Ordering::Relaxed);
+    if current_in_session == *was_in_session {
+        return Ok(());
+    }
+    let (stype, rip, issue, pname) = SESSION_META.lock().unwrap().clone();
+    let mut payload = serde_json::json!({
+        "device_id": device_id,
+        "session_type": if stype.is_empty() { "screen".to_string() } else { stype },
+        "remote_ip": rip,
+        "timestamp": chrono::Utc::now().timestamp() as u64
+    });
+    if current_in_session && !issue.is_empty() {
+        payload["issue"] = serde_json::json!(issue);
+    }
+    if current_in_session && !pname.is_empty() {
+        payload["peer_name"] = serde_json::json!(pname);
+    }
+    if !current_in_session {
+        let reason = std::mem::take(&mut *SESSION_END_REASON.lock().unwrap());
+        if !reason.is_empty() {
+            payload["reason"] = serde_json::json!(reason);
+        }
+    }
+    let event = if current_in_session {
+        "remote_session_start"
+    } else {
+        "remote_session_end"
+    };
+    send_socketio_event(sender, event, &payload).await?;
+    *was_in_session = current_in_session;
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn local_activity_changed() {
+    crate::local_activity::CHANGED.notified().await
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+async fn local_activity_changed() {
+    std::future::pending::<()>().await
+}
+
+async fn report_local_activity<S>(
+    sender: &mut S,
+    device_id: &str,
+    sent: &mut Option<bool>,
+) -> ResultType<()>
+where
+    S: futures::Sink<tokio_tungstenite::tungstenite::Message, Error = tokio_tungstenite::tungstenite::Error>
+        + Unpin,
+{
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let state = crate::local_activity::state();
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let state: Option<bool> = None;
+    if !REGISTER_ACKED.load(Ordering::Relaxed) || state.is_none() || state == *sent {
+        return Ok(());
+    }
+    let payload = serde_json::json!({ "device_id": device_id, "active": state });
+    send_socketio_event(sender, "local_activity", &payload).await?;
+    *sent = state;
+    Ok(())
+}
+
+async fn send_socketio_event<S>(
+    sender: &mut S,
+    event: &str,
+    data: &serde_json::Value,
+) -> ResultType<()>
+where
+    S: futures::Sink<tokio_tungstenite::tungstenite::Message, Error = tokio_tungstenite::tungstenite::Error>
+        + Unpin,
+{
+    let payload = format!("42/device,[{},{}]", serde_json::json!(event), data);
+    send_ws_message(sender, tokio_tungstenite::tungstenite::Message::Text(payload)).await
+}
+
+fn handle_incoming_message(
+    text: &str,
+    _mcp_tx: &tokio::sync::mpsc::UnboundedSender<(String, serde_json::Value)>,
+) -> ResultType<Option<(String, serde_json::Value)>> {
+    if let Some(json_str) = text.strip_prefix("42/device,") {
+        if let Ok(arr) = serde_json::from_str::<serde_json::Value>(json_str) {
+            if let Some(event) = arr.get(0).and_then(|v| v.as_str()) {
+                match event {
+                    "registered" => {
+                        REGISTER_ACKED.store(true, Ordering::Relaxed);
+src\dashboard.rs:18: pub const OPTION_SENSOR_READS: &str = "enable-sensor-reads";
+src\dashboard.rs:746: ("sensor_reads", OPTION_SENSOR_READS),
+src\dashboard.rs:755: pub const POLICY_SESSION_TIMEOUT: &str = "policy-session-timeout";
+src\dashboard.rs:2662: hbb_common::config::option2bool(OPTION_SENSOR_READS, &Config::get_option(OPTION_SENSOR_READS))
+src\dashboard.rs:2663: && Config::get_option(&policy_option_key(OPTION_SENSOR_READS)) != "N"

@@ -1,0 +1,75 @@
+src\dashboard.rs:801: let body = serde_json::json!({
+src\dashboard.rs:1056: let mut body = serde_json::json!({ "token": token, "device_id": device_id });
+src\dashboard.rs:1168: let answer = tokio::time::timeout(STRICTEST_RIGHTS_WAIT, device_call("deviceSessionRights", serde_json::json!({})))
+src\dashboard.rs:1188: let mut body = serde_json::json!({ "device_id": device_id, "dashboard_user_id": duid, "device_key": key });
+src\dashboard.rs:1205: let Some(value) = device_call("deskLinkToken", serde_json::json!({ "target": target })).await else {
+src\dashboard.rs:1219: let Some(value) = device_call("deskLinkVerify", serde_json::json!({ "token": token, "peer": peer })).await else {
+src\dashboard.rs:1232: device_call("deskLinkEnded", serde_json::json!({ "peer": peer, "seconds": seconds })).await;
+src\dashboard.rs:1423: api_map.insert("rendezvous".to_owned(), serde_json::json!({
+src\dashboard.rs:1430: api_map.insert("rendezvousssl".to_owned(), serde_json::json!({
+src\dashboard.rs:2362: let mut register_data = serde_json::json!({
+src\dashboard.rs:2483: let mut heartbeat = serde_json::json!({
+src\dashboard.rs:2510: let mut set_name = serde_json::json!({
+src\dashboard.rs:2531: send_socketio_event(&mut sender, "host_restarting", &serde_json::json!({ "device_id": device_id })).await?;
+src\dashboard.rs:2582: if let Err(e) = send_socketio_event(sender, "site_off", &serde_json::json!({ "device_id": device_id })).await {
+src\dashboard.rs:2626: return serde_json::json!({ "change_id": change_id, "ok": false, "error": "invalid_password" });
+src\dashboard.rs:2629: return serde_json::json!({ "change_id": change_id, "ok": false, "error": "one_time_only" });
+src\dashboard.rs:2635: return serde_json::json!({ "change_id": change_id, "ok": false, "error": "not_kept" });
+src\dashboard.rs:2642: serde_json::json!({ "change_id": change_id, "ok": true })
+src\dashboard.rs:2644: serde_json::json!({ "change_id": change_id, "ok": false, "error": "not_kept" })
+src\dashboard.rs:2649: let mut info = serde_json::json!({
+src\dashboard.rs:2743: serde_json::json!({ "cpu": round(cpu), "gpu": round(gpu), "disk": round(disk) })
+src\dashboard.rs:3400: disks.push(serde_json::json!({
+src\dashboard.rs:3445: send_socketio_event(sender, "session:note", &serde_json::json!({
+src\dashboard.rs:3487: send_socketio_event(sender, "tamper_attempt", &serde_json::json!({
+src\dashboard.rs:3511: let mut payload = serde_json::json!({
+src\dashboard.rs:3565: let payload = serde_json::json!({ "device_id": device_id, "active": state });
+src\dashboard.rs:3597: _mcp_tx.send(("app_restarted".to_string(), serde_json::json!({ "exit_code": code }))).ok();
+src\dashboard.rs:3645: serde_json::json!({}),
+src\dashboard.rs:3786: return Ok(Some(("mcp:response".to_string(), serde_json::json!({
+src\dashboard.rs:3799: return Ok(Some(("mcp:response".to_string(), serde_json::json!({
+src\dashboard.rs:3812: let _ = tx.send(("mcp:response".to_string(), serde_json::json!({
+src\dashboard.rs:3823: return Ok(Some(("mcp:response".to_string(), serde_json::json!({
+src\dashboard.rs:3835: let _ = tx.send(("mcp:response".to_string(), serde_json::json!({
+src\dashboard.rs:3987: Err(_) => (false, serde_json::json!({})),
+src\dashboard.rs:3991: let contact = if linked { fetch_support_contact().unwrap_or(serde_json::json!({})) } else { serde_json::json!({}) };
+src\dashboard.rs:3998: return Ok(serde_json::json!({}));
+src\dashboard.rs:4014: Ok(serde_json::json!({
+src\dashboard.rs:4307: serde_json::json!({
+src\dashboard.rs:4326: serde_json::json!({
+src\dashboard.rs:4421: let line = serde_json::json!({ "reason": reason }).to_string();
+src\dashboard.rs:4466: let line = serde_json::json!({ "note": trimmed, "billable": billable, "noted_at": noted_at_ms, "peer_id": peer_id })
+src\dashboard.rs:4486: let line = serde_json::json!({
+src\dashboard.rs:4671: let body = serde_json::json!({ "mint_secret": secret });
+src\dashboard_devices.rs:340: .json(&json!({
+src\dashboard_devices.rs:761: .json(&json!({ "device_id": id }))
+src\dashboard_devices.rs:834: Some(json!({
+src\dashboard_devices.rs:848: let context = api("getConnectContext", json!({})).await?;
+src\dashboard_devices.rs:851: json!({ "per_page": MAX_DEVICES, "sort_by": "name" }),
+src\dashboard_devices.rs:935: out.password = api("getDevicePassword", json!({ "device_id": id, "purpose": "connect" }))
+src\dashboard_devices.rs:942: match api("mintEasyAccessToken", json!({ "device_id": id })).await {
+src\dashboard_devices.rs:954: if let Ok(data) = api("getMySsoCode", json!({})).await {
+src\dashboard_devices.rs:962: let data = api("getDevices", json!({ "search": id, "per_page": 50 })).await?;
+src\dashboard_devices.rs:1015: json!({
+src\dashboard_devices.rs:1058: tokio::try_join!(api("getConnectContext", json!({})), device_details(id))?;
+src\dashboard_devices.rs:1175: json!({
+src\dashboard_devices.rs:1314: return json!({ "busy": true }).to_string();
+src\dashboard_devices.rs:1341: json!({ "id": id, "password": password, "token": token })
+src\dashboard_devices.rs:1345: json!({ "signed_out": true })
+src\dashboard_devices.rs:1349: json!({ "error": CONNECT_FAILED })
+src\dashboard_devices.rs:1353: json!({ "error": CONNECT_FAILED })
+src\dashboard_devices.rs:1473: let device = json!({ "easy_access": 1, "has_saved_password": 0, "sso_enabled": 0 });
+src\dashboard_devices.rs:1481: assert_eq!(wake_tip(200, &json!({ "success": true, "ok": true, "relays_used": 1 })), WOL_SENT);
+src\dashboard_devices.rs:1482: assert_eq!(wake_tip(200, &json!({ "success": true, "ok": true, "note": "already_online" })), WOL_ALREADY_ONLINE);
+src\dashboard_devices.rs:1483: assert_eq!(wake_tip(200, &json!({ "success": true, "ok": false, "reason": "no_lan_relay" })), WOL_NO_RELAY);
+src\dashboard_devices.rs:1484: assert_eq!(wake_tip(404, &json!({ "success": false, "code": "not_found" })), WOL_OWN_NETWORK);
+src\dashboard_devices.rs:1485: assert_eq!(wake_tip(400, &json!({ "success": false, "code": "no_mac" })), WOL_NO_MAC);
+src\dashboard_devices.rs:1486: assert_eq!(wake_tip(400, &json!({ "success": false, "code": "no_ip" })), WOL_NO_MAC);
+src\dashboard_devices.rs:1487: assert_eq!(wake_tip(403, &json!({ "success": false, "error": "This action is not available to this app" })), WOL_FAILED);
+src\dashboard_devices.rs:1489: assert_eq!(wake_tip(200, &json!({ "success": true })), WOL_FAILED);
+src\dashboard_devices.rs:1545: let windows = json!({ "os": "Windows 11", "client_version": "1.46.10" });
+src\dashboard_devices.rs:1546: let old_android = json!({ "os": "Android 14", "client_version": "1.46.69" });
+src\dashboard_devices.rs:1547: let new_android = json!({ "os": "android", "client_version": "1.46.70" });
+src\hardware.rs:926: assert_eq!(gpu("NVIDIA GeForce RTX 3060", 12288, 0), Some(json!({ "model": "NVIDIA GeForce RTX 3060", "memory_mb": 12288 })));
+src\hardware.rs:927: assert_eq!(gpu("Apple M2 Pro", 0, 19), Some(json!({ "model": "Apple M2 Pro", "cores": 19 })));
+src\hardware.rs:937: let report = json!({

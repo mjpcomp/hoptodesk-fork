@@ -1,0 +1,19 @@
+src\dashboard.rs:253: "{}?action=validateInvite&invite_code={}",
+src\dashboard.rs:292: let url = format!("{}?action=getShareInvite", dashboard_api_base());
+src\dashboard.rs:1069: let url = format!("{}?action=checkEasyAccess", dashboard_api_base());
+src\dashboard.rs:1100: let url = format!("{}?action=verifyEasyAccess", dashboard_api_base());
+src\dashboard.rs:1192: let url = format!("{}?action={}", dashboard_api_base(), action);
+src\dashboard.rs:1268: "{}?action=validateInvite&invite_code={}",
+src\dashboard.rs:1298: let url = format!("{}?action=registerDevice", dashboard_api_base());
+src\dashboard.rs:1393: "{}?action=getNetworkSettingsByInvite&invite_code={}{}",
+src\dashboard.rs:3955: let url = format!("{}?action=submitTicket", dashboard_api_base());
+src\dashboard.rs:4003: let url = format!("{}?action=getBranding", dashboard_api_base());
+src\dashboard.rs:4033: let url = format!("{}?action=getMyTickets", dashboard_api_base());
+src\dashboard.rs:4062: let url = format!("{}?action=getCustomerConversation", dashboard_api_base());
+src\dashboard.rs:4091: let url = format!("{}?action=getAttachments", dashboard_api_base());
+src\dashboard.rs:4121: let url = format!("{}?action=addCustomerReply", dashboard_api_base());
+src\dashboard.rs:4177: let url = format!("{}?action=customerUploadAttachment", dashboard_api_base());
+src\dashboard.rs:4228: &format!("{}?action=uploadSupportLogs", dashboard_api_base()),
+src\dashboard.rs:4670: let url = format!("{}?action=avatarMintToken", dashboard_api_base());
+src\dashboard_devices.rs:714: .post(format!("{}/api?action={}", base, encode_component(action)))
+src\dashboard_devices.rs:758: .post(format!("{}/api?action=wakeDevice", base))
