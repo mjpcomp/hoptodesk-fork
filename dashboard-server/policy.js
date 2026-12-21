@@ -288,8 +288,8 @@ module.exports = function install({ db, nsp, adminActions, parse, now }) {
     let pw = i.password ? String(i.password) : '';
     let generated = false;
     if (!pw || isTrue(i.generate)) { pw = genPassword(); generated = true; }
-    if (pw.length < 6 || !LINK_SAFE.test(pw)) {
-      return { success: false, error: 'password must be 6 to 64 characters: letters, digits and _ . ~ - only' };
+    if (pw.length < 8 || !LINK_SAFE.test(pw)) {
+      return { success: false, error: 'password must be 8 to 64 characters: letters, digits and _ . ~ - only' };
     }
     const save = i.save === undefined ? true : isTrue(i.save);
     if (save && !keyBuf()) return { success: false, error: 'SECRET_KEY is not set, so the password cannot be stored (send save=false to push without storing)' };
