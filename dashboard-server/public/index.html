@@ -1,0 +1,34 @@
+<!doctype html>
+<html><head><meta charset='utf-8'><title>Dashboard</title>
+<style>body{font:14px system-ui;margin:2rem}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #ddd;padding:6px;text-align:left}.on{color:#0a0}.off{color:#a00}input{padding:4px}</style></head>
+<body>
+<h2>HopToDesk dashboard</h2>
+<p><input id='tok' type='password' placeholder='Admin token'> <button onclick='save()'>Save</button>
+ <button onclick='invite()'>New invite code</button> <span id='msg'></span></p>
+<table><thead><tr><th>Name</th><th>ID</th><th>OS</th><th>Status</th><th>CPU</th><th>Mem</th><th>Last seen</th></tr></thead><tbody id='rows'></tbody></table>
+<script>
+const $ = (id) => document.getElementById(id);
+const token = () => localStorage.getItem('adm') || '';
+function save() { localStorage.setItem('adm', $('tok').value); load(); }
+async function api(action, body) {
+  const r = await fetch('/api?action=' + action, { method: 'POST', headers: { 'Authorization': 'Bearer ' + token(), 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+  return r.json();
+}
+async function invite() { const r = await api('createInvite'); $('msg').textContent = r.invite_code ? 'Invite: ' + r.invite_code : 'Failed'; }
+async function load() {
+  const r = await api('getDevices', { per_page: 500 });
+  const tb = $('rows'); tb.innerHTML = '';
+  (r.devices || []).forEach((d) => {
+    const hb = d.heartbeat || {};
+    const tr = document.createElement('tr');
+    [d.name, d.device_id, d.os, d.online ? (d.in_session ? 'in session' : 'online') : 'offline', hb.cpu_pct != null ? hb.cpu_pct + '%' : '', hb.mem_pct != null ? hb.mem_pct + '%' : '', d.last_seen ? new Date(d.last_seen).toLocaleString() : ''].forEach((v, i) => {
+      const td = document.createElement('td'); td.textContent = v == null ? '' : v;
+      if (i === 3) td.className = d.online ? 'on' : 'off';
+      tr.appendChild(td);
+    });
+    tb.appendChild(tr);
+  });
+}
+load(); setInterval(load, 15000);
+</script>
+</body></html>
