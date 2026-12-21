@@ -308,7 +308,7 @@ module.exports = function install({ db, nsp, adminActions, parse, now }) {
     const type = i.type === 'filetransfer' ? 'filetransfer' : 'connect';
     let url = 'hoptodesk://' + type + '/' + encodeURIComponent(id);
     let withPassword = false;
-    if (type === 'connect' || type === 'filetransfer') {
+    if (type === 'connect') {
       const pw = readPassword(id);
       if (pw && LINK_SAFE.test(pw)) { url += '/' + pw; withPassword = true; }
     }
