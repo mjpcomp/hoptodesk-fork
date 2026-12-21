@@ -1,0 +1,30 @@
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\client.rs:2266: if args.len() > 2 && args[1] == "--connect" {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\client.rs:3110: if args.len() > 2 && args[1] == "--connect" {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\common.rs:1146: crate::run_me(vec!["--connect".to_owned(), url])
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\core_main.rs:23: "--connect",
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\core_main.rs:27: "--file-transfer",
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\core_main.rs:38: "--password",
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\core_main.rs:40: "--port-forward",
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\core_main.rs:54: "--terminal",
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\core_main.rs:244: "--connect",
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\core_main.rs:246: "--file-transfer",
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\core_main.rs:248: "--port-forward",
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\core_main.rs:351: args.insert(0, "--connect".to_owned());
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\core_main.rs:667: if args[0] == "--connect" && args.len() >= 2 {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\core_main.rs:671: hbb_common::brand::text("hoptodesk://"),
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\core_main.rs:678: if *input != hbb_common::brand::text("hoptodesk:///") {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\core_main.rs:680: if input.starts_with(&*hbb_common::brand::text("hoptodesk://connect/")) {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\core_main.rs:682: let id_with_password = input.strip_prefix(&*hbb_common::brand::text("hoptodesk://connect/")).unwrap();
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\core_main.rs:718: } else if input.starts_with(&*hbb_common::brand::text("hoptodesk://filetransfer/")) {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\core_main.rs:720: if let Some(id) = input.strip_prefix(&*hbb_common::brand::text("hoptodesk://filetransfer/")).map(str::to_owned) {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\core_main.rs:722: args[0] = "--file-transfer".to_string();
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\core_main.rs:724: } else if input.starts_with(&*hbb_common::brand::text("hoptodesk://sync/")) {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\core_main.rs:726: if let Some(id) = input.strip_prefix(&*hbb_common::brand::text("hoptodesk://sync/")).map(|s| s.trim_end_matches('/').to_owned()) {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\core_main.rs:738: } else if let Some(rest) = input.strip_prefix(&*hbb_common::brand::text("hoptodesk://")) {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\core_main.rs:982: } else if args[0] == "--password" {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\core_main.rs:1224: assert!(super::is_link_arg("hoptodesk://connect/100000001/secret"));
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\core_main.rs:1226: assert!(!super::is_link_arg("--connect"));
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard_devices.rs:50: const PHONE_LINK_PREFIX: &str = "hoptodesk://";
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard_devices.rs:1404: for id in ["", "12345", "192.168.1.5", "100000001@example", "100 000 001", "hoptodesk://connect/100000001", "1234567890123456789012"] {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard_devices.rs:1504: assert_eq!(app_callback("hoptodesk://"), "hoptodesk://oauth/callback");
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\device_link.rs:886: const ADMIN_COMMANDS: [&str; 5] = ["--password", "--import-settings", "--enroll", "--unenroll", "--shared-mac"];
