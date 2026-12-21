@@ -1565,14 +1565,16 @@ fn process_chr(en: &mut Enigo, chr: u32, down: bool) {
     if !crate::platform::linux::is_x11() && wayland_use_uinput() {
         if !is_hotkey_modifier_pressed(en) {
             if let Ok(c) = char::try_from(chr) {
-                if is_ascii_printable(c) {
-                    if down {
+                if !down {
+                    en.key_up(Key::Layout(c));
+                    return;
+                }
+                match crate::server::xkb_layout::uinput_strokes(c) {
+                    Some(strokes) if strokes.len() == 1 => {
                         en.key_down(Key::Layout(c)).ok();
-                    } else {
-                        en.key_up(Key::Layout(c));
                     }
-                } else if down {
-                    input_char_via_clipboard_server(en, c);
+                    Some(strokes) => type_layout_strokes(en, &strokes),
+                    None => input_char_via_clipboard_server(en, c),
                 }
             } else {
                 log::warn!(
@@ -1616,11 +1618,7 @@ fn process_unicode(en: &mut Enigo, chr: u32) {
     #[cfg(target_os = "linux")]
     if !crate::platform::linux::is_x11() && wayland_use_uinput() {
         if let Ok(c) = char::try_from(chr) {
-            if is_ascii_printable(c) {
-                en.key_sequence(&c.to_string());
-            } else {
-                input_char_via_clipboard_server(en, c);
-            }
+            input_wayland_text(en, &c.to_string());
         }
         return;
     }
@@ -1633,11 +1631,7 @@ fn process_unicode(en: &mut Enigo, chr: u32) {
 fn process_seq(en: &mut Enigo, sequence: &str) {
     #[cfg(target_os = "linux")]
     if !crate::platform::linux::is_x11() && wayland_use_uinput() {
-        if sequence.chars().all(is_ascii_printable) {
-            en.key_sequence(sequence);
-        } else {
-            input_text_via_clipboard_server(en, sequence);
-        }
+        input_wayland_text(en, sequence);
         return;
     }
 
@@ -1759,24 +1753,185 @@ pub(super) fn set_clipboard_for_paste_sync(text: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-const CLIPBOARD_RESTORE_DELAY_MS: u64 = 100;
+const TYPED_PASTE_QUIET: Duration = Duration::from_millis(500);
+#[cfg(target_os = "linux")]
+const TYPED_PASTE_SYNC_WAIT: Duration = Duration::from_secs(2);
+#[cfg(target_os = "linux")]
+const TYPED_PASTE_SETTLE: Duration = Duration::from_millis(120);
 
 #[cfg(target_os = "linux")]
-#[inline]
-pub(super) fn save_clipboard_text_for_restore() -> Option<String> {
-    crate::clipboard::get_clipboard_text_sync()
+struct TypedPaste {
+    previous: Option<String>,
+    injected: String,
+    last: Instant,
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn restore_clipboard_after_paste(previous: Option<String>, injected: &str) {
-    let Some(previous) = previous else {
-        return;
-    };
-    if previous == injected {
+struct TypedPasteState {
+    pending: Option<TypedPaste>,
+    restorer: bool,
+}
+
+#[cfg(target_os = "linux")]
+static TYPED_PASTE: std::sync::Mutex<TypedPasteState> = std::sync::Mutex::new(TypedPasteState {
+    pending: None,
+    restorer: false,
+});
+#[cfg(target_os = "linux")]
+static TYPED_PASTE_SETTLED: std::sync::Condvar = std::sync::Condvar::new();
+
+#[cfg(target_os = "linux")]
+fn clipboard_to_restore(pending: &TypedPaste, current: Option<&str>) -> Option<String> {
+    if current != Some(pending.injected.as_str()) {
+        return None;
+    }
+    pending
+        .previous
+        .clone()
+        .filter(|previous| *previous != pending.injected)
+}
+
+#[cfg(target_os = "linux")]
+fn clipboard_before_paste(earlier: Option<&TypedPaste>, current: Option<String>) -> Option<String> {
+    match earlier {
+        Some(earlier) if current.as_deref() == Some(earlier.injected.as_str()) => {
+            earlier.previous.clone()
+        }
+        _ => current,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn finish_typed_paste(state: &mut TypedPasteState) {
+    if let Some(pending) = state.pending.take() {
+        let current = crate::clipboard::get_clipboard_text_sync();
+        if let Some(previous) = clipboard_to_restore(&pending, current.as_deref()) {
+            set_clipboard_for_paste_sync(&previous);
+        }
+    }
+    TYPED_PASTE_SETTLED.notify_all();
+}
+
+#[cfg(target_os = "linux")]
+fn restore_after_typing_settles() {
+    loop {
+        let mut state = TYPED_PASTE.lock().unwrap();
+        let wait = state
+            .pending
+            .as_ref()
+            .map(|pending| TYPED_PASTE_QUIET.saturating_sub(pending.last.elapsed()))
+            .unwrap_or_default();
+        if wait.is_zero() {
+            finish_typed_paste(&mut state);
+            state.restorer = false;
+            return;
+        }
+        drop(state);
+        std::thread::sleep(wait);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn paste_text_guarded(text: &str, press_paste: impl FnOnce() -> bool) {
+    if text.is_empty() {
         return;
     }
-    std::thread::sleep(std::time::Duration::from_millis(CLIPBOARD_RESTORE_DELAY_MS));
-    set_clipboard_for_paste_sync(&previous);
+    let mut state = TYPED_PASTE.lock().unwrap();
+    let earlier = state.pending.take();
+    let previous =
+        clipboard_before_paste(earlier.as_ref(), crate::clipboard::get_clipboard_text_sync());
+    if !set_clipboard_for_paste_sync(text) {
+        state.pending = earlier;
+        return;
+    }
+    if !press_paste() {
+        log::error!("paste_text_guarded: the paste keys could not be sent");
+    }
+    state.pending = Some(TypedPaste {
+        previous,
+        injected: text.to_owned(),
+        last: Instant::now(),
+    });
+    if !state.restorer {
+        state.restorer = std::thread::Builder::new()
+            .name("typed-paste-restore".into())
+            .spawn(restore_after_typing_settles)
+            .is_ok();
+        if !state.restorer {
+            log::error!("paste_text_guarded: could not start the restore thread, restoring now");
+            finish_typed_paste(&mut state);
+        }
+    }
+    drop(state);
+    std::thread::sleep(TYPED_PASTE_SETTLE);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn after_typed_paste_settles<R>(write: impl FnOnce() -> R) -> R {
+    let state = TYPED_PASTE.lock().unwrap();
+    let (_state, _timeout) = TYPED_PASTE_SETTLED
+        .wait_timeout_while(state, TYPED_PASTE_SYNC_WAIT, |state| state.pending.is_some())
+        .unwrap();
+    write()
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq)]
+pub(super) enum TextPiece {
+    Keys(Vec<char>),
+    Paste(String),
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn plan_wayland_text(
+    text: &str,
+    strokes: impl Fn(char) -> Option<Vec<char>>,
+) -> Option<TextPiece> {
+    plan_typed_text(text, |c| {
+        if is_ascii_printable(c) {
+            Some(vec![c])
+        } else {
+            strokes(c)
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn plan_typed_text(
+    text: &str,
+    strokes: impl Fn(char) -> Option<Vec<char>>,
+) -> Option<TextPiece> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut keys = Vec::new();
+    for c in text.chars() {
+        match strokes(c) {
+            Some(stroke) => keys.extend(stroke),
+            None => return Some(TextPiece::Paste(text.to_owned())),
+        }
+    }
+    Some(TextPiece::Keys(keys))
+}
+
+#[cfg(target_os = "linux")]
+fn type_layout_strokes(en: &mut Enigo, strokes: &[char]) {
+    for stroke in strokes {
+        en.key_down(Key::Layout(*stroke)).ok();
+        en.key_up(Key::Layout(*stroke));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn input_wayland_text(en: &mut Enigo, text: &str) {
+    match plan_typed_text(text, crate::server::xkb_layout::uinput_strokes) {
+        Some(TextPiece::Keys(strokes)) if strokes.iter().copied().all(is_ascii_printable) => {
+            en.key_sequence(&strokes.iter().collect::<String>())
+        }
+        Some(TextPiece::Keys(strokes)) => type_layout_strokes(en, &strokes),
+        Some(TextPiece::Paste(text)) => input_text_via_clipboard_server(en, &text),
+        None => {}
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1793,30 +1948,18 @@ fn input_char_via_clipboard_server(en: &mut Enigo, chr: char) {
 
 #[cfg(target_os = "linux")]
 fn input_text_via_clipboard_server(en: &mut Enigo, text: &str) {
-    if text.is_empty() {
-        return;
-    }
-    let previous = save_clipboard_text_for_restore();
-    if !set_clipboard_for_paste_sync(text) {
-        return;
-    }
-
-    if en.key_down(Key::Shift).is_err() {
-        log::error!("input_text_via_clipboard_server: failed to press Shift, skipping paste");
-        restore_clipboard_after_paste(previous, text);
-        return;
-    }
-    if en.key_down(Key::Raw(XKB_KEY_INSERT)).is_err() {
-        log::error!("input_text_via_clipboard_server: failed to press Insert, releasing Shift");
+    paste_text_guarded(text, || {
+        if en.key_down(Key::Shift).is_err() {
+            return false;
+        }
+        if en.key_down(Key::Raw(XKB_KEY_INSERT)).is_err() {
+            en.key_up(Key::Shift);
+            return false;
+        }
+        en.key_up(Key::Raw(XKB_KEY_INSERT));
         en.key_up(Key::Shift);
-        restore_clipboard_after_paste(previous, text);
-        return;
-    }
-    en.key_up(Key::Raw(XKB_KEY_INSERT));
-    en.key_up(Key::Shift);
-
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    restore_clipboard_after_paste(previous, text);
+        true
+    });
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1968,11 +2111,7 @@ fn translate_keyboard_mode(evt: &KeyEvent) {
                     }
 
                     release_shift_for_char_input(&mut en);
-                    if seq.chars().all(is_ascii_printable) {
-                        en.key_sequence(seq);
-                    } else {
-                        input_text_via_clipboard_server(&mut en, seq);
-                    }
+                    input_wayland_text(&mut en, seq);
                     return;
                 }
             }
@@ -2514,3 +2653,97 @@ fn prelogin_mouse(evt: &MouseEvent) {
     }
 }
 
+
+#[cfg(all(test, target_os = "linux"))]
+mod typed_text_tests {
+    use super::*;
+
+    fn portuguese(c: char) -> Option<Vec<char>> {
+        match c {
+            'ç' => Some(vec!['ç']),
+            'ã' => Some(vec!['\u{303}', 'a']),
+            'é' => Some(vec!['\u{301}', 'e']),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn accented_words_are_typed_with_keys() {
+        assert_eq!(
+            plan_wayland_text("ação é", portuguese),
+            Some(TextPiece::Keys(vec!['a', 'ç', '\u{303}', 'a', 'o', ' ', '\u{301}', 'e']))
+        );
+    }
+
+    fn portuguese_keys(c: char) -> Option<Vec<char>> {
+        match c {
+            '~' => None,
+            c if c.is_ascii_graphic() || c == ' ' => Some(vec![c]),
+            c => portuguese(c),
+        }
+    }
+
+    #[test]
+    fn ascii_the_active_layout_lacks_is_pasted_not_mistyped() {
+        assert_eq!(
+            plan_typed_text("a~b", portuguese_keys),
+            Some(TextPiece::Paste("a~b".to_owned()))
+        );
+        assert_eq!(
+            plan_typed_text("@;ç", portuguese_keys),
+            Some(TextPiece::Keys(vec!['@', ';', 'ç']))
+        );
+    }
+
+    #[test]
+    fn text_the_layout_cannot_fully_type_is_pasted_whole_so_order_is_kept() {
+        assert_eq!(
+            plan_wayland_text("ok 😀 ação", portuguese),
+            Some(TextPiece::Paste("ok 😀 ação".to_owned()))
+        );
+        assert_eq!(plan_wayland_text("", portuguese), None);
+    }
+
+    #[test]
+    fn a_clipboard_changed_during_a_burst_is_the_one_restored() {
+        let earlier = pending(Some("user text"), "😀");
+        assert_eq!(
+            clipboard_before_paste(Some(&earlier), Some("😀".to_owned())),
+            Some("user text".to_owned())
+        );
+        assert_eq!(
+            clipboard_before_paste(Some(&earlier), Some("copied from the phone".to_owned())),
+            Some("copied from the phone".to_owned())
+        );
+        assert_eq!(
+            clipboard_before_paste(None, Some("user text".to_owned())),
+            Some("user text".to_owned())
+        );
+    }
+
+    fn pending(previous: Option<&str>, injected: &str) -> TypedPaste {
+        TypedPaste {
+            previous: previous.map(str::to_owned),
+            injected: injected.to_owned(),
+            last: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn the_saved_clipboard_comes_back_only_while_ours_is_still_there() {
+        let typed = pending(Some("user text"), "😀");
+        assert_eq!(clipboard_to_restore(&typed, Some("😀")), Some("user text".to_owned()));
+        assert_eq!(
+            clipboard_to_restore(&typed, Some("copied from the phone")),
+            None,
+            "a newer clipboard, from sync or the user, must not be overwritten"
+        );
+        assert_eq!(clipboard_to_restore(&typed, None), None);
+    }
+
+    #[test]
+    fn nothing_is_restored_when_there_was_nothing_or_the_same_text() {
+        assert_eq!(clipboard_to_restore(&pending(None, "😀"), Some("😀")), None);
+        assert_eq!(clipboard_to_restore(&pending(Some("😀"), "😀"), Some("😀")), None);
+    }
+}

@@ -1072,6 +1072,7 @@ pub fn start_os_service() {
     let running = Arc::new(AtomicBool::new(true));
     let r = running.clone();
     let (mut display, mut xauth): (String, String) = ("".to_owned(), "".to_owned());
+    let mut server_bus = String::new();
     let mut desktop = Desktop::default();
     let mut sid = "".to_owned();
     let mut uid = "".to_owned();
@@ -1147,7 +1148,9 @@ pub fn start_os_service() {
             // try kill subprocess "--server"
             stop_server(&mut server);
 
-            let is_display_changed = desktop.display != display || desktop.xauth != xauth;
+            let bus_went_away = session_bus_went_away(&server_bus, &desktop.dbus);
+            let is_display_changed =
+                desktop.display != display || desktop.xauth != xauth || bus_went_away;
             display = desktop.display.clone();
             xauth = desktop.xauth.clone();
 
@@ -1161,9 +1164,17 @@ pub fn start_os_service() {
                 &mut last_restart,
                 &mut user_server,
             ) {
+                if bus_went_away {
+                    log::info!(
+                        "Session bus {} is gone, restarting the server on {}",
+                        server_bus,
+                        desktop.dbus
+                    );
+                }
                 stop_subprocess();
                 force_stop_server();
                 start_server(Some(&desktop), &mut user_server);
+                server_bus = desktop.dbus.clone();
             }
         } else {
             force_stop_server();
@@ -1466,6 +1477,9 @@ where
     if uid == current_uid() {
         return Ok(Some(Command::new(cmd).args(arg).envs(envs).spawn()?));
     }
+    if !is_root() {
+        bail!("Only root can start a process for user {username}");
+    }
 
     let xdg = &format!("XDG_RUNTIME_DIR=/run/user/{uid}");
     if *SUDO_E_PRESERVES_ENV {
@@ -1619,6 +1633,13 @@ pub fn block_input(_v: bool) -> (bool, String) {
     (true, "".to_owned())
 }
 
+pub fn is_service_active() -> bool {
+    std::process::Command::new("systemctl")
+        .args(["is-active", "--quiet", crate::get_app_name_lower().as_str()])
+        .status()
+        .map_or(false, |status| status.success())
+}
+
 pub fn is_installed() -> bool {
     if let Ok(p) = std::env::current_exe() {
         p.to_str().unwrap_or_default().starts_with("/usr")
@@ -1657,6 +1678,87 @@ fn get_envs_of_newest<'a>(
     names: &[&'a str],
 ) -> std::collections::HashMap<&'a str, String> {
     get_envs_where(uid, process_pat, names, true, |_| true)
+}
+
+const SESSION_BUS_ENV: &str = "DBUS_SESSION_BUS_ADDRESS";
+
+fn unescape_bus_value(value: &str) -> Vec<u8> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = bytes
+            .get(i + 1..i + 3)
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match (bytes[i], escaped) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn bus_transport_is_live(transport: &str) -> bool {
+    let Some(params) = transport.strip_prefix("unix:") else {
+        return true;
+    };
+    for param in params.split(',') {
+        let Some((key, value)) = param.split_once('=') else {
+            continue;
+        };
+        let name = unescape_bus_value(value);
+        match key {
+            "path" => {
+                use std::os::unix::{ffi::OsStrExt, fs::FileTypeExt};
+                return std::fs::metadata(OsStr::from_bytes(&name))
+                    .map_or(false, |meta| meta.file_type().is_socket());
+            }
+            "abstract" => {
+                let Ok(table) = std::fs::read_to_string("/proc/net/unix") else {
+                    return true;
+                };
+                let wanted = format!("@{}", String::from_utf8_lossy(&name));
+                return table
+                    .lines()
+                    .any(|line| line.split_whitespace().last() == Some(wanted.as_str()));
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn session_bus_is_live(address: &str) -> bool {
+    address
+        .split(';')
+        .filter(|transport| !transport.is_empty())
+        .any(bus_transport_is_live)
+}
+
+fn user_bus_address(uid: &str) -> String {
+    if uid.parse::<u32>().is_err() {
+        return String::new();
+    }
+    let address = format!("unix:path=/run/user/{uid}/bus");
+    if session_bus_is_live(&address) {
+        address
+    } else {
+        String::new()
+    }
+}
+
+fn session_bus_went_away(running: &str, current: &str) -> bool {
+    !running.is_empty()
+        && !current.is_empty()
+        && running != current
+        && !session_bus_is_live(running)
 }
 
 fn get_envs_where<'a, F>(
@@ -1765,6 +1867,13 @@ where
             }
         }
 
+        if found
+            .get(SESSION_BUS_ENV)
+            .map_or(false, |bus| !bus.is_empty() && !session_bus_is_live(bus))
+        {
+            continue;
+        }
+
         if accept(found_count) {
             return found;
         }
@@ -1819,14 +1928,8 @@ fn get_env_from_pid(name: &str, pid: &str) -> String {
     }
 }
 
-#[link(name = "gtk-3")]
-extern "C" {
-    fn gtk_main_quit();
-}
-
 pub fn quit_gui() {
     wireui::engine::host::request_quit();
-    unsafe { gtk_main_quit() };
 }
 
 pub fn check_super_user_permission() -> ResultType<bool> {
@@ -2002,7 +2105,7 @@ mod desktop {
     const ENV_KEY_DISPLAY: &str = "DISPLAY";
     const ENV_KEY_XAUTHORITY: &str = "XAUTHORITY";
     const ENV_KEY_WAYLAND_DISPLAY: &str = "WAYLAND_DISPLAY";
-    const ENV_KEY_DBUS_SESSION_BUS_ADDRESS: &str = "DBUS_SESSION_BUS_ADDRESS";
+    const ENV_KEY_DBUS_SESSION_BUS_ADDRESS: &str = SESSION_BUS_ENV;
 
     fn is_session_env_complete(envs: &std::collections::HashMap<&str, String>) -> bool {
         let value = |key: &str| envs.get(key).map_or("", |v| v.as_str());
@@ -2059,6 +2162,12 @@ mod desktop {
             }
         }
 
+        fn use_user_bus_when_missing(&mut self) {
+            if self.dbus.is_empty() {
+                self.dbus = user_bus_address(&self.uid);
+            }
+        }
+
         #[inline]
         pub fn is_headless(&self) -> bool {
             self.sid.is_empty() || self.is_rustdesk_subprocess
@@ -2089,15 +2198,16 @@ mod desktop {
                 let has_wayland = !self.wl_display.is_empty();
                 let has_dbus = !self.dbus.is_empty();
                 if has_wayland && has_dbus {
-                    return;
+                    break;
                 }
                 sleep_millis(300);
             }
+            self.use_user_bus_when_missing();
         }
 
         fn get_display_xauth_xwayland(&mut self) {
             let tray = format!("{} +--tray", crate::get_app_name_lower());
-            for _ in 1..=10 {
+            'search: for _ in 1..=10 {
                 let display_proc = vec![
                     XDG_DESKTOP_PORTAL,
                     XWAYLAND,
@@ -2146,7 +2256,7 @@ mod desktop {
                         self.dbus = dbus;
                     }
                     if complete {
-                        return;
+                        break 'search;
                     }
                 }
                 if kept >= 2 {
@@ -2154,6 +2264,7 @@ mod desktop {
                 }
                 sleep_millis(300);
             }
+            self.use_user_bus_when_missing();
         }
 
         fn get_display_x11(&mut self) {
@@ -2458,6 +2569,102 @@ mod desktop {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        fn bus_dir(name: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!("hop-bus-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        #[test]
+        fn session_bus_needs_a_live_socket() {
+            let dir = bus_dir("live");
+            let socket = dir.join("bus");
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let address = format!("unix:path={}", socket.display());
+            assert!(session_bus_is_live(&address));
+            assert!(session_bus_is_live(&format!("unix:path={},guid=abc", socket.display())));
+            drop(listener);
+            std::fs::remove_file(&socket).unwrap();
+            assert!(!session_bus_is_live(&address));
+            std::fs::write(&socket, b"").unwrap();
+            assert!(!session_bus_is_live(&address));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn session_bus_reads_escaped_paths_and_lists() {
+            let dir = bus_dir("escaped");
+            let socket = dir.join("a b");
+            let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let escaped = format!("unix:path={}", socket.display()).replace(' ', "%20");
+            assert!(session_bus_is_live(&escaped));
+            let missing = format!("unix:path={}", dir.join("gone").display());
+            assert!(!session_bus_is_live(&missing));
+            assert!(session_bus_is_live(&format!("{missing};{escaped}")));
+            assert!(!session_bus_is_live(""));
+            assert!(!session_bus_is_live(";"));
+            assert!(session_bus_is_live("tcp:host=localhost,port=4000"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn server_restarts_only_when_its_bus_is_gone() {
+            let dir = bus_dir("restart");
+            let socket = dir.join("bus");
+            let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let live = format!("unix:path={}", socket.display());
+            let gone = format!("unix:path={}", dir.join("gone").display());
+            assert!(session_bus_went_away(&gone, &live));
+            assert!(!session_bus_went_away(&live, &gone));
+            assert!(!session_bus_went_away(&gone, &gone));
+            assert!(!session_bus_went_away(&gone, ""));
+            assert!(!session_bus_went_away("", &live));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        fn spawn_with_bus(marker: &str, bus: &str) -> std::process::Child {
+            let child = Command::new("sh")
+                .args(["-c", &format!("sleep 30; : {marker}")])
+                .env(SESSION_BUS_ENV, bus)
+                .env("HOP_BUS_TEST", marker)
+                .spawn()
+                .unwrap();
+            sleep_millis(100);
+            child
+        }
+
+        #[test]
+        fn process_scan_skips_a_dead_bus() {
+            let dir = bus_dir("scan");
+            let socket = dir.join("bus");
+            let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let live = format!("unix:path={}", socket.display());
+            let gone = format!("unix:path={}", dir.join("gone").display());
+            let uid = unsafe { hbb_common::libc::getuid() }.to_string();
+            let names = [SESSION_BUS_ENV, "HOP_BUS_TEST"];
+            for (marker, dead_first) in [("hopbusscan-older", true), ("hopbusscan-newer", false)] {
+                let order = if dead_first { [&gone, &live] } else { [&live, &gone] };
+                let mut children: Vec<_> =
+                    order.iter().map(|bus| spawn_with_bus(marker, bus)).collect();
+                let all = get_envs(&uid, marker, &names);
+                let newest = get_envs_of_newest(&uid, marker, &names);
+                for child in children.iter_mut() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                assert_eq!(all[SESSION_BUS_ENV], live, "{marker}");
+                assert_eq!(newest[SESSION_BUS_ENV], live, "{marker}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn user_bus_needs_a_numeric_uid() {
+            assert_eq!(user_bus_address("1000/../../tmp"), "");
+            assert_eq!(user_bus_address(""), "");
+        }
 
         #[test]
         fn test_desktop_env() {

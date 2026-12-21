@@ -46,6 +46,22 @@ const OUTGOING_QUEUE_FRAMES: usize = 4;
 const TASK_QUEUE_FRAMES: usize = 4;
 const TICK: Duration = Duration::from_secs(1);
 
+pub async fn dial_target(address: &str, dial_as: Option<u32>) -> std::io::Result<TcpStream> {
+    #[cfg(target_os = "macos")]
+    match dial_as {
+        Some(uid) => return crate::server::shared_tunnel::dial(uid, address).await,
+        None if crate::shared_mac::is_host() && crate::shared_mac::person_at_console().is_some() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "a person signed in after the tunnel opened",
+            ));
+        }
+        None => {}
+    }
+    let _ = dial_as;
+    TcpStream::connect(address).await
+}
+
 pub fn enabled() -> bool {
     Config::get_option(OPTION_TUNNEL_STREAMS) != "N"
 }
@@ -229,7 +245,7 @@ impl Limits {
 
 pub enum Role {
     Viewer,
-    Host { target: String, target_label: String },
+    Host { target: String, target_label: String, dial_as: Option<u32> },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -240,7 +256,7 @@ pub enum Event {
 
 enum Source {
     Accepted(TcpStream),
-    Target { address: String, label: String },
+    Target { address: String, label: String, dial_as: Option<u32> },
 }
 
 enum ToSocket {
@@ -570,9 +586,11 @@ impl Tunnel {
             Role::Host {
                 target,
                 target_label,
+                dial_as,
             } => Source::Target {
                 address: target.clone(),
                 label: target_label.clone(),
+                dial_as: *dial_as,
             },
             Role::Viewer => bail!("Tunnel protocol error: open from the host"),
         };
@@ -733,8 +751,8 @@ async fn run_stream(
 ) {
     let socket = match source {
         Source::Accepted(socket) => socket,
-        Source::Target { address, label } => {
-            match tokio::time::timeout(TARGET_CONNECT_TIMEOUT, TcpStream::connect(&address)).await {
+        Source::Target { address, label, dial_as } => {
+            match tokio::time::timeout(TARGET_CONNECT_TIMEOUT, dial_target(&address, dial_as)).await {
                 Ok(Ok(socket)) => {
                     if to_tunnel.send(FromTask::Opened(id)).await.is_err() {
                         return;
@@ -920,6 +938,7 @@ mod tests {
             let role = Role::Host {
                 target: target.to_string(),
                 target_label: target.to_string(),
+                dial_as: None,
             };
             let mut tunnel = Tunnel::new(role, host_limits);
             loop {
@@ -993,6 +1012,7 @@ mod tests {
         let role = Role::Host {
             target: "127.0.0.1:9".to_owned(),
             target_label: "127.0.0.1:9".to_owned(),
+            dial_as: None,
         };
         Tunnel::new(role, Limits::default())
     }

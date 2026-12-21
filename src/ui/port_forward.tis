@@ -195,15 +195,15 @@ class PortForward: Reactor.Component {
         var remote_host = $(#remote-host).value || "";
         var remote_port = ($(#remote-port).value || "").toInteger() || 0;
         if (port <= 0 && remote_port <= 0) {
-            handler.msgbox("custom-nocancel-nook-hasclose", "", translate("Please enter local and remote port numbers"), "");
+            handler.msgbox("custom-nocancel-nook-hasclose|error", "", translate("Please enter local and remote port numbers"), "");
             return;
         }
         if (port <= 0) {
-            handler.msgbox("custom-nocancel-nook-hasclose", "", translate("Please enter a local port number"), "");
+            handler.msgbox("custom-nocancel-nook-hasclose|error", "", translate("Please enter a local port number"), "");
             return;
         }
         if (remote_port <= 0) {
-            handler.msgbox("custom-nocancel-nook-hasclose", "", translate("Please enter a remote port number"), "");
+            handler.msgbox("custom-nocancel-nook-hasclose|error", "", translate("Please enter a remote port number"), "");
             return;
         }
         handler.add_port_forward(port, remote_host, remote_port);

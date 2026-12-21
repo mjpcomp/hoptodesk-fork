@@ -38,6 +38,176 @@ pub struct DmabufDesc {
     pub hdr_max_nits: u32,
 
     pub has_fd: bool,
+
+    #[serde(default)]
+    pub placement: Option<DrmPlacement>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+pub struct DrmPlacement {
+    pub canvas_w: u32,
+    pub canvas_h: u32,
+    pub origin: Option<(i32, i32)>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PlaneRect {
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+    crtc_x: i32,
+    crtc_y: i32,
+    crtc_w: u32,
+    crtc_h: u32,
+}
+
+impl PlaneRect {
+    fn from_props(props: &std::collections::HashMap<String, u64>) -> Option<Self> {
+        let get = |name: &str| props.get(name).copied();
+        Some(Self {
+            src_x: (get("SRC_X")? >> 16) as u32,
+            src_y: (get("SRC_Y")? >> 16) as u32,
+            src_w: (get("SRC_W")? >> 16) as u32,
+            src_h: (get("SRC_H")? >> 16) as u32,
+            crtc_x: get("CRTC_X")? as i64 as i32,
+            crtc_y: get("CRTC_Y")? as i64 as i32,
+            crtc_w: u32::try_from(get("CRTC_W")?).ok()?,
+            crtc_h: u32::try_from(get("CRTC_H")?).ok()?,
+        })
+    }
+
+    fn origin_of_unscaled(&self, width: u32, height: u32) -> Option<(i32, i32)> {
+        let whole_buffer = self.src_x == 0
+            && self.src_y == 0
+            && (self.src_w, self.src_h) == (width, height)
+            && (self.crtc_w, self.crtc_h) == (width, height);
+        whole_buffer.then_some((self.crtc_x, self.crtc_y))
+    }
+}
+
+struct PlaneCard(std::fs::File);
+
+impl AsFd for PlaneCard {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl drm::Device for PlaneCard {}
+impl drm::control::Device for PlaneCard {}
+
+const PLACEMENT_REFRESH: std::time::Duration = std::time::Duration::from_millis(500);
+
+struct PlacementProbe {
+    device: String,
+    crtc_id: u32,
+    advertised: Option<(u32, u32)>,
+    card: Option<Option<PlaneCard>>,
+    cached: Option<((u32, u32), std::time::Instant, Option<DrmPlacement>)>,
+    logged_planes: bool,
+}
+
+impl PlacementProbe {
+    fn new(device: &str, crtc_id: u32, advertised: Option<(u32, u32)>) -> Self {
+        Self {
+            device: device.to_owned(),
+            crtc_id,
+            advertised,
+            card: None,
+            cached: None,
+            logged_planes: false,
+        }
+    }
+
+    fn card(&mut self) -> Option<&PlaneCard> {
+        use drm::Device as _;
+        let device = &self.device;
+        self.card
+            .get_or_insert_with(|| {
+                let path = scrap::drm_reader::device_under_dev_dri(device)?;
+                let card = PlaneCard(std::fs::OpenOptions::new().read(true).write(true).open(path).ok()?);
+                let _ = card.release_master_lock();
+                let _ = card.set_client_capability(drm::ClientCapability::UniversalPlanes, true);
+                let _ = card.set_client_capability(drm::ClientCapability::Atomic, true);
+                Some(card)
+            })
+            .as_ref()
+    }
+
+    fn placement(&mut self, width: u32, height: u32, fb_id: u32) -> Option<DrmPlacement> {
+        if self.device.is_empty() || self.advertised.map_or(true, |size| size == (width, height)) {
+            return None;
+        }
+        if let Some((size, at, placement)) = self.cached {
+            if size == (width, height) && at.elapsed() < PLACEMENT_REFRESH {
+                return placement;
+            }
+        }
+        let placement = self.read_placement(width, height, fb_id);
+        self.cached = Some(((width, height), std::time::Instant::now(), placement));
+        placement
+    }
+
+    fn read_placement(&mut self, width: u32, height: u32, fb_id: u32) -> Option<DrmPlacement> {
+        use drm::control::Device as _;
+        let crtc_id = self.crtc_id;
+        let card = self.card()?;
+        let crtc_handle: drm::control::crtc::Handle = drm::control::from_u32(crtc_id)?;
+        let (mode_w, mode_h) = card.get_crtc(crtc_handle).ok()?.mode()?.size();
+        let canvas = (mode_w as u32, mode_h as u32);
+        if canvas == (width, height) {
+            return None;
+        }
+        let mut planes = Vec::new();
+        for handle in card.plane_handles().ok()? {
+            let Ok(info) = card.get_plane(handle) else {
+                continue;
+            };
+            if info.crtc() != Some(crtc_handle) {
+                continue;
+            }
+            let Ok(values) = card.get_properties(handle) else {
+                continue;
+            };
+            let Ok(described) = values.as_hashmap(card) else {
+                continue;
+            };
+            let props: std::collections::HashMap<String, u64> = described
+                .into_iter()
+                .filter_map(|(name, prop)| {
+                    values
+                        .iter()
+                        .find(|(id, _)| **id == prop.handle())
+                        .map(|(_, value)| (name, *value))
+                })
+                .collect();
+            let plane_fb = info.framebuffer().map_or(0, u32::from);
+            let primary = props.get("type") == Some(&(drm::control::PlaneType::Primary as u64));
+            planes.push((u32::from(handle), plane_fb, primary, PlaneRect::from_props(&props)));
+        }
+        let logged = std::mem::replace(&mut self.logged_planes, true);
+        if !logged {
+            log::info!(
+                "drm: crtc {crtc_id} scans out a {width}x{height} buffer (fb {fb_id}) for a {}x{} mode; planes on it: {:?}",
+                canvas.0,
+                canvas.1,
+                planes
+            );
+        }
+        let chosen = planes
+            .iter()
+            .find(|(_, plane_fb, ..)| *plane_fb == fb_id)
+            .or_else(|| planes.iter().find(|(_, _, primary, _)| *primary));
+        let origin = chosen
+            .and_then(|(.., rect)| rect.as_ref())
+            .and_then(|rect| rect.origin_of_unscaled(width, height));
+        Some(DrmPlacement {
+            canvas_w: canvas.0,
+            canvas_h: canvas.1,
+            origin,
+        })
+    }
 }
 
 pub(crate) fn drm_ipc_path() -> String {
@@ -82,6 +252,7 @@ enum DrmProducerMsg {
         width: u32,
         height: u32,
         data: Bytes,
+        placement: Option<DrmPlacement>,
     },
     Cursor {
         id: u64,
@@ -914,8 +1085,17 @@ async fn handle_drm_conn(stream: tokio::net::UnixStream) -> ResultType<()> {
                 width,
                 height,
                 data,
+                placement,
             }) => {
-                conn.send_msg(&Data::DrmFrame { width, height }, None).await?;
+                conn.send_msg(
+                    &Data::DrmFrame {
+                        width,
+                        height,
+                        placement,
+                    },
+                    None,
+                )
+                .await?;
                 conn.send_raw(data).await?;
                 credit -= 1;
             }
@@ -948,6 +1128,10 @@ fn drm_capture_worker(
         drm_wakeable_undriven(&displays, &_undriven);
         displays
     };
+    let advertised_sizes: Vec<(String, u32, (u32, u32))> = displays
+        .iter()
+        .map(|d| (d.device.clone(), d.crtc_id, (d.width, d.height)))
+        .collect();
     if frame_tx
         .blocking_send(DrmProducerMsg::Displays(displays))
         .is_err()
@@ -986,6 +1170,11 @@ fn drm_capture_worker(
     let conn_epoch = DRM_CONN_EPOCH.fetch_add(1, Ordering::Relaxed);
 
     let mut use_dmabuf = !need_cpu;
+    let advertised = advertised_sizes
+        .iter()
+        .find(|(device, crtc, _)| *crtc == target_crtc && *device == target_device)
+        .map(|(.., size)| *size);
+    let mut probe = PlacementProbe::new(&target_device, target_crtc, advertised);
 
     let mut last_cursor_id: u64 = 0;
     let mut stalled: u32 = 0;
@@ -1011,6 +1200,7 @@ fn drm_capture_worker(
                         hdr_eotf: d.hdr_eotf,
                         hdr_max_nits: d.hdr_max_nits,
                         has_fd: true,
+                        placement: probe.placement(d.width, d.height, d.fb_id),
                     },
                     fd: Some(fd),
                 }),
@@ -1018,11 +1208,16 @@ fn drm_capture_worker(
             })
         } else {
             Some(match reader.grab() {
-                Ok((buf, w, h)) => Ok(DrmProducerMsg::FrameCpu {
-                    width: w as u32,
-                    height: h as u32,
-                    data: Bytes::copy_from_slice(buf),
-                }),
+                Ok((buf, w, h)) => {
+                    let data = Bytes::copy_from_slice(buf);
+                    let fb_id = reader.last_fb_id();
+                    Ok(DrmProducerMsg::FrameCpu {
+                        width: w as u32,
+                        height: h as u32,
+                        data,
+                        placement: probe.placement(w as u32, h as u32, fb_id),
+                    })
+                }
                 Err(err) => Err(err),
             })
         };
@@ -1426,6 +1621,102 @@ mod drm_conn_tests {
     use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 
     #[test]
+    fn frames_from_an_older_service_decode_without_a_placement() {
+        let cpu: Data = serde_json::from_str(r#"{"t":"DrmFrame","c":{"width":1920,"height":1080}}"#)
+            .unwrap();
+        assert!(matches!(
+            cpu,
+            Data::DrmFrame {
+                width: 1920,
+                height: 1080,
+                placement: None
+            }
+        ));
+        let desc: DmabufDesc = serde_json::from_str(
+            r#"{"buffer_id":1,"width":1920,"height":1034,"format":0,"modifier":0,"fb_id":7,
+                "num_planes":1,"offsets":[0,0,0,0],"pitches":[7680,0,0,0],
+                "hdr_eotf":0,"hdr_max_nits":0,"has_fd":true}"#,
+        )
+        .unwrap();
+        assert_eq!(desc.placement, None);
+    }
+
+    #[test]
+    fn a_placement_survives_the_wire() {
+        let placement = DrmPlacement {
+            canvas_w: 1920,
+            canvas_h: 1080,
+            origin: Some((0, 46)),
+        };
+        let json = serde_json::to_string(&Data::DrmFrame {
+            width: 1920,
+            height: 1034,
+            placement: Some(placement),
+        })
+        .unwrap();
+        let back: Data = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, Data::DrmFrame { placement: Some(p), .. } if p == placement));
+    }
+
+    fn rect_props(pairs: &[(&str, u64)]) -> std::collections::HashMap<String, u64> {
+        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
+    fn window_plane(crtc_x: i64, crtc_y: i64, w: u64, h: u64) -> std::collections::HashMap<String, u64> {
+        rect_props(&[
+            ("SRC_X", 0),
+            ("SRC_Y", 0),
+            ("SRC_W", w << 16),
+            ("SRC_H", h << 16),
+            ("CRTC_X", crtc_x as u64),
+            ("CRTC_Y", crtc_y as u64),
+            ("CRTC_W", w),
+            ("CRTC_H", h),
+        ])
+    }
+
+    #[test]
+    fn a_frame_at_the_advertised_size_never_opens_the_card() {
+        let mut probe = PlacementProbe::new("/dev/dri/card0", 42, Some((1920, 1080)));
+        assert_eq!(probe.placement(1920, 1080, 7), None);
+        assert!(probe.card.is_none());
+        let mut unknown = PlacementProbe::new("/dev/dri/card0", 42, None);
+        assert_eq!(unknown.placement(1920, 1034, 7), None);
+        assert!(unknown.card.is_none());
+        let mut no_device = PlacementProbe::new("", 42, Some((1920, 1080)));
+        assert_eq!(no_device.placement(1920, 1034, 7), None);
+        assert!(no_device.card.is_none());
+    }
+
+    #[test]
+    fn an_unscaled_plane_gives_its_origin() {
+        let rect = PlaneRect::from_props(&window_plane(0, 46, 1920, 1034)).unwrap();
+        assert_eq!(rect.origin_of_unscaled(1920, 1034), Some((0, 46)));
+        let off_left = PlaneRect::from_props(&window_plane(-10, 0, 1920, 1034)).unwrap();
+        assert_eq!(off_left.origin_of_unscaled(1920, 1034), Some((-10, 0)));
+    }
+
+    #[test]
+    fn a_scaled_cropped_or_other_buffer_gives_no_origin() {
+        let mut scaled = window_plane(0, 0, 1920, 1034);
+        scaled.insert("CRTC_H".into(), 1080);
+        let rect = PlaneRect::from_props(&scaled).unwrap();
+        assert_eq!(rect.origin_of_unscaled(1920, 1034), None);
+
+        let mut cropped = window_plane(0, 0, 1920, 1034);
+        cropped.insert("SRC_Y".into(), 10 << 16);
+        let rect = PlaneRect::from_props(&cropped).unwrap();
+        assert_eq!(rect.origin_of_unscaled(1920, 1034), None);
+
+        let rect = PlaneRect::from_props(&window_plane(0, 0, 1920, 1034)).unwrap();
+        assert_eq!(rect.origin_of_unscaled(1280, 720), None);
+
+        let mut missing = window_plane(0, 0, 1920, 1034);
+        missing.remove("CRTC_X");
+        assert_eq!(PlaneRect::from_props(&missing), None);
+    }
+
+    #[test]
     fn drm_display_info_decodes_without_render_node() {
         let legacy = r#"{"name":"DP-1","crtc_id":386,"x":0,"y":0,
                          "width":3840,"height":2160,"active":true}"#;
@@ -1484,7 +1775,7 @@ mod drm_conn_tests {
         let (a, b) = tokio::net::UnixStream::pair().unwrap();
         let mut tx = DrmConn::new(a);
         let mut rx = DrmConn::new(b);
-        tx.send_msg(&Data::DrmFrame { width: 1920, height: 1080 }, None)
+        tx.send_msg(&Data::DrmFrame { width: 1920, height: 1080, placement: None }, None)
             .await
             .unwrap();
         let (data, fd) = rx.recv_msg().await.unwrap();
@@ -1492,7 +1783,8 @@ mod drm_conn_tests {
             data,
             Data::DrmFrame {
                 width: 1920,
-                height: 1080
+                height: 1080,
+                ..
             }
         ));
         assert!(fd.is_none(), "no fd was sent, none must be reported");
@@ -1504,7 +1796,7 @@ mod drm_conn_tests {
         let mut tx = DrmConn::new(a);
         let mut rx = DrmConn::new(b);
         let (rd, wr) = pipe();
-        tx.send_msg(&Data::DrmFrame { width: 4, height: 4 }, Some(rd.as_fd()))
+        tx.send_msg(&Data::DrmFrame { width: 4, height: 4, placement: None }, Some(rd.as_fd()))
             .await
             .unwrap();
         let (_data, fd) = rx.recv_msg().await.unwrap();
@@ -1618,6 +1910,7 @@ mod drm_conn_tests {
         let payload = serde_json::to_vec(&Data::DrmFrame {
             width: 8,
             height: 8,
+            placement: None,
         })
         .unwrap();
         let prefix = (payload.len() as u32).to_be_bytes();
@@ -1629,7 +1922,8 @@ mod drm_conn_tests {
             data,
             Data::DrmFrame {
                 width: 8,
-                height: 8
+                height: 8,
+                ..
             }
         ));
         let kept = fd.expect("the first surplus fd must be kept");

@@ -462,6 +462,34 @@ div.transfers.empty {
   display: none;
 }
 
+div.job-head {
+  flow: horizontal;
+  vertical-align: middle;
+  padding: 6px 14px;
+  border-bottom: color(gray-bg) 1px solid;
+}
+
+div.job-head > div.job-summary {
+  width: *;
+  font-size: 0.85em;
+  color: color(lighter-text);
+  @ELLIPSIS;
+}
+
+div.job-head > div.clear-finished {
+  padding: 3px 12px;
+  font-size: 0.9em;
+  font-weight: 600;
+  color: color(light-text);
+  border: color(border) 1px solid;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+div.job-head > div.clear-finished:hover {
+  background: color(gray-bg);
+}
+
 div#file-transfer table.job-table {
   border: none;
   border-radius: 12px;
@@ -476,7 +504,7 @@ div#file-transfer table.job-table tr:nth-child(even) {
 table.job-table tr td {
   width: *;
   height: max-content;
-  padding: 10px 14px;
+  padding: 7px 14px;
   border-bottom: color(gray-bg) 1px solid;
   flow: horizontal;
   vertical-align: middle;
@@ -498,22 +526,25 @@ table.job-table tr.failed div.status {
   color: color(blood-red);
 }
 
-table.job-table td div.text {
+table.job-table td div.name {
   width: *;
-  overflow-x: hidden;
-}
-
-table.job-table td div.path {
+  min-width: 60px;
+  margin: * 0;
   color: color(text);
   @ELLIPSIS;
 }
 
 table.job-table td div.bar {
+  width: 120px;
   height: 5px;
-  margin: 6px 0;
+  margin: * 0;
   border-radius: 3px;
   background: color(gray-bg);
   overflow: hidden;
+}
+
+table.job-table td div.bar.idle {
+  background: transparent;
 }
 
 table.job-table td div.fill {
@@ -522,15 +553,10 @@ table.job-table td div.fill {
   background: color(button);
 }
 
-table.job-table tr.done div.fill {
-  background: #22C55E;
-}
-
-table.job-table tr.failed div.fill {
-  background: color(blood-red);
-}
-
 table.job-table td div.status {
+  width: max-content;
+  max-width: 420px;
+  margin: * 0;
   font-size: 0.85em;
   color: color(lighter-text);
   @ELLIPSIS;
@@ -548,26 +574,6 @@ table.job-table td svg.cancel:hover {
 
 table.job-table td div.svg_continue svg:hover {
   color: color(button);
-}
-
-div.job-toolbar-bottom {
-  flow: horizontal;
-  padding: 8px 14px;
-}
-
-div.job-toolbar-bottom > div.clear-finished {
-  margin-left: *;
-  padding: 4px 12px;
-  font-size: 0.9em;
-  font-weight: 600;
-  color: color(light-text);
-  border: color(border) 1px solid;
-  border-radius: 8px;
-  cursor: pointer;
-}
-
-div.job-toolbar-bottom > div.clear-finished:hover {
-  background: color(gray-bg);
 }
 
 

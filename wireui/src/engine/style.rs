@@ -1,4 +1,4 @@
-use super::css::{compute_matched, Stylesheet};
+use super::css::{memo_sibling_positions, RuleIndex, Stylesheet};
 use super::dom::{Document, NodeKey};
 use std::collections::HashMap;
 
@@ -346,23 +346,29 @@ pub fn compute_styles(
     sheets: &[Stylesheet],
 ) -> HashMap<NodeKey, Computed> {
     let mut out: HashMap<NodeKey, Computed> = HashMap::new();
-    compute_recursive(doc, sheets, doc.root, None, &mut out);
+    let index = RuleIndex::new(sheets);
+    let _memo = memo_sibling_positions(doc);
+    compute_recursive(doc, &index, doc.root, None, &mut out);
     apply_table_columns(doc, &mut out);
     out
 }
 
-pub fn recompute_subtree(
+pub fn recompute_subtrees(
     doc: &Document,
     sheets: &[Stylesheet],
-    key: NodeKey,
+    roots: &[NodeKey],
     out: &mut HashMap<NodeKey, Computed>,
 ) {
-    let parent = doc
-        .arena
-        .get(key)
-        .and_then(|n| n.parent)
-        .and_then(|p| out.get(&p).cloned());
-    compute_recursive(doc, sheets, key, parent.as_ref(), out);
+    let index = RuleIndex::new(sheets);
+    let _memo = memo_sibling_positions(doc);
+    for &key in roots {
+        let parent = doc
+            .arena
+            .get(key)
+            .and_then(|n| n.parent)
+            .and_then(|p| out.get(&p).cloned());
+        compute_recursive(doc, &index, key, parent.as_ref(), out);
+    }
 }
 
 pub fn apply_table_columns_public(doc: &Document, out: &mut HashMap<NodeKey, Computed>) {
@@ -430,7 +436,7 @@ fn apply_table_columns(doc: &Document, out: &mut HashMap<NodeKey, Computed>) {
 
 fn compute_recursive(
     doc: &Document,
-    sheets: &[Stylesheet],
+    index: &RuleIndex,
     key: NodeKey,
     parent: Option<&Computed>,
     out: &mut HashMap<NodeKey, Computed>,
@@ -446,7 +452,7 @@ fn compute_recursive(
         }
         c
     } else {
-        let matched = compute_matched(doc, sheets, key);
+        let matched = index.compute_matched(doc, key);
         let mut c = Computed::default();
         if let Some(p) = parent {
             inherit(&mut c, p);
@@ -498,7 +504,7 @@ fn compute_recursive(
     out.insert(key, computed);
     let parent_ref = out.get(&key).cloned();
     for child in children {
-        compute_recursive(doc, sheets, child, parent_ref.as_ref(), out);
+        compute_recursive(doc, index, child, parent_ref.as_ref(), out);
     }
 }
 

@@ -273,7 +273,20 @@ pub fn is_available() -> bool {
 }
 
 pub fn tab_shown() -> bool {
-    is_available() && (!crate::ui_interface::get_option("dashboard_user_id").is_empty() || signed_in())
+    tab_shown_for(
+        is_custom_build(),
+        Config::get_option(OPTION_ENABLE) == "Y",
+        !crate::ui_interface::get_option("dashboard_user_id").is_empty(),
+        signed_in(),
+    )
+}
+
+fn tab_shown_for(custom_build: bool, enabled_in_build: bool, linked: bool, signed_in: bool) -> bool {
+    if custom_build {
+        enabled_in_build
+    } else {
+        linked || signed_in
+    }
 }
 
 #[cfg(not(feature = "flutter"))]
@@ -1536,5 +1549,14 @@ mod tests {
         assert!(!on_eu_network("hoptodesk", &windows));
         assert!(!on_eu_network("eu", &old_android));
         assert!(on_eu_network("eu", &new_android));
+    }
+
+    #[test]
+    fn a_branded_app_shows_the_tab_when_its_build_turns_it_on() {
+        assert!(tab_shown_for(true, true, false, false));
+        assert!(!tab_shown_for(true, false, true, true));
+        assert!(!tab_shown_for(false, false, false, false));
+        assert!(tab_shown_for(false, false, true, false));
+        assert!(tab_shown_for(false, false, false, true));
     }
 }

@@ -81,6 +81,24 @@ impl Shape {
     }
 }
 
+pub fn shape_of(s: &hbb_common::message_proto::DrawShape) -> Shape {
+    Shape {
+        kind: s.kind,
+        x1: s.x1 as f32,
+        y1: s.y1 as f32,
+        x2: s.x2 as f32,
+        y2: s.y2 as f32,
+        argb: if s.argb == 0 { DEFAULT_ARGB } else { s.argb },
+        width: s.width as f32,
+        points: s.points.iter().take(MAX_SHAPE_POINT_VALUES).map(|v| *v as f32).collect(),
+        id: s.shape_id,
+        ttl_ms: s.ttl_ms.min(MAX_TTL_MS),
+        born: None,
+    }
+}
+
+const DEFAULT_ARGB: u32 = 0xFFFF3B30;
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "t")]
 pub struct Cursor {

@@ -14,7 +14,7 @@ log = "0.4"
 zeroize = "1.8"
 regress = "0.10"
 slotmap = "1.0"
-taffy = "0.5"
+taffy = { version = "0.5", default-features = false, features = ["std", "taffy_tree", "flexbox", "block_layout", "content_size"] }
 vello = "0.3"
 wgpu = "22.1"
 # CPU raster backend (machines without a D3D12/Vulkan/Metal adapter). Both are
@@ -71,6 +71,7 @@ accesskit_windows = "=0.24.0"
 
 [dev-dependencies]
 tempfile = "3"
+vello = { version = "0.3", features = ["debug_layers"] }
 winit = "0.29"
 
 # objc's msg_send!/class! macros still expand the retired `cargo-clippy` cfg;

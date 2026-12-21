@@ -128,6 +128,7 @@ pub struct ConnectionManager<T: InvokeUiCM> {
 
 pub trait InvokeUiCM: Send + Clone + 'static + Sized {
     fn add_connection(&self, client: &Client, security_numbers: String, avatar_image: String);
+    fn update_usb_devices(&self, _id: i32, _names: Vec<String>) {}
     fn update_tech_identity(
         &self,
         _id: i32,
@@ -607,6 +608,9 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                 Data::FileOfferReceived => {
                                     FILE_OFFER_RECEIVED.store(true, Ordering::SeqCst);
                                 }
+                                Data::UsbDevices { id, names } => {
+                                    self.cm.ui_handler.update_usb_devices(id, names);
+                                }
                                 Data::TechIdentity { id, verified, display_name, org_name, png } => {
                                     self.cm.ui_handler.update_tech_identity(id, verified, display_name, org_name, png);
                                 }
@@ -829,6 +833,11 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn window_admits(mode: bool, own_app: impl FnOnce() -> bool) -> bool {
+    !mode || own_app()
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tokio::main(flavor = "current_thread")]
 pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
@@ -844,7 +853,9 @@ pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
         Some(sid) if std::env::args().any(|a| a == "--session-cm") => ipc::session_cm_postfix(sid),
         _ => "_cm".to_owned(),
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let postfix = crate::shared_mac::window_postfix();
+    #[cfg(not(any(windows, target_os = "macos")))]
     let postfix = "_cm".to_owned();
     match ipc::new_listener(&postfix).await {
         Ok(mut incoming) => {
@@ -852,10 +863,13 @@ pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
                 match result {
                     Ok(stream) => {
                         log::debug!("Got new connection");
-                        tokio::spawn(IpcTaskRunner::<T>::ipc_task(
-                            Connection::new(stream),
-                            cm.clone(),
-                        ));
+                        let conn = Connection::new(stream);
+                        #[cfg(target_os = "macos")]
+                        if !window_admits(crate::shared_mac::mode_on(), || conn.peer_is_own_app(&postfix)) {
+                            log::warn!("The connection window refused a link from another user or program");
+                            continue;
+                        }
+                        tokio::spawn(IpcTaskRunner::<T>::ipc_task(conn, cm.clone()));
                     }
                     Err(err) => {
                         log::error!("Couldn't get cm client: {:?}", err);
@@ -1362,6 +1376,7 @@ fn cm_inner_send(id: i32, data: Data) {
     }
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 pub fn can_elevate() -> bool {
     #[cfg(windows)]
     return !crate::platform::is_installed();
@@ -1424,4 +1439,16 @@ pub fn quit_cm() {
 #[cfg(not(any(target_os = "android", target_os = "ios", feature = "flutter")))]
 pub fn get_clients_lock() -> Result<std::sync::RwLockReadGuard<'static, HashMap<i32, Client>>, String> {
     CLIENTS.read().map_err(|e| format!("Failed to acquire read lock on CLIENTS: {:?}", e))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod shared_window_tests {
+    use super::*;
+
+    #[test]
+    fn in_the_mode_the_window_admits_only_its_own_app_and_user() {
+        assert!(window_admits(false, || false));
+        assert!(window_admits(true, || true));
+        assert!(!window_admits(true, || false));
+    }
 }

@@ -37,7 +37,7 @@ macro_rules! dispatch_script_call {
                         let argc = _i;
 
                         if argv.len() != argc {
-                            return Some($crate::Value::error(&format!("{} error: {} of {} arguments provided.", stringify!($name), argv.len(), argc)));
+                            return Some($crate::macros::argc_error(stringify!($name), argv.len(), argc));
                         }
 
                         let mut _i = 0;
@@ -47,8 +47,7 @@ macro_rules! dispatch_script_call {
                                     match $crate::FromValue::from_value(&argv[_i]) {
                                         Some(arg) => { _i += 1; let arg: $argt = arg; arg },
                                         None => {
-                                            return Some($crate::Value::error(&format!("{} error: invalid type of {} argument ({} expected, {:?} provided).",
-                                                stringify!($name), _i, stringify!($argt), argv[_i])));
+                                            return Some($crate::macros::arg_type_error(stringify!($name), _i, stringify!($argt), &argv[_i]));
                                         },
                                     }
                                 }
@@ -65,4 +64,19 @@ macro_rules! dispatch_script_call {
             return None;
         }
     };
+}
+
+#[cold]
+#[inline(never)]
+pub fn argc_error(name: &str, provided: usize, expected: usize) -> crate::Value {
+    crate::Value::error(&format!("{} error: {} of {} arguments provided.", name, provided, expected))
+}
+
+#[cold]
+#[inline(never)]
+pub fn arg_type_error(name: &str, index: usize, expected: &str, provided: &crate::Value) -> crate::Value {
+    crate::Value::error(&format!(
+        "{} error: invalid type of {} argument ({} expected, {:?} provided).",
+        name, index, expected, provided
+    ))
 }

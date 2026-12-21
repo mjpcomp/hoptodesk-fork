@@ -5,7 +5,6 @@ use std::{
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use regex::{NoExpand, Regex};
 use serde_derive::Deserialize;
 
 const CAMEL: &str = "HopToDesk";
@@ -109,9 +108,7 @@ pub fn ui_file(name: &str, data: &[u8]) -> Option<Vec<u8>> {
     let mut out = apply(std::str::from_utf8(data).ok()?, &brand.ui_rules);
     if is_style {
         if let Some(featured) = &brand.featured_data_url {
-            out = featured_image_pattern()
-                .replace_all(&out, NoExpand(featured))
-                .into_owned();
+            out = replace_featured_image(&out, featured);
         }
     }
     if name == "index.tis" && brand.license_in_file_properties {
@@ -319,27 +316,139 @@ fn plist_rules(name: &str, camel: &str, lower: &str) -> Rules {
     ]
 }
 
-fn featured_image_pattern() -> &'static Regex {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| {
-        Regex::new(r"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAMgAAACGCAY[A-Za-z0-9+/=]+")
-            .unwrap()
-    })
+const FEATURED_IMAGE_PREFIX: &str =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAMgAAACGCAY";
+const ABOUT_COPYRIGHT_OPEN: &str = "<div .about-copyright>";
+const DIV_CLOSE: &str = "</div>";
+
+fn replace_featured_image(text: &str, featured: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(FEATURED_IMAGE_PREFIX) {
+        let after = &rest[at + FEATURED_IMAGE_PREFIX.len()..];
+        let len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+            .count();
+        if len == 0 {
+            out.push_str(&rest[..=at]);
+            rest = &rest[at + 1..];
+            continue;
+        }
+        out.push_str(&rest[..at]);
+        out.push_str(featured);
+        rest = &after[len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn remove_license_links(text: &str) -> String {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let markers = ["<div .about-links>", "agpl-3.0", "gitlab.com/hoptodesk/hoptodesk/", DIV_CLOSE];
+    let found = lines.windows(markers.len()).position(|w| {
+        w.iter()
+            .zip(markers)
+            .all(|(line, marker)| line.ends_with('\n') && line.contains(marker))
+    });
+    match found {
+        Some(i) => {
+            let mut out = lines[..i].concat();
+            out.push_str(&lines[i + markers.len()..].concat());
+            out
+        }
+        None => text.to_owned(),
+    }
+}
+
+fn replace_about_copyright(text: &str, replacement: &str) -> String {
+    let mut from = 0;
+    while let Some(at) = text[from..].find(ABOUT_COPYRIGHT_OPEN).map(|i| i + from) {
+        let body = at + ABOUT_COPYRIGHT_OPEN.len();
+        if let Some(lt) = text[body..].find('<') {
+            if text[body + lt..].starts_with(DIV_CLOSE) {
+                let end = body + lt + DIV_CLOSE.len();
+                return format!("{}{}{}", &text[..at], replacement, &text[end..]);
+            }
+        }
+        from = at + 1;
+    }
+    text.to_owned()
 }
 
 fn move_license_to_file_properties(index_tis: &str, owner_name: &str) -> String {
-    let links = Regex::new(
-        r"(?m)^[^\n]*<div \.about-links>[^\n]*\n[^\n]*agpl-3\.0[^\n]*\n[^\n]*gitlab\.com/hoptodesk/hoptodesk/[^\n]*\n[^\n]*</div>[^\n]*\n",
-    )
-    .unwrap();
-    let copyright = Regex::new(r"<div \.about-copyright>[^<]*</div>").unwrap();
     let owner_html = owner_name.replace('&', "&amp;");
-    let without_links = links.replacen(index_tis, 1, "");
-    copyright
-        .replacen(
-            &without_links,
-            1,
-            NoExpand(&format!("<div .about-copyright>Copyright &copy; {owner_html}.</div>")),
+    replace_about_copyright(
+        &remove_license_links(index_tis),
+        &format!("{ABOUT_COPYRIGHT_OPEN}Copyright &copy; {owner_html}.{DIV_CLOSE}"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use regex::{NoExpand, Regex};
+
+    fn random_text(seed: &mut u64, pieces: &[&str]) -> String {
+        let mut next = || {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed
+        };
+        let count = 1 + next() % 12;
+        (0..count)
+            .map(|_| pieces[(next() % pieces.len() as u64) as usize])
+            .collect()
+    }
+
+    #[test]
+    fn featured_image_matches_the_regex_version() {
+        let pattern = Regex::new(&format!("{}[A-Za-z0-9+/=]+", regex::escape(FEATURED_IMAGE_PREFIX))).unwrap();
+        let pieces = [FEATURED_IMAGE_PREFIX, "AbC09+/=", "x", "\"", ")", " ", "data:image/png", "\n", "é"];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..50_000 {
+            let text = random_text(&mut seed, &pieces);
+            assert_eq!(
+                replace_featured_image(&text, "NEW"),
+                pattern.replace_all(&text, NoExpand("NEW")),
+                "{:?}",
+                text
+            );
+        }
+    }
+
+    #[test]
+    fn license_move_matches_the_regex_version() {
+        let links = Regex::new(
+            r"(?m)^[^\n]*<div \.about-links>[^\n]*\n[^\n]*agpl-3\.0[^\n]*\n[^\n]*gitlab\.com/hoptodesk/hoptodesk/[^\n]*\n[^\n]*</div>[^\n]*\n",
         )
-        .into_owned()
+        .unwrap();
+        let copyright = Regex::new(r"<div \.about-copyright>[^<]*</div>").unwrap();
+        let old = |text: &str, owner: &str| {
+            let owner_html = owner.replace('&', "&amp;");
+            copyright
+                .replacen(
+                    &links.replacen(text, 1, ""),
+                    1,
+                    NoExpand(&format!("<div .about-copyright>Copyright &copy; {owner_html}.</div>")),
+                )
+                .into_owned()
+        };
+        let pieces = [
+            "  <div .about-links>", "<a href=\"https://www.gnu.org/licenses/agpl-3.0\">AGPL</a>",
+            "<a href=\"https://gitlab.com/hoptodesk/hoptodesk/\">source</a>", "</div>", "\n", "\n", "\r\n",
+            "<div .about-copyright>", "Copyright 2026 Example", "<b>", " ", "x",
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..50_000 {
+            let text = random_text(&mut seed, &pieces);
+            assert_eq!(move_license_to_file_properties(&text, "A & B"), old(&text, "A & B"), "{:?}", text);
+        }
+        let about = "<div .about>\n  <div .about-links>\n    <a agpl-3.0/>\n    <a gitlab.com/hoptodesk/hoptodesk/ />\n  </div>\n  <div .about-copyright>Copyright HopToDesk</div>\n</div>\n";
+        assert_eq!(
+            move_license_to_file_properties(about, "A & B"),
+            "<div .about>\n  <div .about-copyright>Copyright &copy; A &amp; B.</div>\n</div>\n"
+        );
+    }
 }

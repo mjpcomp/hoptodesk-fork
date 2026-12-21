@@ -32,6 +32,7 @@ const FIRST_ARG_COMMANDS: &[&str] = &[
     "--install",
     "--install-service",
     "--invite",
+    "--login-window-watch",
     "--mcp",
     "--mcp-port",
     "--password",
@@ -116,6 +117,10 @@ macro_rules! my_println{
 pub fn core_main() -> Option<Vec<String>> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     crate::device_link::keep_root_out_of_user_homes();
+    #[cfg(target_os = "macos")]
+    if !crate::shared_mac::use_own_settings_folder() {
+        std::process::exit(1);
+    }
     #[cfg(windows)]
     crate::platform::windows::drop_inherited_run_as_invoker();
     wireui::wait_for_relaunching_parent();
@@ -164,10 +169,20 @@ pub fn core_main() -> Option<Vec<String>> {
         crate::send_file::send(std::env::args().skip(2).collect());
         return None;
     }
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some(crate::login_window_watch::ARG) {
+        hbb_common::init_log(false, "login-window-watch");
+        crate::login_window_watch::run();
+        return None;
+    }
     if std::env::args().nth(1).as_deref() == Some("--give-settings-back") {
         #[cfg(target_os = "macos")]
         crate::platform::give_settings_back_before_a_host_restart();
         return None;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(code) = crate::shared_mac::install_step() {
+        std::process::exit(code);
     }
     std::thread::spawn(hbb_common::fs::sweep_stale_bundles);
     hbb_common::config::migrate_peer_keyboard_mode_map_to_auto();
@@ -270,7 +285,11 @@ pub fn core_main() -> Option<Vec<String>> {
     // Auto-upgrade: if running a newer version than what's installed as the service,
     // trigger the install flow to replace the old service binary.
     #[cfg(windows)]
-    if args.is_empty() && !click_setup && !config::is_disable_installation() {
+    if args.is_empty()
+        && !click_setup
+        && !config::is_disable_installation()
+        && !crate::common::exe_named_quick_support()
+    {
         if crate::platform::is_installed() {
             let (_, _, _, installed_exe) = crate::platform::get_install_info();
             let current_exe = std::env::current_exe()
@@ -394,7 +413,7 @@ pub fn core_main() -> Option<Vec<String>> {
 		|| args[0] == "--qs"
 		|| crate::common::is_empty_uni_link(&args[0])
 		|| (!args[0].starts_with("--")
-			&& std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().contains("-qs"))).unwrap_or(false)) {
+			&& crate::common::exe_named_quick_support()) {
         std::thread::spawn(move || crate::start_server(false, no_server));
         if crate::dashboard::is_linked() || !crate::dashboard::get_invite_code().is_empty() || !crate::dashboard::get_prefilled_enrollment_token().is_empty() || crate::dashboard::has_enrollment_sentinel() {
             std::thread::spawn(|| crate::dashboard::start());
@@ -903,6 +922,7 @@ pub fn core_main() -> Option<Vec<String>> {
             crate::platform::give_settings_back_to_users();
             #[cfg(target_os = "macos")]
             if crate::shared_mac::agent_becomes_capture_process() {
+                crate::shared_mac::restore_missing_host();
                 crate::shared_mac::become_capture_process();
             }
             #[cfg(target_os = "macos")]
@@ -912,6 +932,8 @@ pub fn core_main() -> Option<Vec<String>> {
             }
             #[cfg(target_os = "macos")]
             crate::platform::keep_running_when_swap_runs_out();
+            #[cfg(target_os = "macos")]
+            std::thread::spawn(crate::login_window_watch::install_from_root_host);
             // Start dashboard WebSocket alongside the signal server
             std::thread::spawn(|| crate::dashboard::start());
             #[cfg(not(feature = "flutter"))]
@@ -1048,6 +1070,15 @@ pub fn core_main() -> Option<Vec<String>> {
             crate::mcp_server::run_tcp(port);
             return None;
         } else if args[0] == "--get-id" {
+            #[cfg(target_os = "macos")]
+            if crate::shared_mac::mode_on() {
+                let Some(id) = crate::shared_mac::shared_id() else {
+                    eprintln!("This Mac shares one ID between its users, and that ID is not set yet");
+                    std::process::exit(1);
+                };
+                println!("{}", id);
+                return None;
+            }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let id = crate::device_link::id_of_left_home().unwrap_or_else(crate::ipc::get_id);
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]

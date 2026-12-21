@@ -1,6 +1,5 @@
-use super::input_service::{
-    restore_clipboard_after_paste, save_clipboard_text_for_restore, set_clipboard_for_paste_sync,
-};
+use super::input_service::{paste_text_guarded, plan_wayland_text, TextPiece};
+use super::xkb_layout::{layout_strokes, typing_map};
 use crate::uinput::service::{can_input_via_keysym, char_to_keysym, map_key};
 use dbus::{blocking::SyncConnection, Path};
 use enigo::{Key, KeyboardControllable, MouseButton, MouseControllable};
@@ -123,7 +122,7 @@ pub mod client {
                 can_input_via_keysym(c, keysym)
             });
             if !ascii_only {
-                input_text_via_clipboard(s, self.conn.clone(), &self.session);
+                input_non_ascii_text(s, self.conn.clone(), &self.session);
                 return;
             }
 
@@ -146,7 +145,7 @@ pub mod client {
                 if can_input_via_keysym(chr, keysym) {
                     send_keysym(keysym, true, self.conn.clone(), &self.session)?;
                 } else {
-                    input_text_via_clipboard(&chr.to_string(), self.conn.clone(), &self.session);
+                    input_non_ascii_text(&chr.to_string(), self.conn.clone(), &self.session);
                 }
             } else {
                 handle_key(true, key.clone(), self.conn.clone(), &self.session)?;
@@ -183,7 +182,7 @@ pub mod client {
                         log::error!("Failed to send keysym up: {:?}", e);
                     }
                 } else {
-                    input_text_via_clipboard(&chr.to_string(), self.conn.clone(), &self.session);
+                    input_non_ascii_text(&chr.to_string(), self.conn.clone(), &self.session);
                 }
             } else {
                 if let Err(e) = handle_key(true, key.clone(), self.conn.clone(), &self.session) {
@@ -199,73 +198,81 @@ pub mod client {
         }
     }
 
-    fn input_text_via_clipboard(text: &str, conn: Arc<SyncConnection>, session: &Path<'static>) {
-        if text.is_empty() {
-            return;
-        }
-        let previous = save_clipboard_text_for_restore();
-        if !set_clipboard_for_paste_sync(text) {
-            return;
-        }
-
-        let portal = get_portal(&conn);
-        let shift_keycode = evdev::Key::KEY_LEFTSHIFT.code() as i32;
-        let insert_keycode = evdev::Key::KEY_INSERT.code() as i32;
-
-        if let Err(e) = remote_desktop_portal::notify_keyboard_keycode(
-            &portal,
-            session,
-            HashMap::new(),
-            shift_keycode,
-            PRESSED_DOWN_STATE,
-        ) {
-            log::error!("input_text_via_clipboard: failed to press Shift: {:?}", e);
-            restore_clipboard_after_paste(previous, text);
-            return;
-        }
-
-        if let Err(e) = remote_desktop_portal::notify_keyboard_keycode(
-            &portal,
-            session,
-            HashMap::new(),
-            insert_keycode,
-            PRESSED_DOWN_STATE,
-        ) {
-            log::error!("input_text_via_clipboard: failed to press Insert: {:?}", e);
-            let _ = remote_desktop_portal::notify_keyboard_keycode(
-                &portal,
+    fn send_keycodes(
+        portal: &dbus::blocking::Proxy<'_, &SyncConnection>,
+        session: &Path<'static>,
+        codes: impl Iterator<Item = i32>,
+        state: u32,
+    ) -> bool {
+        let mut sent = true;
+        for code in codes {
+            if let Err(e) = remote_desktop_portal::notify_keyboard_keycode(
+                portal,
                 session,
                 HashMap::new(),
-                shift_keycode,
+                code,
+                state,
+            ) {
+                log::error!("send_keycodes: keycode {code} state {state}: {:?}", e);
+                sent = false;
+            }
+        }
+        sent
+    }
+
+    fn type_layout_strokes(strokes: &[char], conn: Arc<SyncConnection>, session: &Path<'static>) {
+        let portal = get_portal(&conn);
+        for stroke in strokes {
+            let Ok((key, shift, altgr)) = map_key(&Key::Layout(*stroke), typing_map().as_deref()) else {
+                continue;
+            };
+            let modifiers: Vec<i32> = [
+                (shift, evdev::Key::KEY_LEFTSHIFT),
+                (altgr, evdev::Key::KEY_RIGHTALT),
+            ]
+            .into_iter()
+            .filter(|(wanted, _)| *wanted)
+            .map(|(_, modifier)| modifier.code() as i32)
+            .collect();
+            let key = key.code() as i32;
+            send_keycodes(
+                &portal,
+                session,
+                modifiers.iter().copied().chain(std::iter::once(key)),
+                PRESSED_DOWN_STATE,
+            );
+            send_keycodes(
+                &portal,
+                session,
+                std::iter::once(key).chain(modifiers.iter().rev().copied()),
                 PRESSED_UP_STATE,
             );
-            restore_clipboard_after_paste(previous, text);
-            return;
         }
+    }
 
-        if let Err(e) = remote_desktop_portal::notify_keyboard_keycode(
-            &portal,
-            session,
-            HashMap::new(),
-            insert_keycode,
-            PRESSED_UP_STATE,
-        ) {
-            log::error!(
-                "input_text_via_clipboard: failed to release Insert: {:?}",
-                e
-            );
-        }
+    fn input_text_via_clipboard(text: &str, conn: Arc<SyncConnection>, session: &Path<'static>) {
+        let portal = get_portal(&conn);
+        let shift = evdev::Key::KEY_LEFTSHIFT.code() as i32;
+        let insert = evdev::Key::KEY_INSERT.code() as i32;
+        paste_text_guarded(text, || {
+            if !send_keycodes(&portal, session, [shift].into_iter(), PRESSED_DOWN_STATE) {
+                return false;
+            }
+            let pressed = send_keycodes(&portal, session, [insert].into_iter(), PRESSED_DOWN_STATE);
+            if pressed {
+                send_keycodes(&portal, session, [insert].into_iter(), PRESSED_UP_STATE);
+            }
+            send_keycodes(&portal, session, [shift].into_iter(), PRESSED_UP_STATE);
+            pressed
+        });
+    }
 
-        if let Err(e) = remote_desktop_portal::notify_keyboard_keycode(
-            &portal,
-            session,
-            HashMap::new(),
-            shift_keycode,
-            PRESSED_UP_STATE,
-        ) {
-            log::error!("input_text_via_clipboard: failed to release Shift: {:?}", e);
+    fn input_non_ascii_text(text: &str, conn: Arc<SyncConnection>, session: &Path<'static>) {
+        match plan_wayland_text(text, layout_strokes) {
+            Some(TextPiece::Keys(strokes)) => type_layout_strokes(&strokes, conn, session),
+            Some(TextPiece::Paste(text)) => input_text_via_clipboard(&text, conn, session),
+            None => {}
         }
-        restore_clipboard_after_paste(previous, text);
     }
 
     fn desktop_is_niri(desktop: &str) -> bool {
@@ -544,7 +551,7 @@ pub mod client {
                 )?;
             }
             _ => {
-                if let Ok((key, is_shift, is_altgr)) = map_key(&key) {
+                if let Ok((key, is_shift, is_altgr)) = map_key(&key, typing_map().as_deref()) {
                     let mut modifier_keycodes = Vec::new();
                     if is_shift {
                         modifier_keycodes.push(evdev::Key::KEY_LEFTSHIFT.code() as i32);

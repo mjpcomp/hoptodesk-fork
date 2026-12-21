@@ -185,6 +185,14 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     pub async fn io_loop(&mut self, _key: &str, _token: &str, round: u32) {
+        #[cfg(any(target_os = "linux", all(windows, any(target_arch = "x86_64", target_arch = "x86"))))]
+        let _usb = {
+            let key = self.handler.usb_key();
+            crate::SimpleCallOnReturn {
+                b: true,
+                f: Box::new(move || crate::usb_share::viewer::stop_all(&key)),
+            }
+        };
         RUNNING_SESSION_LOOPS.fetch_add(1, Ordering::SeqCst);
         let _running = crate::SimpleCallOnReturn {
             b: true,
@@ -741,6 +749,24 @@ impl<T: InvokeUiSession> Remote<T> {
                     .handle_login_from_ui(os_username, os_password, password, remember, peer)
                     .await;
             }
+            #[cfg(any(target_os = "linux", all(windows, any(target_arch = "x86_64", target_arch = "x86"))))]
+            Data::UsbShare(instance) => {
+                let sender = self.sender.clone();
+                let handler = self.handler.clone();
+                let to_peer: crate::usb_share::viewer::ToPeerFn = std::sync::Arc::new(move |msg| {
+                    let _ = sender.send(Data::Message(msg));
+                });
+                let tell_user: crate::usb_share::viewer::TellUser = std::sync::Arc::new(move |text: String| {
+                    handler.msgbox("nook-nocancel-hasclose", "USB devices", &text, "");
+                });
+                if let Err(error) =
+                    crate::usb_share::viewer::share(&self.handler.usb_key(), &instance, to_peer, tell_user.clone())
+                {
+                    tell_user(error.to_owned());
+                }
+            }
+            #[cfg(any(target_os = "linux", all(windows, any(target_arch = "x86_64", target_arch = "x86"))))]
+            Data::UsbStop(id) => crate::usb_share::viewer::stop(&self.handler.usb_key(), id),
             Data::LoginWindowsUser(windows_user) => {
                 crate::client::send_windows_user_login(self.handler.lc.clone(), windows_user, peer)
                     .await;
@@ -2326,6 +2352,10 @@ impl<T: InvokeUiSession> Remote<T> {
                     ) {
                         self.handler.handle_screenshot_resp(response.sid, msg);
                     }
+                }
+                #[cfg(any(target_os = "linux", all(windows, any(target_arch = "x86_64", target_arch = "x86"))))]
+                Some(message::Union::UsbStream(stream)) => {
+                    crate::usb_share::viewer::from_peer(&self.handler.usb_key(), stream);
                 }
                 Some(message::Union::TerminalResponse(response)) => {
                     use hbb_common::message_proto::terminal_response::Union;

@@ -644,3 +644,50 @@ menu.context.osx-popup-active li {
     z-index: 10000;
     background: transparent;
 }
+.copy-field {
+    flow: horizontal;
+    border: color(border) solid 1px;
+    border-radius: 6px;
+    background: color(gray-bg);
+    margin: 0.75em 0 0.25em 0;
+}
+
+.copy-field-text {
+    width: *;
+    padding: 8px 10px;
+    font-size: 14px;
+    color: color(text);
+    white-space: nowrap;
+    overflow-x: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+    vertical-align: middle;
+}
+
+.copy-field-btn {
+    width: 18px;
+    height: 18px;
+    padding: 8px 10px;
+    border-left: color(border) solid 1px;
+    color: color(lighter-text);
+    cursor: pointer;
+}
+
+.copy-field-btn svg {
+    width: 18px;
+    height: 18px;
+}
+
+.copy-field-btn:hover, .copy-field-btn:focus {
+    color: color(button);
+    background: color(menu-hover);
+    border-radius: 0 6px 6px 0;
+}
+
+.copy-field-btn.copied, .copy-field-btn.copied:hover {
+    color: color(dark-green);
+}
+
+.copy-field-btn.failed, .copy-field-btn.failed:hover {
+    color: color(dark-red);
+}

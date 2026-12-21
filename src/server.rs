@@ -103,6 +103,18 @@ pub mod portable_service;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod session_agent;
 pub mod session_people;
+#[cfg(target_os = "macos")]
+pub mod shared_files;
+#[cfg(target_os = "macos")]
+pub mod shared_terminal;
+#[cfg(target_os = "macos")]
+pub mod shared_tools;
+#[cfg(target_os = "macos")]
+pub mod shared_tunnel;
+#[cfg(target_os = "macos")]
+pub mod user_link;
+#[cfg(target_os = "macos")]
+pub mod shared_window;
 pub mod session_rights;
 #[cfg(any(windows, target_os = "macos", target_os = "linux", target_os = "freebsd"))]
 pub mod printer_service;
@@ -867,6 +879,14 @@ pub async fn start_server(is_server: bool, no_server: bool) {
                 crate::ipc::client_get_hwcodec_config_thread(0);
             }
             Err(_err) => {
+                #[cfg(target_os = "linux")]
+                let no_server = no_server || {
+                    let service_hosts = crate::platform::is_service_active();
+                    if service_hosts {
+                        log::info!("Waiting for the service to start the server");
+                    }
+                    service_hosts
+                };
                 if crate::site_switch::is_off() {
                     log::info!("Not starting a server: remote support is off at the device");
                 } else if no_server {
@@ -1069,6 +1089,12 @@ pub async fn stop_main_window_process() {
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "freebsd"))]
 pub fn on_printer_data(data: Vec<u8>) {
     log::info!("on_printer_data: {} bytes", data.len());
+    #[cfg(target_os = "macos")]
+    if crate::shared_mac::is_host() {
+        let screens = print_on_shared_screens(data);
+        log::info!("The shared host sent the print job to {} screen session(s)", screens);
+        return;
+    }
 
     // Send to connection manager via IPC
     // The cm will then forward to all active connections

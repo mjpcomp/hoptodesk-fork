@@ -13,14 +13,14 @@ flutter = ["dep:dlopen"]
 
 [dependencies]
 # new flexi_logger failed on rustc 1.75
-flexi_logger = { version = "0.27", features = ["async"] }
+flexi_logger = { version = "0.27", default-features = false, features = ["async", "colors"] }
 protobuf = { version = "3.7", features = ["with-bytes"] }
 tokio = { version = "1.44", features = ["full"] }
 tokio-util = { version = "0.7", features = ["full"] }
 futures = "0.3"
 bytes = { version = "1.10", features = ["serde"] }
 log = "0.4"
-env_logger = "0.11"
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 socket2 = { version = "0.3", features = ["reuseport"] }
 zstd = "0.13"
 tar = "0.4"
@@ -38,7 +38,6 @@ dirs-next = "2.0"
 filetime = "0.2"
 sodiumoxide = "0.2"
 zeroize = "1.8"
-regex = "1.11"
 tokio-socks = { git = "https://github.com/rustdesk-org/tokio-socks" }
 chrono = "0.4"
 backtrace = "0.3"
@@ -60,6 +59,7 @@ dlopen = { version = "0.1", optional = true }
 
 
 [dev-dependencies]
+regex = "1.11"
 toml = "0.7"
 tokio = { version = "1.44", features = ["full", "test-util"] }
 
@@ -80,6 +80,7 @@ winreg = "0.50"
 osascript = "0.3"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+regex = "1.11"
 sctk = { package = "smithay-client-toolkit", version = "0.20.0", default-features = false, features = [
     "calloop",
 ] }

@@ -135,6 +135,103 @@ struct Deferred {
     key: NodeKey,
 }
 
+const FIT_CHECK_BUDGET: usize = 4096;
+
+fn extent_inside(r: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
+    const EPS: f32 = 0.01;
+    r.0 >= b.0 - EPS && r.1 >= b.1 - EPS && r.0 + r.2 <= b.0 + b.2 + EPS && r.1 + r.3 <= b.1 + b.3 + EPS
+}
+
+fn own_paint_inside(
+    node: &super::dom::Node,
+    style: &Computed,
+    layout: &LayoutResult,
+    ctx: &PaintCtx,
+    key: NodeKey,
+    r: (f32, f32, f32, f32),
+    b: (f32, f32, f32, f32),
+    with_shadow: bool,
+) -> bool {
+    if ctx.overlays.contains_key(&key) || node.tag == "svg" {
+        return false;
+    }
+    if node.tag == "input" && node.attr("type") == Some("hslider") {
+        let knob = (r.0, r.1 + r.3 / 2.0 - 8.5, r.2, 17.0);
+        if !extent_inside(knob, b) {
+            return false;
+        }
+    }
+    if let Some(sh) = style.box_shadow.as_ref().filter(|_| with_shadow) {
+        let spread = sh.blur.abs() * 1.5;
+        let shadow = (r.0 + sh.dx - spread, r.1 + sh.dy - spread, r.2 + 2.0 * spread, r.3 + 2.0 * spread);
+        if !extent_inside(shadow, b) {
+            return false;
+        }
+    }
+    if let Some(boxes) = ctx.pseudo.get(&key) {
+        if boxes.iter().any(|p| !extent_inside((r.0 + p.left, r.1 + p.top, p.width, p.height), b)) {
+            return false;
+        }
+    }
+    if let Some(run) = layout.text_layouts.get(&key) {
+        if !style.text_ellipsis
+            && !extent_inside((r.0, r.1, run.layout.width(), run.layout.height()), b)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn content_fits_box(
+    doc: &Document,
+    styles: &HashMap<NodeKey, Computed>,
+    layout: &LayoutResult,
+    ctx: &PaintCtx,
+    key: NodeKey,
+    bounds: (f32, f32, f32, f32),
+) -> bool {
+    let Some(node) = doc.arena.get(key) else { return false };
+    if node.scroll_top != 0.0 || node.scroll_left != 0.0 {
+        return false;
+    }
+    let Some(style) = styles.get(&key) else { return false };
+    if !own_paint_inside(node, style, layout, ctx, key, bounds, bounds, false) {
+        return false;
+    }
+    let mut stack: Vec<NodeKey> = node.children.clone();
+    let mut visited = 0usize;
+    while let Some(k) = stack.pop() {
+        visited += 1;
+        if visited > FIT_CHECK_BUDGET {
+            return false;
+        }
+        let Some(n) = doc.arena.get(k) else { continue };
+        if n.is_text() {
+            continue;
+        }
+        let Some(st) = styles.get(&k) else { continue };
+        if !st.visible || st.display == super::style::DisplayKind::None {
+            continue;
+        }
+        if super::host::deferred_z(Some(st)).is_some() {
+            continue;
+        }
+        if !st.transform.is_empty() {
+            return false;
+        }
+        let Some(&r) = layout.rects.get(&k) else { continue };
+        if !extent_inside(r, bounds) || !own_paint_inside(n, st, layout, ctx, k, r, bounds, true) {
+            return false;
+        }
+        if st.scroll_y || st.overflow_hidden {
+            continue;
+        }
+        stack.extend(n.children.iter().copied());
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_node(
     scene: &mut Scene,
@@ -394,7 +491,10 @@ fn paint_node(
     // A scroll container clips its content to its own box and shifts children up
     // by its scroll_top; an overflow:hidden box (e.g. a folder-view <td>) clips its
     // content too so a long file name doesn't spill into the next column.
-    let scroll_clip = (style.scroll_y || style.overflow_hidden) && rect.2 > 0.0 && rect.3 > 0.0;
+    let scroll_clip = (style.scroll_y || style.overflow_hidden)
+        && rect.2 > 0.0
+        && rect.3 > 0.0
+        && !content_fits_box(doc, styles, layout, ctx, key, raw);
     if scroll_clip {
         scene.push_layer(peniko::Mix::Normal, 1.0, Affine::IDENTITY, &device_rect);
     }
@@ -1423,7 +1523,7 @@ pub fn paint_tooltip(
         None,
         &RoundedRect::from_rect(rect, 4.0 * s),
     );
-    let run = super::layout::TextRun { layout };
+    let run = super::layout::TextRun { layout: std::rc::Rc::new(layout) };
     draw_text(scene, &run, (bx + pad, by + pad), s, false, None, None);
 }
 

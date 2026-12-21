@@ -81,6 +81,27 @@ message TunnelStream {
   }
 }
 
+message UsbOpen {
+  string name = 1;
+  uint32 vendor = 2;
+  uint32 product = 3;
+}
+
+message UsbClose {
+  string reason = 1;
+}
+
+message UsbStream {
+  uint32 id = 1;
+  oneof union {
+    UsbOpen open = 2;
+    bytes data = 3;
+    uint32 window = 4;
+    UsbClose close = 5;
+    bool opened = 6;
+  }
+}
+
 message FileTransfer {
   string dir = 1;
   bool show_hidden = 2;
@@ -145,6 +166,7 @@ message Features {
   bool tunnel_streams = 12;
   bool tunnel_framed = 13;
   bool parallel_lanes = 14;
+  bool usb_devices = 15;
 }
 
 message CodecAbility {
@@ -1152,5 +1174,6 @@ message Message {
     TerminalResponse terminal_response = 34;    
     OSLogin os_login = 35;
     TunnelStream tunnel_stream = 36;
+    UsbStream usb_stream = 37;
   }
 }

@@ -239,8 +239,48 @@ pub fn path() -> PathBuf {
 }
 
 #[cfg(target_os = "macos")]
+pub fn folder() -> PathBuf {
+    PathBuf::from("/Library/Application Support").join(crate::get_app_name())
+}
+
+#[cfg(target_os = "macos")]
 pub fn path() -> PathBuf {
-    PathBuf::from("/Library/Application Support").join(crate::get_app_name()).join(FILE_NAME)
+    crate::shared_mac::own_settings_folder().unwrap_or_else(folder).join(FILE_NAME)
+}
+
+#[cfg(target_os = "macos")]
+pub fn prepare_shared_mac_file(own_folder: &Path, password: Option<&str>, new_identity: bool) -> Result<(), String> {
+    if !password.map_or(true, usable_password) {
+        return Err("this password is too long".to_owned());
+    }
+    let file = own_folder.join(FILE_NAME);
+    let mut content = if new_identity {
+        let admin_file = folder().join(FILE_NAME);
+        if stored_at(&admin_file, ROOT) == Stored::Refused {
+            return Err(format!("{} is not valid. Fix or remove it first", admin_file.display()));
+        }
+        let settings = read_file_at(&admin_file, ROOT).map(|admin| admin.settings).unwrap_or_default();
+        DeviceFile { settings, ..Default::default() }
+    } else {
+        match stored_at(&file, ROOT) {
+            Stored::Missing => DeviceFile::default(),
+            _ => read_file_at(&file, ROOT).ok_or_else(|| format!("{} is not valid. Remove it first", file.display()))?,
+        }
+    };
+    if let Some(password) = password {
+        content.unreadable_password = None;
+        content.permanent_password = Some(password.to_owned());
+    }
+    write_file_at(&file, &content).map_err(|e| format!("{}: {}", file.display(), e))?;
+    if read_file_at(&file, ROOT).as_ref() != Some(&content) {
+        return Err(format!("{} could not be read back", file.display()));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn link_stored_in(own_folder: &Path) -> bool {
+    matches!(stored_at(&own_folder.join(FILE_NAME), ROOT), Stored::Link(_))
 }
 
 fn stored_at(path: &Path, owner: u32) -> Stored {
@@ -420,7 +460,7 @@ pub fn say_if_settings_are_stored() {
     }
 }
 
-fn usable_password(password: &str) -> bool {
+pub fn usable_password(password: &str) -> bool {
     password.len() <= hbb_common::config::ENCRYPT_MAX_LEN
         && !hbb_common::password_security::decrypt_str_or_original(password, SECRET_VERSION).1
 }
@@ -464,6 +504,12 @@ fn update_from(replace_refused: bool, change: impl FnOnce(&mut DeviceFile)) -> R
 }
 
 pub fn store_password(password: &str) -> Result<(), String> {
+    keep_password(password)?;
+    tell_the_root_service("permanent-password", password);
+    Ok(())
+}
+
+pub fn keep_password(password: &str) -> Result<(), String> {
     if !runs_as_root() {
         return Ok(());
     }
@@ -477,7 +523,6 @@ pub fn store_password(password: &str) -> Result<(), String> {
     Config::pin_permanent_password(None);
     Config::set_permanent_password(password);
     repin();
-    tell_the_root_service("permanent-password", password);
     Ok(())
 }
 
@@ -762,8 +807,22 @@ fn may_restart_the_service() -> bool {
     true
 }
 
+pub fn keep_going_after_signals() {
+    for signal in [hbb_common::libc::SIGHUP, hbb_common::libc::SIGINT, hbb_common::libc::SIGTERM] {
+        unsafe { hbb_common::libc::signal(signal, hbb_common::libc::SIG_IGN) };
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn with_service_stopped<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    if crate::shared_mac::still_on() {
+        keep_going_after_signals();
+        return crate::shared_mac::with_host_stopped(|| {
+            Config2::reload_from_disk();
+            crate::dashboard::take_over_link();
+            work()
+        });
+    }
     Config2::reload_from_disk();
     crate::dashboard::take_over_link();
     let done = work();
@@ -784,19 +843,9 @@ fn take_login_window_identity() {
 }
 
 #[cfg(target_os = "linux")]
-fn service_is_active() -> bool {
-    std::process::Command::new("systemctl")
-        .args(["is-active", "--quiet", crate::get_app_name_lower().as_str()])
-        .status()
-        .map_or(false, |status| status.success())
-}
-
-#[cfg(target_os = "linux")]
 fn with_service_stopped<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    for signal in [hbb_common::libc::SIGHUP, hbb_common::libc::SIGINT, hbb_common::libc::SIGTERM] {
-        unsafe { hbb_common::libc::signal(signal, hbb_common::libc::SIG_IGN) };
-    }
-    let was_active = service_is_active();
+    keep_going_after_signals();
+    let was_active = crate::platform::is_service_active();
     if was_active {
         service("stop")?;
     }
@@ -981,7 +1030,12 @@ async fn accepted_invite(
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn enroll(invite_code: &str, device_id: String, dashboard: Option<&str>) -> Result<Enrolled, String> {
+async fn enroll(
+    invite_code: &str,
+    device_id: String,
+    device_key: String,
+    dashboard: Option<&str>,
+) -> Result<Enrolled, String> {
     use hbb_common::serde_json::Value;
     let (mut api_url, mut ws_url) = base_addresses(dashboard)?;
     let client = crate::common::make_http_client();
@@ -998,7 +1052,6 @@ async fn enroll(invite_code: &str, device_id: String, dashboard: Option<&str>) -
         return Err("This device has no ID yet".to_owned());
     }
     let device_name = crate::common::display_hostname();
-    let device_key = crate::dashboard::get_device_key();
     let build_id = hbb_common::config::custom_build_id();
     let mut form: Vec<(&str, &str)> = vec![
         ("device_id", &device_id),
@@ -1054,6 +1107,26 @@ async fn enroll(invite_code: &str, device_id: String, dashboard: Option<&str>) -
     Ok(Enrolled { link, device_key, settings, permanent_password })
 }
 
+fn with_the_key_it_needs(enrolled: Enrolled, needs_new_key: bool) -> Result<Enrolled, String> {
+    if needs_new_key && enrolled.device_key.is_none() {
+        return Err(
+            "The dashboard sent no new key for this Mac, so the link was not stored. Wait two minutes and run --enroll again"
+                .to_owned(),
+        );
+    }
+    Ok(enrolled)
+}
+
+#[cfg(target_os = "macos")]
+fn say_what_the_dashboard_changes(enrolled: &Enrolled) {
+    if enrolled.permanent_password.is_some() {
+        println!("The administrator password is now the default password from the dashboard's deployment settings");
+    }
+    if enrolled.settings.iter().any(|(name, _)| name == "allow-auto-record-incoming") {
+        println!("The dashboard records every session. Shared Mac mode cannot record yet, so it refuses sessions until recording is off");
+    }
+}
+
 fn invite_code_from_stdin() -> String {
     let mut line = String::new();
     std::io::stdin().take(256).read_to_string(&mut line).ok();
@@ -1065,7 +1138,7 @@ pub fn cli_enroll(args: &[String]) -> i32 {
         [] => None,
         [flag, address] if flag == "--dashboard" => Some(address.as_str()),
         _ => {
-            println!("Usage: --enroll [--dashboard https://host] < file-with-the-invite-code");
+            println!("Usage: --enroll [--dashboard https://host] < file-with-the-code");
             return 1;
         }
     };
@@ -1077,10 +1150,17 @@ pub fn cli_enroll(args: &[String]) -> i32 {
         return 1;
     }
     #[cfg(target_os = "macos")]
-    if !crate::shared_mac::still_on() {
+    let needs_new_key = crate::shared_mac::still_on();
+    #[cfg(not(target_os = "macos"))]
+    let needs_new_key = false;
+    #[cfg(target_os = "macos")]
+    if !needs_new_key {
         take_login_window_identity();
     }
-    let enrolled = match enroll(&invite_code_from_stdin(), Config::get_id(), dashboard) {
+    let device_key = if needs_new_key { String::new() } else { crate::dashboard::get_device_key() };
+    let enrolled = enroll(&invite_code_from_stdin(), Config::get_id(), device_key, dashboard)
+        .and_then(|enrolled| with_the_key_it_needs(enrolled, needs_new_key));
+    let enrolled = match enrolled {
         Ok(enrolled) => enrolled,
         Err(reason) => {
             println!("{reason}");
@@ -1090,6 +1170,10 @@ pub fn cli_enroll(args: &[String]) -> i32 {
     let done = with_service_stopped(|| store(&enrolled));
     match done {
         Ok(()) => {
+            #[cfg(target_os = "macos")]
+            if needs_new_key {
+                say_what_the_dashboard_changes(&enrolled);
+            }
             println!("Done!");
             0
         }

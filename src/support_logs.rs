@@ -2,7 +2,6 @@ use hbb_common::{
     config::Config,
     lazy_static::lazy_static,
     log,
-    regex::{Captures, Regex},
     ResultType,
 };
 use std::{
@@ -18,16 +17,6 @@ const FILE_TAIL: u64 = 15 * 1024 * 1024;
 const MAX_ZIP: usize = 19 * 1024 * 1024;
 
 lazy_static! {
-    static ref FIELD: Regex = Regex::new(
-        r#"(?i)\b(username|hostname|user_name|device_name|peer_name|my_name|email|password|passwd|pwd|otp|secret|token|[a-z_]*_token|[a-z_]*_key|[a-z_]*_password|[a-z_]*_secret)(\s*[:=]\s*)("(?:[^"\\]|\\.)*"|\[[^\]]*\]|[^\s,;})\]]+)"#
-    )
-    .unwrap();
-    static ref USER_PATH: Regex = Regex::new(r#"(?i)([\\/](?:Users|home)[\\/]+)([^\\/\s"':;,]+)"#).unwrap();
-    static ref SESSION_NAME: Regex = Regex::new(r#"(WindowsSession \{ sid: \d+, name: )"(?:[^"\\]|\\.)*""#).unwrap();
-    static ref USER_WORDS: Regex = Regex::new(r"(?i)\b(with user|of user|for user)\s+[^\s,;:]+").unwrap();
-    static ref EMAIL: Regex = Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").unwrap();
-    static ref IPV4: Regex = Regex::new(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b").unwrap();
-    static ref IPV6: Regex = Regex::new(r"[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}").unwrap();
     static ref JOB: Mutex<Job> = Mutex::new(Job::default());
 }
 
@@ -40,37 +29,7 @@ struct Job {
     zip: Option<Vec<u8>>,
 }
 
-pub fn scrub(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        if line.contains("envs of user") {
-            out.push_str("(line removed)\n");
-            continue;
-        }
-        let line = FIELD.replace_all(line, |c: &Captures| format!("{}{}(removed)", &c[1], &c[2]));
-        let line = USER_PATH.replace_all(&line, "${1}(user)");
-        let line = USER_WORDS.replace_all(&line, "$1 (removed)");
-        let line = SESSION_NAME.replace_all(&line, "${1}(removed)");
-        let line = EMAIL.replace_all(&line, "(email removed)");
-        let line = IPV4.replace_all(&line, |c: &Captures| {
-            let parts: Vec<u32> = (1..=4).filter_map(|i| c[i].parse().ok()).collect();
-            if parts.len() != 4 || parts.iter().any(|p| *p > 255) || parts[0] == 127 || parts == [0, 0, 0, 0] {
-                c[0].to_owned()
-            } else {
-                format!("{}.{}.{}.x", parts[0], parts[1], parts[2])
-            }
-        });
-        let line = IPV6.replace_all(&line, |c: &Captures| match c[0].parse::<std::net::Ipv6Addr>() {
-            Ok(ip) if !ip.is_loopback() && !ip.is_unspecified() => {
-                let s = ip.segments();
-                format!("{:x}:{:x}:{:x}::x", s[0], s[1], s[2])
-            }
-            _ => c[0].to_owned(),
-        });
-        out.push_str(&line);
-    }
-    out
-}
+pub use crate::log_scrub::scrub;
 
 fn dos_time() -> (u16, u16) {
     use hbb_common::chrono::{Datelike, Local, Timelike};

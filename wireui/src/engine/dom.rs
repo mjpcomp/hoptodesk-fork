@@ -13,8 +13,19 @@ new_key_type! { pub struct NodeKey; }
 // window) over-invalidation is harmless.
 static LAYOUT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+static STYLE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub fn bump_layout_epoch() {
     LAYOUT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    STYLE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn bump_inline_style_epoch() {
+    LAYOUT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn style_epoch() -> u64 {
+    STYLE_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn layout_epoch() -> u64 {
@@ -129,7 +140,7 @@ impl Node {
             let parsed = parse_inline_style(value);
             if parsed != self.inline_style {
                 self.inline_style = parsed;
-                bump_layout_epoch();
+                bump_inline_style_epoch();
             }
             return;
         }
@@ -145,11 +156,11 @@ impl Node {
                 } else {
                     slot.1 = value.to_string();
                 }
-                bump_layout_epoch();
+                bump_inline_style_epoch();
             }
         } else {
             self.attrs.push((name.to_string(), value.to_string()));
-            bump_layout_epoch();
+            bump_inline_style_epoch();
         }
     }
 
@@ -157,7 +168,7 @@ impl Node {
         let before = self.attrs.len();
         self.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
         if self.attrs.len() != before {
-            bump_layout_epoch();
+            bump_inline_style_epoch();
         }
     }
 
@@ -258,6 +269,27 @@ impl Document {
         if let Some(p) = self.arena.get_mut(parent) {
             p.children.push(child);
         }
+    }
+
+    pub fn replace_sole_text(&mut self, parent: NodeKey, text: &str) -> bool {
+        let Some(&child) = self.arena.get(parent).and_then(|p| match p.children.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let Some(node) = self.arena.get_mut(child) else {
+            return false;
+        };
+        let NodeKind::Text(content) = &mut node.kind else {
+            return false;
+        };
+        if content != text {
+            content.clear();
+            content.push_str(text);
+            bump_inline_style_epoch();
+        }
+        true
     }
 
     pub fn clear_children(&mut self, parent: NodeKey) {

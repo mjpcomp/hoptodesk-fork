@@ -371,6 +371,23 @@ fn run(session: &Session<RemoteUiHandler>, id: &str, v: &Value) -> Result<Option
                 Ok(Some(json!({ "previous": before.on, "requested": on })))
             }
         },
+        "usb" => match v["action"].as_str().unwrap_or("list") {
+            "list" => Ok(Some(serde_json::from_str(&session.usb_devices()).unwrap_or_else(|_| json!([])))),
+            "share" => {
+                if !session.is_usb_supported() {
+                    return Err("USB devices cannot be shared in this session: this PC must run Windows or Linux, and the remote PC must run Windows and allow USB devices".into());
+                }
+                let device = v["device"].as_str().ok_or("Missing device")?;
+                session.usb_share(device.to_owned());
+                Ok(Some(json!({})))
+            }
+            "stop" => {
+                let id = v["usb_id"].as_i64().ok_or("Missing id")?;
+                session.usb_stop(i32::try_from(id).map_err(|_| "Unknown id")?);
+                Ok(Some(json!({})))
+            }
+            other => Err(format!("Unknown action {other}")),
+        },
         op => Err(format!("Unknown session operation {op}")),
     }
 }

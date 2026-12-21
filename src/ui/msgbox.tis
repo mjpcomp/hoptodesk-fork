@@ -16,6 +16,9 @@ function isNarrowWindow() {
 
 var msgboxTimerFunc = function() {}
 var MSGBOX_ICON_COLUMN = 82;
+function anotherBoxOpened(serial) {
+    return msgbox_serial != serial && last_msgbox_type != "connecting";
+}
 function closeMsgbox() {
     releaseMsgbox();
     self.timer(0, msgboxTimerFunc);
@@ -42,7 +45,9 @@ class MsgboxComponent: Reactor.Component {
     function messageIcon() {
         var t = this.type;
         if (t == "info" || t == "custom-info" || t == "nook-nocancel-hasclose") return "info";
-        if (t == "on-uac" || t == "on-foreground-elevated") return "elevation";
+        if (t == "on-uac" || t == "on-foreground-elevated" || t == "custom-uac-nocancel") return "elevation";
+        if (t == "input-insecure-nocancel-nook-hasyes-hasno" || t == "input-outside-eu-nocancel-nook-hasyes-hasno") return "warning";
+        if (t == "restarting") return "connecting";
         return "";
     }
 
@@ -98,6 +103,9 @@ class MsgboxComponent: Reactor.Component {
         }
         if (name == "question") {
             return <svg viewBox="0 0 512 512"><circle cx="256" cy="256" r="256" fill={color}/><path fill="none" stroke="#fff" stroke-width="48" d="M184 196C184 150 216 118 258 118 302 118 332 148 332 188 332 226 306 242 284 256 264 268 256 282 256 306V318"/><circle cx="256" cy="394" r="30" fill="#fff"/></svg>;
+        }
+        if (name == "warning") {
+            return <svg viewBox="0 0 512 512"><circle cx="256" cy="256" r="256" fill={color}/><g transform="rotate(180 256 256)"><circle cx="256" cy="146" r="34" fill="#fff"/><path fill="#fff" d="M224 216h64v190h-64z"/></g></svg>;
         }
         if (name == "info") {
             return <svg viewBox="0 0 512 512"><circle cx="256" cy="256" r="256" fill={color}/><circle cx="256" cy="146" r="34" fill="#fff"/><path fill="#fff" d="M224 216h64v190h-64z"/></svg>;
@@ -357,8 +365,9 @@ class MsgboxComponent: Reactor.Component {
     event click $(button#skip) {
         var values = this.getValues();
         values.skip = true;
+        var serial = msgbox_serial;
         if (this.callback) this.callback(values);
-		if (this.close) this.close();
+		if (this.close && !anotherBoxOpened(serial)) this.close();
     }
     
     event click $(button#jumplink) {
@@ -392,9 +401,10 @@ class MsgboxComponent: Reactor.Component {
         var values = this.getValues();
         if (this.callback) {
             var self = this;
+            var serial = msgbox_serial;
             var err = this.callback(values, function(a=1, b='') { self.show_progress(a, b); });
             if (!err) {
-                if (this.close) this.close();
+                if (this.close && !anotherBoxOpened(serial)) this.close();
                 return;
             }
             if (err && err.trim()) this.show_progress(false, err);

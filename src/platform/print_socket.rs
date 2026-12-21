@@ -41,6 +41,16 @@ fn read_print_job(mut stream: UnixStream) -> Option<Vec<u8>> {
         log::warn!("Print job refused: the sender is not the print system");
         return None;
     }
+    #[cfg(target_os = "macos")]
+    let shared_sender = if crate::shared_mac::is_host() {
+        let Some(person) = crate::shared_mac::print_job_of_person_at_console(&stream) else {
+            log::warn!("A print job was dropped: it was not printed by the person at the screen");
+            return None;
+        };
+        Some(person)
+    } else {
+        None
+    };
     let _ = stream.set_nonblocking(false);
     let mut data = Vec::new();
     let read = (&mut stream)
@@ -49,19 +59,49 @@ fn read_print_job(mut stream: UnixStream) -> Option<Vec<u8>> {
     match read {
         Ok(_) if data.is_empty() => log::warn!("Empty print job received"),
         Ok(_) if data.len() as u64 > MAX_PRINT_JOB_BYTES => log::warn!("Print job refused: too large"),
+        #[cfg(target_os = "macos")]
+        Ok(_) if shared_sender.is_some() && crate::shared_mac::person_at_console() != shared_sender => {
+            log::warn!("A print job was dropped: the person who printed it left the screen")
+        }
         Ok(_) => return Some(data),
         Err(e) => log::error!("Error reading print data: {}", e),
     }
     None
 }
 
+struct PrivateFolder(std::path::PathBuf);
+
+impl PrivateFolder {
+    fn new() -> ResultType<Self> {
+        use std::os::unix::ffi::OsStringExt;
+        let mut template = b"/tmp/hoptodesk-printer.XXXXXX\0".to_vec();
+        if unsafe { libc::mkdtemp(template.as_mut_ptr() as *mut libc::c_char) }.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        template.pop();
+        Ok(Self(std::ffi::OsString::from_vec(template).into()))
+    }
+}
+
+impl Drop for PrivateFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn bind_open_socket(destination: &std::path::Path) -> ResultType<UnixListener> {
+    let folder = PrivateFolder::new()?;
+    let staged = folder.0.join("sock");
+    let listener = UnixListener::bind(&staged)?;
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o777))?;
+    std::fs::rename(&staged, destination)?;
+    Ok(listener)
+}
+
 pub fn start_print_pipe_server<F: Fn(Vec<u8>) + Send + 'static>(
     callback: F,
 ) -> ResultType<Sender<()>> {
-    let _ = std::fs::remove_file(PRINTER_SOCKET_PATH);
-
-    let listener = UnixListener::bind(PRINTER_SOCKET_PATH)?;
-    std::fs::set_permissions(PRINTER_SOCKET_PATH, std::fs::Permissions::from_mode(0o777))?;
+    let listener = bind_open_socket(std::path::Path::new(PRINTER_SOCKET_PATH))?;
     listener.set_nonblocking(true)?;
 
     let (stop_tx, stop_rx) = channel::<()>();
@@ -97,6 +137,23 @@ pub fn start_print_pipe_server<F: Fn(Vec<u8>) + Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_planted_at_the_socket_name_is_replaced_not_followed() {
+        use std::os::unix::fs::FileTypeExt;
+        let folder = PrivateFolder::new().unwrap();
+        let victim = folder.0.join("victim");
+        std::fs::write(&victim, b"x").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let name = folder.0.join("printer.sock");
+        std::os::unix::fs::symlink(&victim, &name).unwrap();
+        let _listener = bind_open_socket(&name).unwrap();
+        assert_eq!(std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777, 0o600);
+        let socket = std::fs::symlink_metadata(&name).unwrap();
+        assert!(socket.file_type().is_socket());
+        assert_eq!(socket.permissions().mode() & 0o777, 0o777);
+        assert!(UnixStream::connect(&name).is_ok());
+    }
 
     #[test]
     fn only_the_print_system_may_send() {

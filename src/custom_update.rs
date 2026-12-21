@@ -715,6 +715,14 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
+    fn a_download_with_another_checksum_is_refused() {
+        let url = serve_chunks_without_a_size(vec![b"not the release".to_vec()], std::time::Duration::ZERO);
+        let refused = fetch_checked(&url, &"0".repeat(64), "update", "Version 1.0.1").unwrap_err();
+        assert!(refused.contains("does not match"), "{}", refused);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
     fn a_download_that_stops_sending_gives_up() {
         let url = serve_chunks_without_a_size(vec![b"abc".to_vec()], std::time::Duration::from_secs(30));
         let refused = fetch_limited(&url, 4096, "package", std::time::Duration::from_millis(300)).unwrap_err();

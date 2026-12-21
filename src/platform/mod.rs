@@ -67,6 +67,36 @@ pub fn ensure_root_only_folder(dir: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+pub fn private_folder_of(dir: &std::path::Path, owner: u32) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let held = |path: &std::path::Path| {
+        std::fs::symlink_metadata(path)
+            .map_or(false, |meta| meta.is_dir() && (writable_only_by(&meta, 0) || writable_only_by(&meta, owner)))
+    };
+    let existing = dir.ancestors().find(|path| std::fs::symlink_metadata(path).is_ok())?;
+    if !std::fs::canonicalize(existing).ok()?.ancestors().all(held) {
+        return None;
+    }
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).ok()?;
+    let real = std::fs::canonicalize(dir).ok()?;
+    if !real.ancestors().all(held) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(&real).ok()?;
+    if meta.uid() != owner {
+        return None;
+    }
+    if meta.mode() & 0o077 != 0 {
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(meta.mode() & 0o700)).ok()?;
+        let meta = std::fs::symlink_metadata(&real).ok()?;
+        if meta.uid() != owner || meta.mode() & 0o077 != 0 {
+            return None;
+        }
+    }
+    Some(real)
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use hbb_common::{message_proto::CursorData, ResultType};
 
@@ -207,5 +237,49 @@ mod tests {
         println!("current:{:?}", current_resolution(name));
         println!("change:{:?}", change_resolution(name, 2880, 1800));
         println!("resolutions:{:?}", resolutions(name));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod private_folder_tests {
+    use super::private_folder_of;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn me() -> u32 {
+        unsafe { hbb_common::libc::geteuid() }
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("htd-private-{}-{}", name, std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        dir
+    }
+
+    #[test]
+    fn a_new_folder_is_made_private() {
+        let dir = scratch("new");
+        let made = private_folder_of(&dir.join("inner"), me()).expect("a private folder");
+        let mode = std::fs::metadata(&made).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0);
+        assert!(private_folder_of(&dir.join("inner"), me() + 1).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_folder_others_may_change_is_refused_and_one_they_may_read_is_closed() {
+        let dir = scratch("open");
+        let inner = dir.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o757)).unwrap();
+        assert!(private_folder_of(&inner, me()).is_none());
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(private_folder_of(&inner, me()).is_some());
+        assert_eq!(std::fs::metadata(&inner).unwrap().permissions().mode() & 0o777, 0o700);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(private_folder_of(&inner, me()).is_none());
+        assert!(private_folder_of(&dir.join("new"), me()).is_none());
+        assert!(!dir.join("new").exists());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

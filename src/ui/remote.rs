@@ -115,8 +115,6 @@ lazy_static::lazy_static! {
     static ref MCP_TRANSFERS: Mutex<mcp_request::Queue> = Default::default();
     static ref MCP_TUNNELS: Mutex<mcp_request::Queue> = Default::default();
     static ref MCP_TUNNEL_WAITS: Mutex<mcp_request::TunnelWaits> = Default::default();
-    // MCP debug output: TIS writes here, MCP reads for diagnostics
-    static ref MCP_DEBUG: Mutex<String> = Mutex::new(String::new());
     // MCP state result: TIS writes full UI state JSON here, parent reads via temp file
     static ref MCP_STATE_RESULT: Mutex<String> = Mutex::new(String::new());
     static ref SEND_TO_DOWNLOADS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -622,6 +620,7 @@ impl InvokeUiSession for RemoteUiHandler {
         let additions = serde_json::from_str::<serde_json::Value>(data).unwrap_or_default();
         if additions["bound_session"].as_bool() == Some(true) {
             self.call("setBoundSession", &make_args!(true));
+            self.call("setBoundSessionTools", &make_args!(bound_session_tools(&additions)));
         }
         let virtual_display = super::mcp_session::set_virtual_display_from_display_change(&additions);
         super::mcp_session::save_virtual_display_choice_when_host_confirms(virtual_display);
@@ -944,7 +943,6 @@ impl wireui::EventHandler for RemoteSession {
         fn show_my_screen_main_monitor();
         fn return_switched_session();
         fn is_watching_shared_screen();
-        fn remote_print();
         fn tunnel();
         fn lock_screen();
         fn send_windows_shortcut(String);
@@ -981,9 +979,7 @@ impl wireui::EventHandler for RemoteSession {
         fn send_files(i32, i32, String, String, i32, bool, bool);
         fn add_job(i32, i32, String, String, i32, bool, bool);
         fn resume_job(i32, bool);
-        fn get_platform(bool);
         fn get_path_sep(bool);
-        fn get_icon_path(i32, String);
         fn get_char(String, i32);
         fn is_wayland_no_grab();
         fn set_ime_allowed(bool);
@@ -1017,6 +1013,7 @@ impl wireui::EventHandler for RemoteSession {
         fn send_annotation2(Value);
         fn send_annotation_undo();
         fn set_annotation_mode(bool);
+        fn toggle_privacy_mode(String, bool);
         fn set_annotation_key_pause(bool);
         fn is_annotation_fade_supported();
         fn set_dialog_key_pause(bool);
@@ -1025,6 +1022,10 @@ impl wireui::EventHandler for RemoteSession {
         fn get_toggle_option(String);
         fn is_privacy_mode_supported();
         fn is_remote_printing_supported();
+        fn is_usb_supported();
+        fn usb_devices();
+        fn usb_share(String);
+        fn usb_stop(i32);
         fn is_voice_call_supported();
         fn kvm_available();
         fn kvm_start(String, i32);
@@ -1086,8 +1087,6 @@ impl wireui::EventHandler for RemoteSession {
         fn check_mcp_tunnels();
         fn check_mcp_query_state();
         fn write_mcp_state(String, String);
-        fn set_mcp_debug(String);
-        fn get_mcp_debug();
         fn copy_text(String);
     }
 }
@@ -1961,9 +1960,6 @@ impl RemoteSession {
         crate::client::screenshot::handle_screenshot(action)
     }
 
-    fn remote_print(&self) {
-    }
-
     fn get_printer_names(&self) -> Value {
         #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         {
@@ -2195,14 +2191,6 @@ impl RemoteSession {
         }
     }
 
-    fn set_mcp_debug(&self, msg: String) {
-        *MCP_DEBUG.lock().unwrap() = msg;
-    }
-
-    fn get_mcp_debug(&self) -> String {
-        MCP_DEBUG.lock().unwrap().clone()
-    }
-
     fn copy_text(&self, text: String) -> bool {
         super::copy_text(&text)
     }
@@ -2325,4 +2313,11 @@ fn keysym_to_key(code: i32) -> Option<Key> {
         0x1000000..=0x110FFFF => Key::Chr((code - 0x1000000) as _),
         _ => return None,
     })
+}
+
+fn bound_session_tools(additions: &serde_json::Value) -> String {
+    additions["bound_session_tools"]
+        .as_array()
+        .map(|tools| tools.iter().filter_map(|tool| tool.as_str()).collect::<Vec<_>>().join(","))
+        .unwrap_or_default()
 }

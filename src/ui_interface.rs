@@ -30,7 +30,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use crate::{common::SOFTWARE_UPDATE_URL};
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
+use crate::common::SOFTWARE_UPDATE_URL;
 #[cfg(not(any(target_os = "ios")))]
 use crate::ipc;
 
@@ -49,6 +50,7 @@ pub struct UiStatus {
     pub video_conn_count: usize,
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[derive(Debug, Clone, Serialize)]
 pub struct LoginDeviceInfo {
     pub os: String,
@@ -532,6 +534,7 @@ pub fn install_path() -> String {
     return "".to_owned();
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[inline]
 pub fn install_options() -> String {
     #[cfg(windows)]
@@ -588,6 +591,7 @@ pub fn is_installed() -> bool {
     false
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[inline]
 pub fn is_share_rdp() -> bool {
     #[cfg(windows)]
@@ -596,6 +600,7 @@ pub fn is_share_rdp() -> bool {
     return false;
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[inline]
 pub fn set_share_rdp(_enable: bool) {
     #[cfg(windows)]
@@ -670,6 +675,7 @@ pub fn set_multi_session(_enable: bool) {
     crate::platform::windows::set_multi_session(_enable);
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[inline]
 pub fn is_installed_lower_version() -> bool {
     #[cfg(not(windows))]
@@ -906,6 +912,7 @@ pub fn get_error() -> String {
     return "".to_owned();
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[inline]
 pub fn is_login_wayland() -> bool {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -914,6 +921,7 @@ pub fn is_login_wayland() -> bool {
     return false;
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[inline]
 pub fn current_is_wayland() -> bool {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -922,6 +930,7 @@ pub fn current_is_wayland() -> bool {
     return false;
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[inline]
 pub fn get_new_version() -> String {
     (*SOFTWARE_UPDATE_URL
@@ -1013,6 +1022,7 @@ pub fn remove_discovered(id: String) {
     config::LanPeers::store(&peers);
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[inline]
 pub fn get_uuid() -> String {
     crate::encode64(hbb_common::get_uuid())
@@ -1049,6 +1059,7 @@ pub fn change_id(_id: String) {
     *ASYNC_JOB_STATUS.lock().unwrap() = "Not available".to_owned();
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[inline]
 pub fn post_request(url: String, body: String, header: String) {
     *ASYNC_JOB_STATUS.lock().unwrap() = " ".to_owned();
@@ -1212,6 +1223,7 @@ pub fn video_save_directory(root: bool) -> String {
     Default::default()
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[inline]
 pub fn has_hwcodec() -> bool {
     // Has real hardware codec using gpu
@@ -1219,6 +1231,7 @@ pub fn has_hwcodec() -> bool {
         || cfg!(feature = "mediacodec")
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[inline]
 pub fn has_vram() -> bool {
     false
@@ -1234,6 +1247,7 @@ pub fn supported_hwdecodings() -> (bool, bool) {
     (h264, h265)
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[inline]
 pub fn is_root() -> bool {
@@ -1304,6 +1318,7 @@ pub fn get_user_default_option(key: String) -> String {
     UserDefaultConfig::load().get(&key)
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 pub fn get_fingerprint() -> String {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     if Config::get_key_confirmed() {
@@ -1315,6 +1330,7 @@ pub fn get_fingerprint() -> String {
     return ipc::get_fingerprint();
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[inline]
 pub fn get_login_device_info() -> LoginDeviceInfo {
     LoginDeviceInfo {
@@ -1325,9 +1341,61 @@ pub fn get_login_device_info() -> LoginDeviceInfo {
     }
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[inline]
 pub fn get_login_device_info_json() -> String {
     serde_json::to_string(&get_login_device_info()).unwrap_or("{}".to_string())
+}
+
+#[cfg(target_os = "macos")]
+static NEW_PASSWORD_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+pub fn ask_shared_host_for_a_new_password() {
+    NEW_PASSWORD_WANTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(target_os = "macos")]
+fn show_shared_host(status: Option<crate::shared_mac::HostStatus>) {
+    let id = crate::shared_mac::shared_id().unwrap_or_default();
+    let (status_num, password) = match status {
+        Some(host) => (host.online.min(1) as i32, host.one_time_password),
+        None => (-1, String::new()),
+    };
+    *TEMPORARY_PASSWD.lock().unwrap() = password;
+    *UI_STATUS.lock().unwrap() = UiStatus {
+        status_num,
+        #[cfg(not(feature = "flutter"))]
+        key_confirmed: !id.is_empty(),
+        mouse_time: 0,
+        #[cfg(not(feature = "flutter"))]
+        id,
+        #[cfg(feature = "flutter")]
+        video_conn_count: 0,
+    };
+}
+
+#[cfg(target_os = "macos")]
+async fn follow_shared_host(mut rx: mpsc::UnboundedReceiver<ipc::Data>) {
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    *OPTION_SYNCED.lock().unwrap() = true;
+    loop {
+        if let Ok(mut host) = ipc::connect_capture_host(1000).await {
+            loop {
+                let new_password = NEW_PASSWORD_WANTED.swap(false, std::sync::atomic::Ordering::SeqCst);
+                let Some(status) = crate::shared_mac::ask_host(&mut host, new_password).await else {
+                    if new_password {
+                        ask_shared_host_for_a_new_password();
+                    }
+                    break;
+                };
+                show_shared_host(Some(status));
+                sleep(1.).await;
+            }
+        }
+        show_shared_host(None);
+        sleep(1.).await;
+    }
 }
 
 // notice: avoiding create ipc connection repeatedly,
@@ -1335,6 +1403,10 @@ pub fn get_login_device_info_json() -> String {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tokio::main(flavor = "current_thread")]
 async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc::Data>) {
+    #[cfg(target_os = "macos")]
+    if crate::shared_mac::mode_on() {
+        return follow_shared_host(rx).await;
+    }
 	#[cfg(not(feature = "flutter"))]
     let mut key_confirmed = false;
     let mut rx = rx;
@@ -1496,6 +1568,7 @@ pub async fn change_id_shared_(id: String, _old_id: String) -> &'static str {
     err    
 }
 // if it's relay id, return id processed, otherwise return original id
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 pub fn handle_relay_id(id: &str) -> &str {
     if id.ends_with(r"\r") || id.ends_with(r"/r") {
         &id[0..id.len() - 2]
@@ -1504,6 +1577,7 @@ pub fn handle_relay_id(id: &str) -> &str {
     }
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 pub fn support_remove_wallpaper() -> bool {
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
     return crate::platform::WallPaperRemover::support();
@@ -1544,6 +1618,7 @@ pub fn verify_bot(token: String) -> String {
     }
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 pub fn check_hwcodec() {
     #[cfg(feature = "nativecodec")]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

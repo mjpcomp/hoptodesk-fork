@@ -71,7 +71,7 @@ pub fn list_devices() -> Option<Vec<DrmDevice>> {
     )
 }
 
-pub(super) fn device_under_dev_dri(path: &str) -> Option<std::path::PathBuf> {
+pub fn device_under_dev_dri(path: &str) -> Option<std::path::PathBuf> {
     let p = std::fs::canonicalize(path).ok()?;
     if p.parent() == Some(std::path::Path::new("/dev/dri")) {
         Some(p)
@@ -84,6 +84,7 @@ pub struct DrmReader {
     lib: &'static DrmtapLib,
     ctx: *mut drmtap_ctx,
     buf: Vec<u8>,
+    last_fb_id: u32,
 }
 
 impl DrmReader {
@@ -118,7 +119,12 @@ impl DrmReader {
             lib,
             ctx,
             buf: Vec::new(),
+            last_fb_id: 0,
         })
+    }
+
+    pub fn last_fb_id(&self) -> u32 {
+        self.last_fb_id
     }
 
     pub fn grab(&mut self) -> io::Result<(&[u8], usize, usize)> {
@@ -209,6 +215,7 @@ impl DrmReader {
                     std::ptr::copy_nonoverlapping(src.add(y * stride), dst.add(y * w * 4), w * 4);
                 }
             }
+            self.last_fb_id = frame.fb_id;
             (self.lib.frame_release)(self.ctx, &mut frame);
             Ok((&self.buf, w, h))
         }

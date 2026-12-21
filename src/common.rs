@@ -876,6 +876,13 @@ pub fn is_setup(name: &str) -> bool {
     name.to_lowercase().ends_with("install.exe")
 }
 
+pub fn exe_named_quick_support() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase().contains("-qs")))
+        .unwrap_or(false)
+}
+
 /*
 pub fn get_custom_rendezvous_server(custom: String) -> String {
     #[cfg(windows)]

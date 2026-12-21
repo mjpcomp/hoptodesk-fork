@@ -29,7 +29,6 @@ var tmp = handler.get_connect_status();
 var connect_status = tmp[0];
 var service_stopped = handler.get_option("stop-service") == "Y";
 var site_switch = handler.site_switch_state();
-var software_update_url = "";
 var key_confirmed = tmp[1];
 var system_error = "";
 var showingupdate = "";
@@ -37,6 +36,7 @@ var updateShownVersion = "";
 var settingsPanelOpen = false;
 var directBase = "";
 var passwordSettingsOpen = false;
+var passwordDraft = null;
 var dashboard_linked = handler.get_option("dashboard_user_id") != "";
 var manage_many_count = 0;
 
@@ -132,44 +132,8 @@ function createNewConnect(id, type) {
 	app.update();
 }
 
-class ShareRdp: Reactor.Component {
-    function render() {
-        var rdp_shared_string = translate("Enable RDP session sharing");
-        var cls = handler.is_share_rdp()  ? "selected" : "line-through";
-        return <li class={cls}><span>{svg_checkmark}</span>{rdp_shared_string}</li>;
-    }
-
-    function onClick() {
-        handler.set_share_rdp(!handler.is_share_rdp());
-        this.update();
-    }
-}
-
-var direct_server;
-class DirectServer: Reactor.Component {
-    function this() {
-        direct_server = this;
-    }
-
-    function render() {
-        var text = translate("Enable Direct IP Access");
-        var enabled = handler.get_option("direct-server") == "Y";
-        var cls = enabled ? "selected" : "line-through";
-        return <li class={cls} title={translate(text)}><span>{svg_checkmark}</span>{text}{enabled && <EditDirectAccessPort />}</li>;
-    }
-
-    function onClick() {
-        if (is_edit_direct_access_port) {
-            is_edit_direct_access_port = false;
-            return;
-        }
-        handler.set_option("direct-server", handler.get_option("direct-server") == "Y" ? "" : "Y");
-        this.update();
-    }
-}
 
 var myIdMenu;
-var audioInputMenu;
 function audioDefaultSource() {
     var inputs = handler.get_sound_inputs();
     return (inputs.length && inputs[0] == "System Sound") ? "System Sound" : "";
@@ -183,66 +147,6 @@ function audioSourceLabel(name) {
     if (!name) return translate("Default");
     if (name == "System Sound") return translate(name);
     return translate("Microphone") + ": " + name;
-}
-
-class AudioInputs: Reactor.Component {
-    function this() {
-        audioInputMenu = this;
-    }
-
-    function render() {
-        var inputs = handler.get_sound_inputs();
-        if (!inputs.length) return <li style="display:hidden" />;
-        var me = this;
-        self.timer(1ms, function() { me.toggleMenuState() });
-        return <li>{translate('Audio Input')}
-            <menu #audio-input key={inputs.length}>
-                <li #enable-audio><span>{svg_checkmark}</span>{translate("Enable Audio")}</li>
-                <div .separator />
-                {inputs.map(function(name) {
-                return <li id={name}><span>{svg_checkmark}</span>{audioSourceLabel(name)}</li>;
-                })}
-            </menu>
-        </li>;
-    }
-
-    function get_default() {
-        return audioDefaultSource();
-    }
-
-    function get_value() {
-        return handler.get_option("audio-input") || this.get_default();
-    }
-
-    function toggleMenuState() {
-        var el = this.$(li#enable-audio);
-        el.attributes.toggleClass("selected", handler.get_option(el.id) != "N");
-        var v = this.get_value();
-        for (var el in this.$$(menu#audio-input>li)) {
-            if (el.id == 'enable-audio') continue;
-            var selected = el.id == v;
-            el.attributes.toggleClass("selected", selected);
-        }
-    }
-
-    event click $(menu#audio-input>li) (_, me) {
-        var v = me.id;
-        if (v == 'enable-audio') {
-            handler.set_option(v, handler.get_option(v) != 'N' ? 'N' : '');
-        } else {
-          if (v == this.get_value()) return;
-          if (v == this.get_default()) v = "";
-          handler.set_option("audio-input", v);
-        }
-        this.toggleMenuState();
-    }
-};
-
-function getUserName() {
-    try {
-        return JSON.parse(handler.get_local_option("user_info")).name;
-    } catch(e) {}
-    return '';
 }
 
 function updateTheme() {
@@ -530,20 +434,6 @@ class MyIdMenu: Reactor.Component {
 
 }
 
-var is_edit_direct_access_port;
-class EditDirectAccessPort: Reactor.Component {
-    function render() {
-        return <span style="margin-left: 12px; padding: 0 6px; display: inline-block;" .link>{svg_edit}</span>;
-    }
-
-    function onMouse(evt) {
-        if (evt.type == Event.MOUSE_DOWN) {
-            is_edit_direct_access_port = true;
-            editDirectAccessPort();
-        }
-    }
-}
-
 function editDirectAccessPort() {
     var p0 = handler.get_option('direct-access-port');
     var port = p0 ? <input|text name='port' value={p0} .tall /> :
@@ -572,15 +462,11 @@ function showShareLink() {
         <div .form>
             <div>{translate('share_link_tip')}</div>
             <center><img title='QR' style='height:160px; width:160px' src={src} /></center>
-            <center><div #share-link-text .custom-event tabindex="0" title={translate('Copy link')} style='font-family: "Courier New"; font-size: 11px; cursor: pointer; margin-bottom: 0.5em;'>{link}</div></center>
-            <center><button .button #share-link-copy .custom-event>{translate('Copy link')}</button></center>
+            {copyLinkField("share-link", link)}
         </div>
         , "", function(res=null) {
             if (!res) return;
-            if (res.id == "share-link-text" || res.id == "share-link-copy") {
-                var button = $(#share-link-copy);
-                if (button) button.text = translate(handler.copy_text(link) ? 'Copied' : 'Copy failed');
-            }
+            if (res.id == "share-link-text" || res.id == "share-link-copy") copyLinkFromField("share-link", link);
         }, 360);
 }
 
@@ -659,7 +545,7 @@ class App: Reactor.Component
                             </div>
                         </div>
                         {isquicksupport ? <img .footer-featured .qs-featured src="" /> : ""}
-                        <div .sessions-area id="right-pane" style={isquicksupport ? "display:none" : ""}>
+                        <div class={sessionsListFills() ? "sessions-area list-fills" : "sessions-area"} id="right-pane" style={isquicksupport ? "display:none" : ""}>
 							<MultipleSessions @{this.multipleSessions} />
 							<center><img .footer-featured src="" /></center>
                         </div>
@@ -679,8 +565,13 @@ class App: Reactor.Component
                         {!handler.is_custom_build() ? <span #open-dashboard .link tabindex="0">{translate('Dashboard')}</span> : ""}
                     </div> : ""}
                 {settingsPanelOpen ? this.renderSettingsPanel() : ""}
-                {passwordSettingsOpen ? this.renderPasswordSettings() : ""}
+                {passwordSettingsOpen ? this.renderPasswordSettings() : this.forgetPasswordDraft()}
             </div>;
+    }
+
+    function forgetPasswordDraft() {
+        passwordDraft = null;
+        return "";
     }
 
     function renderPasswordSettings() {
@@ -691,6 +582,7 @@ class App: Reactor.Component
         var pwMode = handler.get_option('verification-method');
         if (pwMode != 'use-permanent-password' && pwMode != 'use-temporary-password') pwMode = 'use-both';
         var hideOtp = handler.get_option('hide-password') == 'Y';
+        if (!passwordDraft) passwordDraft = [pw, pw];
 
         return <div #pw-settings-backdrop style={"position:absolute;left:0;top:0;size:*;z-index:100;background:rgba(0,0,0,0.5);" + (isquicksupport ? "padding:8px;" : "")}>
             <div .pw-modal role="dialog" aria-label={translate('Password Settings')} style={isquicksupport ? "width:*;max-height:100%;" : "margin:*;"}>
@@ -712,9 +604,9 @@ class App: Reactor.Component
 
                     <div .pw-modal-section>
                         <div .pw-section-title>{translate('Permanent Password')}</div>
-                        <input|password #pw-input-password .pw-input tabindex="0" aria-label={translate('Password')} value={pw} />
+                        <input|password #pw-input-password .pw-input tabindex="0" aria-label={translate('Password')} value={passwordDraft[0]} />
                         <div .pw-field-label>{translate('Confirm')}</div>
-                        <input|password #pw-input-confirm .pw-input tabindex="0" value={pw} />
+                        <input|password #pw-input-confirm .pw-input tabindex="0" value={passwordDraft[1]} />
                         <div .pw-field-actions>
                             <span #pw-set-error .pw-error />
                             <div style="width:*;" />
@@ -746,6 +638,12 @@ class App: Reactor.Component
         </div>;
     }
 
+    event change $(#pw-input-password) (_, el) {
+        if (passwordDraft) passwordDraft[0] = el.value || "";
+    }
+    event change $(#pw-input-confirm) (_, el) {
+        if (passwordDraft) passwordDraft[1] = el.value || "";
+    }
     event click $(.pw-modal-close) {
         passwordSettingsOpen = false;
         app.update();
@@ -765,6 +663,16 @@ class App: Reactor.Component
         }
         if (p0 != p1) {
             if (errEl) errEl.text = translate("The confirmation is not identical.");
+            return;
+        }
+        if (is_osx && handler.is_shared_mac()) {
+            if (p0.length == 0) {
+                if (errEl) errEl.text = translate("Too short, at least 6 characters.");
+                return;
+            }
+            passwordSettingsOpen = false;
+            app.update();
+            self.timer(100ms, function() { setSharedMacPassword(p0); });
             return;
         }
         handler.set_permanent_password(p0);
@@ -813,6 +721,7 @@ class App: Reactor.Component
             if (id == "relay-443-only") return handler.get_option(id) == "Y";
             if (id == "allow-local-mouse-priority") return handler.get_option(id) == "Y";
             if (id == "enable-terminal") return handler.get_option(id) == "Y";
+            if (id == "enable-usb-devices") return handler.get_option(id) == "Y";
             if (id == "enable-drm-capture") return handler.get_option(id) == "Y";
             if (id == "enable-drm-display-wake") return handler.get_option(id) == "Y";
             return handler.get_option(id) != "N";
@@ -856,6 +765,7 @@ class App: Reactor.Component
                         <div class={settingRowClass("enable-remote-restart")} tabindex="0" id="toggle-enable-remote-restart" title={translate("Remote Restart") + " - " + (isEnabled("enable-remote-restart") ? translate("On") : translate("Off"))}><span .setting-name>{translate("Remote Restart")}</span><div class={"toggle-switch " + toggleClass(isEnabled("enable-remote-restart"))}><div .toggle-knob /></div></div>
                         <div class={settingRowClass("enable-tunnel")} tabindex="0" id="toggle-enable-tunnel" title={translate("TCP Tunneling") + " - " + (isEnabled("enable-tunnel") ? translate("On") : translate("Off"))}><span .setting-name>{translate("TCP Tunneling")}</span><div class={"toggle-switch " + toggleClass(isEnabled("enable-tunnel"))}><div .toggle-knob /></div></div>
                         <div class={settingRowClass("enable-terminal")} tabindex="0" id="toggle-enable-terminal" title={translate("Remote Terminal") + " - " + (isEnabled("enable-terminal") ? translate("On") : translate("Off"))}><span .setting-name>{translate("Remote Terminal")}</span><div class={"toggle-switch " + toggleClass(isEnabled("enable-terminal"))}><div .toggle-knob /></div></div>
+                        {handler.is_usb_sharing_available() ? <div class={settingRowClass("enable-usb-devices")} tabindex="0" id="toggle-enable-usb-devices" title={translate("USB devices") + " - " + (isEnabled("enable-usb-devices") ? translate("On") : translate("Off"))}><span .setting-name>{translate("USB devices")}</span><div class={"toggle-switch " + toggleClass(isEnabled("enable-usb-devices"))}><div .toggle-knob /></div></div> : ""}
                         {(is_win || is_osx || is_linux) && handler.is_remote_printing_available() ? <div class={settingRowClass("enable-remote-printing")} tabindex="0" id="toggle-enable-remote-printing" title={translate("Remote Printing") + " - " + (isEnabled("enable-remote-printing") ? translate("On") : translate("Off"))}><span .setting-name>{translate("Remote Printing")}</span><div class={"toggle-switch " + toggleClass(isEnabled("enable-remote-printing"))}><div .toggle-knob /></div></div> : ""}
                         <div class={settingRowClass("enable-wol")} tabindex="0" id="toggle-enable-wol" title={translate("Wake On LAN") + " - " + (isEnabled("enable-wol") ? translate("On") : translate("Off"))}><span .setting-name>{translate("Wake On LAN")}</span><div class={"toggle-switch " + toggleClass(isEnabled("enable-wol"))}><div .toggle-knob /></div></div>
                     </div>
@@ -880,9 +790,10 @@ class App: Reactor.Component
                         <div .section-label>{translate("Security")}</div>
                         {!handler.is_close_protected() ? <div class={settingRowClass("stop-service")} tabindex="0" id="toggle-stop-service" title={translate("Allow Incoming Connections") + " - " + (serviceOn ? translate("On") : translate("Off"))}><span .setting-name>{translate("Allow Incoming Connections")}</span><div class={"toggle-switch " + toggleClass(serviceOn)}><div .toggle-knob /></div></div> : ""}
                         {is_win && handler.offers_multi_session() ? <div .setting-row tabindex="0" id="toggle-multi-session" title={translate("Multi-user server mode") + " - " + (handler.is_multi_session() ? translate("On") : translate("Off"))}><span .setting-name>{translate("Multi-user server mode")}</span><div class={"toggle-switch " + toggleClass(handler.is_multi_session())}><div .toggle-knob /></div></div> : ""}
+                        {is_osx && handler.offers_shared_mac() ? <div class={handler.shared_mac_managed() ? "setting-row setting-locked" : "setting-row"} tabindex="0" id="toggle-shared-mac" title={translate("Shared Mac mode") + " - " + (handler.shared_mac_managed() ? translate("Set by your organization") : handler.is_shared_mac() ? translate("On") : translate("Off"))}><span .setting-name>{translate("Shared Mac mode")}</span><div class={"toggle-switch " + toggleClass(handler.is_shared_mac())}><div .toggle-knob /></div></div> : ""}
                         {is_win && handler.offers_settings_admin_only() ? <div class={handler.settings_admin_only_by_policy() ? "setting-row setting-locked" : "setting-row"} tabindex="0" id="toggle-settings-admin-only" title={translate("Only administrators can change settings") + " - " + (handler.settings_admin_only() ? translate("On") : translate("Off"))}><span .setting-name>{translate("Only administrators can change settings")}</span><div class={"toggle-switch " + toggleClass(handler.settings_admin_only())}><div .toggle-knob /></div></div> : ""}
                         {is_linux && handler.is_installed() ? <div .setting-row tabindex="0" id="toggle-start-on-boot" title={translate("Start on Boot") + " - " + (handler.is_start_on_boot() ? translate("On") : translate("Off"))}><span .setting-name>{translate("Start on Boot")}</span><div class={"toggle-switch " + toggleClass(handler.is_start_on_boot())}><div .toggle-knob /></div></div> : ""}
-                        <div .setting-row .setting-action tabindex="0" id="action-tfa" title={translate("Two-Factor Authentication") + " - " + (tfaOn ? translate("On") : translate("Off"))}><span .setting-name>{translate("Two-Factor Authentication")}</span><span .setting-value>{tfaOn ? "On" : "Off"}</span></div>
+                        <div .setting-row .setting-action tabindex="0" id="action-tfa" title={translate("Two-Factor Authentication") + " - " + (tfaOn ? translate("On") : translate("Off"))}><span .setting-name>{translate("Two-Factor Authentication")}</span><span .setting-value>{tfaOn ? translate("On") : translate("Off")}</span></div>
                         <div class={settingRowClass("allow-new-otp-after-session")} tabindex="0" id="toggle-allow-new-otp-after-session" title={translate("New password after each session") + " - " + (handler.get_option("allow-new-otp-after-session") == "Y" ? translate("On") : translate("Off"))}><span .setting-name>{translate("New password after each session")}</span><div class={"toggle-switch " + toggleClass(handler.get_option("allow-new-otp-after-session") == "Y")}><div .toggle-knob /></div></div>
                         <div class={settingRowClass("allow-lock-after-session")} tabindex="0" id="toggle-allow-lock-after-session" title={translate("Lock this computer when a session ends") + " - " + (handler.get_option("allow-lock-after-session") == "Y" ? translate("On") : translate("Off"))}><span .setting-name>{translate("Lock this computer when a session ends")}</span><div class={"toggle-switch " + toggleClass(handler.get_option("allow-lock-after-session") == "Y")}><div .toggle-knob /></div></div>
                         <div .setting-row .setting-action tabindex="0" id="action-session-history" title={translate("Connection History")}><span .setting-name>{translate("Connection History")}</span><span .setting-arrow>&#x203A;</span></div>
@@ -898,6 +809,7 @@ class App: Reactor.Component
                         <div class={settingRowClass("multi-monitor-layout") + " setting-action"} tabindex="0" id="action-multi-monitor" title={translate("Multiple Monitors") + " - " + multiMonitorLabel()}><span .setting-name>{translate("Multiple Monitors")}</span><span .setting-value>{multiMonitorLabel()}</span></div>
                         {!handler.is_incoming_only() ? <div class={settingRowClass("default-view-style") + " setting-action"} tabindex="0" id="action-default-view-style" title={translate("Default View Style") + " - " + defaultViewStyleLabel()}><span .setting-name>{translate("Default View Style")}</span><span .setting-value>{defaultViewStyleLabel()}</span></div> : ""}
                         {!handler.is_incoming_only() ? <div class={settingRowClass("confirm-session-close")} tabindex="0" id="toggle-confirm-session-close" title={translate("Confirm before closing a session") + " - " + (confirmCloseOn ? translate("On") : translate("Off"))}><span .setting-name>{translate("Confirm before closing a session")}</span><div class={"toggle-switch " + toggleClass(confirmCloseOn)}><div .toggle-knob /></div></div> : ""}
+                        {!handler.is_incoming_only() ? <div class={settingRowClass("allow-copy-between-sessions")} tabindex="0" id="toggle-allow-copy-between-sessions" title={translate("Copy and paste between remote sessions") + " - " + (handler.get_local_option("allow-copy-between-sessions") == "Y" ? translate("On") : translate("Off"))}><span .setting-name>{translate("Copy and paste between remote sessions")}</span><div class={"toggle-switch " + toggleClass(handler.get_local_option("allow-copy-between-sessions") == "Y")}><div .toggle-knob /></div></div> : ""}
                     </div>
                     <div .settings-section>
                         <div .section-label>{translate("Recording")}</div>
@@ -921,12 +833,18 @@ class App: Reactor.Component
                         <div .setting-row .setting-action tabindex="0" id="action-display-name" title={translate("Display Name") + " - " + (handler.get_local_option("display-name") || translate("Not set"))}><span .setting-name>{translate("Display Name")}</span><span .setting-value>{handler.get_local_option("display-name") || translate("Not set")}</span></div>
                         <div .setting-row .setting-action tabindex="0" id="action-identity-key" title={translate("Show my photo") + " - " + photoSettingValue()}><span .setting-name>{translate("Show my photo")}</span><span .setting-value>{photoSettingValue()}</span></div>
                     </div>
-                    <div .setting-row .setting-action tabindex="0" id="action-check-updates" title={translate("Check for Updates")}><span .setting-name>{translate("Check for Updates")}</span><span .setting-arrow>&#x203A;</span></div>
-                    <div .setting-row .setting-action tabindex="0" id="action-export-settings" title={translate("Export Settings")}><span .setting-name>{translate("Export Settings")}</span><span .setting-arrow>&#x203A;</span></div>
-                    {!isquicksupport ? <div .setting-row .setting-action tabindex="0" id="action-export-connections" title={translate("Export Connections")}><span .setting-name>{translate("Export Connections")}</span><span .setting-arrow>&#x203A;</span></div> : ""}
-                    {!isquicksupport ? <div .setting-row .setting-action tabindex="0" id="action-import-connections" title={translate("Import Connections")}><span .setting-name>{translate("Import Connections")}</span><span .setting-arrow>&#x203A;</span></div> : ""}
-                    {!handler.is_custom_build() ? <div .setting-row .setting-action tabindex="0" id="action-send-logs" title={translate("Send Logs")}><span .setting-name>{translate("Send Logs")}</span><span .setting-arrow>&#x203A;</span></div> : ""}
-                    <div .setting-row .setting-action tabindex="0" id="action-about" title={translate("About") + " " + handler.get_app_name()}><span .setting-name>{translate("About")} {" "} {handler.get_app_name()}</span><span .setting-arrow>&#x203A;</span></div>
+                    <div .settings-section>
+                        <div .section-label>{translate("Backup")}</div>
+                        <div .setting-row .setting-action tabindex="0" id="action-export-settings" title={translate("Export Settings")}><span .setting-name>{translate("Export Settings")}</span><span .setting-arrow>&#x203A;</span></div>
+                        {!isquicksupport ? <div .setting-row .setting-action tabindex="0" id="action-export-connections" title={translate("Export Connections")}><span .setting-name>{translate("Export Connections")}</span><span .setting-arrow>&#x203A;</span></div> : ""}
+                        {!isquicksupport ? <div .setting-row .setting-action tabindex="0" id="action-import-connections" title={translate("Import Connections")}><span .setting-name>{translate("Import Connections")}</span><span .setting-arrow>&#x203A;</span></div> : ""}
+                    </div>
+                    <div .settings-section>
+                        <div .section-label>{translate("Help")}</div>
+                        <div .setting-row .setting-action tabindex="0" id="action-check-updates" title={translate("Check for Updates")}><span .setting-name>{translate("Check for Updates")}</span><span .setting-arrow>&#x203A;</span></div>
+                        {!handler.is_custom_build() ? <div .setting-row .setting-action tabindex="0" id="action-send-logs" title={translate("Send Logs")}><span .setting-name>{translate("Send Logs")}</span><span .setting-arrow>&#x203A;</span></div> : ""}
+                        <div .setting-row .setting-action tabindex="0" id="action-about" title={translate("About") + " " + handler.get_app_name()}><span .setting-name>{translate("About")} {" "} {handler.get_app_name()}</span><span .setting-arrow>&#x203A;</span></div>
+                    </div>
                 </div>
             </div>
         </div>;
@@ -1152,20 +1070,6 @@ class App: Reactor.Component
     }
 }
 
-class InstallMe: Reactor.Component {
-    function render() {
-        return <div .install-me style="margin-top: -4px;">
-            <span />
-            <div id="installtip">{translate('install_tip')}</div>
-            <div><center><button #install-me .button title={translate('Install')}>{translate('Install')}</button></center></div>
-        </div>;
-    }
-
-    event click $(#install-me) {
-        handler.goto_install();
-    }
-}
-
 class EmptyMe: Reactor.Component {
     function render() {
         return <div .empty-brand>
@@ -1305,47 +1209,6 @@ class PasswordEyeArea : Reactor.Component {
         if (handler.get_option('verification-method') == 'use-permanent-password' || handler.get_option('hide-password') == 'Y') return;
         var pw = password_cache[0] || "";
         if (pw && pw != "-") { handler.copy_text(pw); }
-    }
-}
-
-var temporaryPasswordLengthMenu;
-class TemporaryPasswordLengthMenu: Reactor.Component {
-    function this() {
-        temporaryPasswordLengthMenu = this;
-    }
-
-    function render() {
-        if (!this.show) return <li />;
-        var me = this;
-        var method = handler.get_option('verification-method');
-        self.timer(1ms, function() { me.toggleMenuState() });
-        return <li disabled={ method == 'use-permanent-password' ? "true" : "false" }>{translate("One-time password length")}
-            <menu #temporary-password-length>
-                <li #temporary-password-length-6><span>{svg_checkmark}</span>6</li>
-                <li #temporary-password-length-8><span>{svg_checkmark}</span>8</li>
-                <li #temporary-password-length-10><span>{svg_checkmark}</span>10</li>
-            </menu>
-        </li>;
-    }
-
-    function toggleMenuState() {
-        var length = handler.get_option("temporary-password-length");
-        var index = ['6', '8', '10'].indexOf(length);
-        if (index < 0) index = 0;
-        for (var (i, el) in this.$$(menu#temporary-password-length>li)) {
-            el.attributes.toggleClass("selected", i == index);
-        }
-    }
-
-    event click $(menu#temporary-password-length>li) (_, me) {
-        var length = me.id.substring('temporary-password-length-'.length);
-        var old_length = handler.get_option('temporary-password-length');
-        if (length != old_length) {
-            handler.set_option('temporary-password-length', length);
-            handler.update_temporary_password();
-            this.toggleMenuState();
-            passwordArea.update();
-        }
     }
 }
 
@@ -1721,13 +1584,130 @@ function onlyFromThisComputer(settingName, apply) {
     });
 }
 
-var settingsOfThisUser = ["toggle-multi-session", "toggle-settings-admin-only", "action-default-view-style", "toggle-confirm-session-close", "toggle-allow-auto-record-outgoing", "action-open-recordings", "action-recordings-folder", "action-language", "action-check-updates", "action-mac-permissions", "action-microphone-access", "action-about", "action-display-name", "action-export-connections", "action-import-connections", "action-export-settings"];
+var settingsOfThisUser = ["toggle-multi-session", "toggle-settings-admin-only", "action-default-view-style", "toggle-confirm-session-close", "toggle-allow-auto-record-outgoing", "toggle-allow-copy-between-sessions", "action-open-recordings", "action-recordings-folder", "action-language", "action-check-updates", "action-mac-permissions", "action-microphone-access", "action-about", "action-display-name", "action-export-connections", "action-import-connections", "action-export-settings"];
 
 function serverSettingLocked(id) {
     if (!handler.server_settings_locked() || settingsOfThisUser.indexOf(id) >= 0) return false;
     closeSettingsPanel();
-    msgbox("custom-nocancel-dismissible", translate("Settings"), translate(settingsLockedMessage()));
+    msgbox("custom-nocancel-dismissible|info", translate("Settings"), translate(settingsLockedMessage()));
     return true;
+}
+
+function sharedMacEscape(text) {
+    var out = "";
+    for (var i = 0; i < text.length; i++) {
+        var ch = text.charAt(i);
+        if (ch == "&") out += "&amp;";
+        else if (ch == "<") out += "&lt;";
+        else if (ch == ">") out += "&gt;";
+        else if (ch == "\n") out += "<br/>";
+        else out += ch;
+    }
+    return out;
+}
+
+function sharedMacPasswordForm(intro) {
+    return "<div .form><div style='margin-bottom: 10px; line-height: 1.5em;'>" + intro + "</div> \
+        <div>" + translate("Password") + "</div> \
+        <input|password name='password' .outline-focus style='width: *; margin-bottom: 8px;' /> \
+        <div>" + translate("Confirm") + "</div> \
+        <input|password name='confirm' style='width: *; margin-bottom: 8px;' />";
+}
+
+function sharedMacPasswordProblem(res) {
+    var p0 = (res.password || "").trim();
+    if (p0.length < 6) return translate("Too short, at least 6 characters.");
+    if (p0 != (res.confirm || "").trim()) return translate("The confirmation is not identical.");
+    return "";
+}
+
+function askSharedMac(action, password, code) {
+    var answer = JSON.parse(handler.switch_shared_mac(action, password, code, translate("HopToDesk wants to change Shared Mac mode.")) || "{}");
+    if (answer.canceled) return null;
+    return answer;
+}
+
+function sharedMacNoChange(answer, text) {
+    var notes = answer.notes || [];
+    if (notes.indexOf("managed") >= 0) text = translate("Your organization manages Shared Mac mode on this Mac.");
+    var detail = answer.detail ? "<div style='margin-top: 8px; color: #6C757D; font-size: 0.9em;'>" + sharedMacEscape(answer.detail) + "</div>" : "";
+    msgbox("custom-nocancel-dismissible|info", translate("Shared Mac mode"), "<div .form><div>" + text + "</div>" + detail + "</div>", "", function() {}, 240);
+}
+
+function sharedMacLinkText(answer, codeGiven) {
+    var notes = answer.notes || [];
+    if (notes.indexOf("linked") >= 0) return translate("This Mac is linked to your dashboard.");
+    if (notes.indexOf("not-linked") >= 0) return translate("The dashboard link was not made. Check the code and try again.");
+    if (codeGiven) return "";
+    return translate("To see this Mac in your dashboard, link it with the code from Link again in its device menu.");
+}
+
+function askSharedMacOn() {
+    msgbox("custom|question", translate("Shared Mac mode"), sharedMacPasswordForm(translate("All users of this Mac share one HopToDesk ID. A technician reaches whoever is at the screen, or the login window.") + "<br/>" + translate("Passwords set before stop working. Set the password for remote access here. Only a Mac administrator can change it later.")) + " \
+        <div>" + translate("Dashboard link code (optional)") + "</div> \
+        <input|text name='code' style='width: *;' /> \
+        </div>", "", function(res=null) {
+        if (!res) return;
+        var problem = sharedMacPasswordProblem(res);
+        if (problem) return problem;
+        var password = res.password.trim();
+        var code = (res.code || "").trim();
+        self.timer(100ms, function() {
+            var answer = askSharedMac("on", password, code);
+            if (!answer) return;
+            if (answer.exit != 0) {
+                sharedMacNoChange(answer, translate("Shared Mac mode was not changed."));
+                return;
+            }
+            var link = sharedMacLinkText(answer, code != "");
+            var text = translate("Shared Mac mode is on. Every user of this Mac now has the ID {id}.").replace("{id}", answer.id || "");
+            msgbox("custom-nocancel|success", translate("Shared Mac mode"), "<div .form><div>" + text + "</div>" + (link ? "<div style='margin-top: 8px;'>" + link + "</div>" : "") + "</div>", "", function() { handler.open_window_again(); }, 220);
+        });
+    }, 460);
+}
+
+function askSharedMacOff() {
+    msgbox("custom|question", translate("Shared Mac mode"), "<div .form><div>" + translate("Each user of this Mac gets their own HopToDesk ID again. The shared ID goes offline.") + "</div></div>", "", function(res=null) {
+        if (!res) return;
+        self.timer(100ms, function() {
+            var answer = askSharedMac("off", "", "");
+            if (!answer) return;
+            if (answer.exit != 0) {
+                sharedMacNoChange(answer, translate("Shared Mac mode was not changed."));
+                return;
+            }
+            msgbox("custom-nocancel|success", translate("Shared Mac mode"), translate("Shared Mac mode is off."), "", function() { handler.open_window_again(); });
+        });
+    }, 200);
+}
+
+function setSharedMacPassword(password) {
+    var answer = askSharedMac("password", password, "");
+    if (!answer) return;
+    if (answer.exit != 0) {
+        sharedMacNoChange(answer, translate("The password was not changed."));
+        return;
+    }
+    msgbox("custom-nocancel-dismissible|success", translate("Password Settings"), translate("The password is set."), "", function() {});
+}
+
+function askSharedMacLink() {
+    msgbox("custom|question", translate("Dashboard"), "<div .form><div style='margin-bottom: 10px; line-height: 1.5em;'>" + translate("Use the code from Link again in this Mac's device menu, or an invite code for a new device.") + "</div> \
+        <input|text name='code' .outline-focus style='width: *;' /> \
+        </div>", "", function(res=null) {
+        if (!res) return;
+        var code = (res.code || "").trim();
+        if (!code) return translate("Enter a code.");
+        self.timer(100ms, function() {
+            var answer = askSharedMac("link", "", code);
+            if (!answer) return;
+            if (answer.exit != 0) {
+                sharedMacNoChange(answer, translate("The dashboard link was not made. Check the code and try again."));
+                return;
+            }
+            msgbox("custom-nocancel-dismissible|success", translate("Dashboard"), translate("This Mac is linked to your dashboard."), "", function() {});
+        });
+    }, 240);
 }
 
 function settingsLockedMessage() {
@@ -1737,8 +1717,8 @@ function settingsLockedMessage() {
 
 function handleSettingsToggle(id, localInputConfirmed = false) {
     var optionId = id.replace("toggle-", "");
-    var protectedSettings = ["enable-keyboard", "enable-clipboard", "enable-file-transfer", "enable-remote-restart", "silent-connections", "multi-session"];
-    var protectedNames = ["Keyboard/Mouse", "Clipboard", "File Transfer", "Remote Restart", "Silent Connections", "Multi-user server mode"];
+    var protectedSettings = ["enable-keyboard", "enable-clipboard", "enable-file-transfer", "enable-remote-restart", "silent-connections", "multi-session", "allow-copy-between-sessions", "enable-usb-devices", "shared-mac"];
+    var protectedNames = ["Keyboard/Mouse", "Clipboard", "File Transfer", "Remote Restart", "Silent Connections", "Multi-user server mode", "Copy and paste between remote sessions", "USB devices", "Shared Mac mode"];
     var protectedIndex = protectedSettings.indexOf(optionId);
     if (protectedIndex >= 0 && !localInputConfirmed) {
         onlyFromThisComputer(protectedNames[protectedIndex], function() { handleSettingsToggle(id, true); });
@@ -1755,9 +1735,13 @@ function handleSettingsToggle(id, localInputConfirmed = false) {
         handler.set_multi_session(turningOn);
         if (turningOn && handler.is_multi_session()) {
             closeSettingsPanel();
-            msgbox("custom-nocancel-dismissible", translate("Multi-user server mode"), translate("Multi-user server mode is on. Open HopToDesk as an administrator, set a new permanent password and set up two-factor authentication again."));
+            msgbox("custom-nocancel-dismissible|info", translate("Multi-user server mode"), translate("Multi-user server mode is on. Open HopToDesk as an administrator, set a new permanent password and set up two-factor authentication again."));
             return;
         }
+    } else if (optionId == "shared-mac") {
+        closeSettingsPanel();
+        self.timer(100ms, handler.is_shared_mac() ? askSharedMacOff : askSharedMacOn);
+        return;
     } else if (optionId == "allow-darktheme") {
         handler.set_option("allow-darktheme", handler.get_option("allow-darktheme") == "Y" ? "" : "Y");
         updateTheme();
@@ -1784,6 +1768,8 @@ function handleSettingsToggle(id, localInputConfirmed = false) {
         handler.set_option("enable-audio", handler.get_option("enable-audio") != "N" ? "N" : "");
     } else if (optionId == "enable-terminal") {
         handler.set_option("enable-terminal", handler.get_option("enable-terminal") == "Y" ? "" : "Y");
+    } else if (optionId == "enable-usb-devices") {
+        handler.set_option("enable-usb-devices", handler.get_option("enable-usb-devices") == "Y" ? "" : "Y");
     } else if (optionId == "enable-easy-access") {
         closeSettingsPanel();
         self.timer(100ms, showDashboardLinkDialog);
@@ -1806,7 +1792,7 @@ function handleSettingsToggle(id, localInputConfirmed = false) {
         }
     } else if (optionId == "confirm-session-close") {
         handler.set_confirm_session_close(!handler.confirm_session_close());
-    } else if (optionId == "allow-auto-record-outgoing") {
+    } else if (optionId == "allow-auto-record-outgoing" || optionId == "allow-copy-between-sessions") {
         handler.set_local_option(optionId, handler.get_local_option(optionId) == "Y" ? "" : "Y");
     } else if (optionId.indexOf("allow-") == 0) {
         handler.set_option(optionId, handler.get_option(optionId) == "Y" ? "" : "Y");
@@ -2034,7 +2020,33 @@ function showIdentityKeyDialog() {
         }, 240, 500, false, "size: *; margin: 0;");
 }
 
-function showDashboardLinkDialog() {
+function linkToDashboard(code, then = null) {
+    if (!handler.start_invite_link(code)) return;
+    var watching = true;
+    msgbox("custom-nocancel-nook-hasclose|info", translate("Dashboard"),
+        translate("Linking to dashboard... This device will appear in the dashboard shortly."),
+        "", function() { watching = false; });
+    function check() {
+        if (!watching) return false;
+        var job = {};
+        try { job = JSON.parse(handler.invite_link_status()); } catch (e) {}
+        if (job.state == "linking") return true;
+        if (job.state == "linked") {
+            msgbox("custom-nocancel-nook-hasclose-dismissible|success", translate("Dashboard"),
+                translate("This device is linked to a dashboard."), "", function() { if (then) then(); });
+        } else if (job.state == "failed") {
+            showDashboardLinkDialog(job.problem);
+        }
+        return false;
+    }
+    self.timer(500ms, check);
+}
+
+function showDashboardLinkDialog(problem = "") {
+    if (is_osx && handler.is_shared_mac()) {
+        askSharedMacLink();
+        return;
+    }
     var isLinked = handler.get_option("dashboard_user_id") != "";
     if (isLinked) {
         var dashId = handler.get_option("dashboard_user_id");
@@ -2067,7 +2079,7 @@ function showDashboardLinkDialog() {
                 }
             }, 220, 500, false, "size: *; margin: 0;");
     } else {
-        var linkError = handler.take_dashboard_link_error();
+        var linkError = problem || handler.last_link_refusal();
         msgbox("custom-dashboard-link-dismissible", translate("Dashboard"),
             "<div .form>" +
             (linkError ? "<div style='color:#D9534F; margin-bottom:0.5em;'>" + translate(linkError) + "</div>" : "") +
@@ -2082,16 +2094,9 @@ function showDashboardLinkDialog() {
                     var code = (res.invite_code || "").replace(/\s/g, "");
                     if (code.length == 0) return;
                     if (!validateInviteCode(code)) {
-                        msgbox("custom-error", translate("Error"), translate("Invalid invite code. Must be 16 characters (letters and numbers)."));
-                        return;
+                        return translate("Invalid invite code. Must be 16 characters (letters and numbers).");
                     }
-                    var problem = handler.check_invite_code(code);
-                    if (problem) {
-                        msgbox("custom-error", translate("Error"), translate(problem));
-                        return;
-                    }
-                    handler.set_option("invite_code", code);
-                    msgbox("custom-success-noedit|success", translate("Dashboard"), translate("Linking to dashboard... This device will appear in the dashboard shortly."));
+                    linkToDashboard(code, showSettingsPanel);
                 }
             }, 240, 500, false, "size: *; margin: 0;");
     }
@@ -2118,13 +2123,7 @@ function offerInviteFile() {
                 handler.set_local_option("invite-file-declined", offer.code);
                 return;
             }
-            var problem = handler.check_invite_code(offer.code);
-            if (problem) {
-                msgbox("custom-error", translate("Error"), translate(problem));
-                return;
-            }
-            handler.set_option("invite_code", offer.code);
-            msgbox("custom-success-noedit|success", translate("Dashboard"), translate("Linking to dashboard... This device will appear in the dashboard shortly."));
+            linkToDashboard(offer.code);
         }, 220, 500);
 }
 
@@ -2468,7 +2467,7 @@ function showUpdatePopup() {
 
 function showUpdateInstalling() {
 	showingupdate = "1";
-	msgbox("custom-nocancel-nook", translate("Update Available"), "<div .form><div>" + translate("Installing ...") + "</div></div>", "", function() {});
+	msgbox("custom-nocancel-nook|download", translate("Update Available"), translate("Installing ..."), "", function() {});
 	self.timer(2s, function() {
 		var state = handler.update_install_state();
 		if (state == "installing") return true;
@@ -2547,7 +2546,7 @@ function checkConnectStatus() {
         }
         if (handler.take_server_setting_refused()) {
             closeSettingsPanel();
-            msgbox("custom-nocancel-dismissible", translate("Settings"), translate("To change settings on this server, open HopToDesk as an administrator"));
+            msgbox("custom-nocancel-dismissible|info", translate("Settings"), translate("To change settings on this server, open HopToDesk as an administrator"));
         }
         var tmp = !!handler.get_option("stop-service");
 
@@ -2600,14 +2599,6 @@ function checkConnectStatus() {
 }
 
 checkConnectStatus();
-
-function set_local_user_info(user) {
-    var user_info = {name: user.name};
-    if (user.status) {
-        user_info.status = user.status;
-    }
-    handler.set_local_option("user_info", JSON.stringify(user_info));
-}
 
 
 

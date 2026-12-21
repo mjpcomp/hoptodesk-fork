@@ -1,4 +1,9 @@
-use hbb_common::{config::Config, log, tokio::sync::Mutex as AsyncMutex};
+use hbb_common::{
+    config::{Config, PeerConfig},
+    log,
+    tokio::sync::Mutex as AsyncMutex,
+};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 pub const ARG: &str = "--session-network";
@@ -10,6 +15,7 @@ pub const LINK_MARKER: &str = "sessionnetworkeu";
 const EU_SIGNAL_HOST: &str = "signal-euonly.hoptodesk.com";
 const EU_CACHE_FILE: &str = "api-cache-eu.json";
 const OUTSIDE_FLAG: &str = "outside_connections_after_warning";
+const PEER_NETWORK_OPTION: &str = "session-network";
 
 const OWN_NETWORK: u8 = 0;
 const EU_NETWORK: u8 = 1;
@@ -19,6 +25,7 @@ static MODE: AtomicU8 = AtomicU8::new(OWN_NETWORK);
 static OUTSIDE_AGREED: AtomicBool = AtomicBool::new(false);
 static OUTSIDE_DECLINED: AtomicBool = AtomicBool::new(false);
 static OUTSIDE_RECORDED: AtomicBool = AtomicBool::new(false);
+static EU_LOOKUP_TRIED: AtomicBool = AtomicBool::new(false);
 static STANDARD_DOCUMENT: AsyncMutex<Option<serde_json::Value>> = AsyncMutex::const_new(None);
 static EU_DOCUMENT: AsyncMutex<Option<serde_json::Value>> = AsyncMutex::const_new(None);
 
@@ -67,6 +74,42 @@ pub fn apply(name: &str) {
     }
 }
 
+pub fn apply_remembered(peer_id: &str) {
+    if MODE.load(Ordering::SeqCst) != OWN_NETWORK {
+        return;
+    }
+    let remembered = PeerConfig::load(peer_id).options.get(PEER_NETWORK_OPTION).cloned();
+    if remembered.as_deref() == Some(EU) {
+        apply(EU);
+    }
+}
+
+pub fn start_session(peer_id: &str) {
+    EU_LOOKUP_TRIED.store(false, Ordering::SeqCst);
+    OUTSIDE_AGREED.store(false, Ordering::SeqCst);
+    OUTSIDE_DECLINED.store(false, Ordering::SeqCst);
+    OUTSIDE_RECORDED.store(false, Ordering::SeqCst);
+    if MODE
+        .compare_exchange(STANDARD_NETWORK, OWN_NETWORK, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        crate::turn_client::forget_servers();
+    }
+    apply_remembered(peer_id);
+}
+
+pub fn remember(options: &mut HashMap<String, String>) {
+    match MODE.load(Ordering::SeqCst) {
+        EU_NETWORK => {
+            options.insert(PEER_NETWORK_OPTION.to_owned(), EU.to_owned());
+        }
+        OWN_NETWORK => {
+            options.remove(PEER_NETWORK_OPTION);
+        }
+        _ => {}
+    }
+}
+
 fn mode() -> u8 {
     let mode = MODE.load(Ordering::SeqCst);
     if mode == STANDARD_NETWORK && !outside_allowed() {
@@ -84,6 +127,27 @@ pub fn leave() {
         .is_ok()
     {
         log::info!("Peer found on this app's own network, not on the EU only network");
+    }
+}
+
+pub fn look_on_eu() -> bool {
+    if MODE.load(Ordering::SeqCst) != OWN_NETWORK
+        || app_has_own_network()
+        || EU_LOOKUP_TRIED.swap(true, Ordering::SeqCst)
+    {
+        return false;
+    }
+    MODE.store(EU_NETWORK, Ordering::SeqCst);
+    log::info!("Peer not found on the standard network, looking on the EU only network");
+    true
+}
+
+pub fn back_to_own() {
+    if MODE
+        .compare_exchange(EU_NETWORK, OWN_NETWORK, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        log::info!("Peer not found on the EU only network either");
     }
 }
 

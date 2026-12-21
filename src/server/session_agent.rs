@@ -86,6 +86,13 @@ async fn serve() {
     let stays = crate::shared_mac::mode_on();
     if stays {
         log::info!("Shared Mac mode: user {} offers its screen to the root service", uid);
+        super::shared_tools::start_user_side(uid);
+        if uid != 0 {
+            super::shared_files::start_user_side(uid);
+            super::shared_terminal::start_user_side(uid);
+            super::shared_tunnel::start_user_side(uid);
+            super::shared_window::start_user_side(uid);
+        }
     }
     loop {
         let started = Instant::now();
@@ -164,7 +171,8 @@ fn accept_session(technician_id: String, technician_name: String, record: bool) 
 
 #[cfg(target_os = "macos")]
 fn accept_session(_technician_id: String, _technician_name: String, record: bool) -> bool {
-    !record
+    super::connection::set_agent_stream_recordable(record);
+    true
 }
 
 async fn serve_host<T>(conn: &mut ipc::ConnectionTmpl<T>, sid: u32)
@@ -261,6 +269,8 @@ where
         s.add_connection(inner.clone(), &noperms, display);
     }
     let layout = super::display_service::current_displays_msg().map(mark_bound_session);
+    #[cfg(target_os = "macos")]
+    let layout = layout.map(with_own_encoding);
     let switch = video_service::make_display_changed_msg(
         display,
         None,
@@ -278,6 +288,13 @@ where
     #[cfg(target_os = "macos")]
     let _cursor_tracker = super::input_service::try_start_record_cursor_pos();
     log::info!("Session agent: streaming display {} to conn {}", display, conn_id);
+    let mut files_on = false;
+    #[cfg(all(target_os = "macos", feature = "unix-file-copy-paste"))]
+    let file_clips = ::clipboard::get_rx_cliprdr_server(conn_id);
+    #[cfg(all(target_os = "macos", feature = "unix-file-copy-paste"))]
+    let mut rx_clip = file_clips.lock().await;
+    #[cfg(not(all(target_os = "macos", feature = "unix-file-copy-paste")))]
+    let (_tx_clip, mut rx_clip) = tokio::sync::mpsc::unbounded_channel::<()>();
     loop {
         tokio::select! {
             Some((instant, msg)) = rx_video.recv() => {
@@ -293,12 +310,42 @@ where
                     break;
                 }
             }
+            Some(clip) = rx_clip.recv() => {
+                let Some(msg) = copied_files_for_viewer(clip, files_on) else { continue };
+                let Ok(bytes) = msg.write_to_bytes() else { continue };
+                if conn.send_raw(bytes.into()).await.is_err() {
+                    break;
+                }
+            }
             res = conn.next_raw() => {
                 match res {
                     Ok(raw) => {
                         if let Ok(msg) = hbb_common::message_proto::Message::parse_from_bytes(&raw) {
+                            #[cfg(target_os = "macos")]
+                            if draw_for_viewer(&msg, conn_id) {
+                                continue;
+                            }
+                            #[cfg(target_os = "macos")]
+                            if let Some(answer) = answer_privacy_request(&msg, conn_id).await {
+                                if let Ok(bytes) = answer.write_to_bytes() {
+                                    conn.send_raw(bytes.into()).await.ok();
+                                }
+                                continue;
+                            }
                             if let Some((name, enabled)) = permission_switch(&msg) {
                                 server.write().unwrap().subscribe(name, inner.clone(), enabled);
+                                if is_file_clipboard(name) {
+                                    files_on = enabled;
+                                    if !enabled {
+                                        forget_copied_files(conn_id);
+                                    }
+                                }
+                            } else if let Some(replies) = serve_copied_files(&msg, conn_id, files_on) {
+                                for reply in replies {
+                                    if let Ok(bytes) = reply.write_to_bytes() {
+                                        conn.send_raw(bytes.into()).await.ok();
+                                    }
+                                }
                             } else if handle_view_request(&server, &msg, conn_id, &screenshot_tx) {
                             } else if let Some(replies) = handle_display_request(&server, &inner, &msg) {
                                 for reply in replies {
@@ -323,6 +370,14 @@ where
     {
         input.stop().await;
         super::input_service::try_stop_record_cursor_pos();
+        end_privacy_of(conn_id);
+        crate::whiteboard::unregister_whiteboard(crate::whiteboard::get_key_draw(conn_id));
+    }
+    forget_copied_files(conn_id);
+    #[cfg(all(target_os = "macos", feature = "unix-file-copy-paste"))]
+    {
+        drop(rx_clip);
+        ::clipboard::remove_channel_by_conn_id(conn_id);
     }
     server.write().unwrap().remove_connection(&inner);
     Encoder::update(EncodingUpdate::Remove(conn_id));
@@ -379,6 +434,78 @@ impl InputThread {
     }
 }
 
+#[cfg(target_os = "macos")]
+async fn answer_privacy_request(
+    msg: &hbb_common::message_proto::Message,
+    conn_id: i32,
+) -> Option<hbb_common::message_proto::Message> {
+    use hbb_common::message_proto::{back_notification::PrivacyModeState, message, misc};
+    let Some(message::Union::Misc(m)) = &msg.union else {
+        return None;
+    };
+    let Some(misc::Union::TogglePrivacyMode(t)) = &m.union else {
+        return None;
+    };
+    if !t.on {
+        return Some(super::Connection::turn_off_privacy_to_msg(conn_id));
+    }
+    if !crate::shared_mac::is_person(unsafe { hbb_common::libc::geteuid() } as u32) {
+        return Some(crate::common::make_privacy_mode_msg(PrivacyModeState::PrvNotSupported, t.impl_key.clone()));
+    }
+    let answer = match crate::privacy_mode::turn_on_privacy(&t.impl_key, conn_id).await {
+        Some(Ok(true)) => {
+            log::info!("Session agent: privacy mode is on for conn {}", conn_id);
+            crate::common::make_privacy_mode_msg(PrivacyModeState::PrvOnSucceeded, t.impl_key.clone())
+        }
+        Some(Ok(false)) => crate::common::make_privacy_mode_msg(PrivacyModeState::PrvOnFailedPlugin, t.impl_key.clone()),
+        Some(Err(e)) => {
+            log::error!("Session agent: privacy mode did not turn on for conn {}: {}", conn_id, e);
+            crate::common::make_privacy_mode_msg_with_details(PrivacyModeState::PrvOnFailed, e.to_string(), t.impl_key.clone())
+        }
+        None => crate::common::make_privacy_mode_msg(PrivacyModeState::PrvNotSupported, t.impl_key.clone()),
+    };
+    Some(answer)
+}
+
+#[cfg(target_os = "macos")]
+fn draw_for_viewer(msg: &hbb_common::message_proto::Message, conn_id: i32) -> bool {
+    use crate::whiteboard::{self, CustomEvent};
+    use hbb_common::message_proto::{annotation, message, misc};
+    let Some(message::Union::Misc(m)) = &msg.union else {
+        return false;
+    };
+    let Some(misc::Union::Annotation(a)) = &m.union else {
+        return false;
+    };
+    if !crate::shared_mac::is_person(unsafe { hbb_common::libc::geteuid() } as u32) {
+        return true;
+    }
+    let key = whiteboard::get_key_draw(conn_id);
+    match &a.union {
+        Some(annotation::Union::Active(true)) => whiteboard::register_whiteboard(key),
+        Some(annotation::Union::Active(false)) => whiteboard::unregister_whiteboard(key),
+        Some(annotation::Union::Shape(s)) => whiteboard::update_whiteboard(key, CustomEvent::Shape(whiteboard::shape_of(s))),
+        Some(annotation::Union::Undo(_)) => whiteboard::update_whiteboard(key, CustomEvent::Undo),
+        Some(annotation::Union::Clear(_)) => whiteboard::update_whiteboard(key, CustomEvent::Clear),
+        _ => {}
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn end_privacy_of(conn_id: i32) {
+    if crate::privacy_mode::get_privacy_mode_conn_id() != Some(conn_id) {
+        return;
+    }
+    match crate::privacy_mode::turn_off_privacy(conn_id, None) {
+        Some(Err(e)) => {
+            log::error!("Session agent: privacy mode of conn {} did not turn off cleanly: {}", conn_id, e);
+            crate::privacy_mode::clear();
+        }
+        _ => log::info!("Session agent: privacy mode of conn {} is off", conn_id),
+    }
+}
+
 fn permission_switch(msg: &hbb_common::message_proto::Message) -> Option<(&'static str, bool)> {
     use hbb_common::message_proto::{message, misc, permission_info::Permission};
     let Some(message::Union::Misc(m)) = &msg.union else {
@@ -390,8 +517,94 @@ fn permission_switch(msg: &hbb_common::message_proto::Message) -> Option<(&'stat
     match p.permission.enum_value() {
         Ok(Permission::Clipboard) => Some((crate::clipboard::CLIPBOARD_NAME, p.enabled)),
         Ok(Permission::Audio) => Some((super::audio_service::NAME, p.enabled)),
+        #[cfg(all(target_os = "macos", feature = "unix-file-copy-paste"))]
+        Ok(Permission::File) => Some((crate::clipboard::FILE_CLIPBOARD_NAME, p.enabled)),
         _ => None,
     }
+}
+
+#[cfg(all(target_os = "macos", feature = "unix-file-copy-paste"))]
+fn is_file_clipboard(name: &str) -> bool {
+    name == crate::clipboard::FILE_CLIPBOARD_NAME
+}
+
+#[cfg(not(all(target_os = "macos", feature = "unix-file-copy-paste")))]
+fn is_file_clipboard(_name: &str) -> bool {
+    false
+}
+
+#[cfg(all(target_os = "macos", feature = "unix-file-copy-paste"))]
+fn forget_copied_files(conn_id: i32) {
+    ::clipboard::platform::unix::serv_files::clear_files();
+    crate::clipboard::try_empty_clipboard_files(crate::clipboard::ClipboardSide::Host, conn_id);
+}
+
+#[cfg(not(all(target_os = "macos", feature = "unix-file-copy-paste")))]
+fn forget_copied_files(_conn_id: i32) {}
+
+#[cfg(all(target_os = "macos", feature = "unix-file-copy-paste"))]
+fn copied_files_for_viewer(
+    clip: ::clipboard::ClipboardFile,
+    files_on: bool,
+) -> Option<hbb_common::message_proto::Message> {
+    files_on.then(|| crate::clipboard_file::clip_2_msg(clip))
+}
+
+#[cfg(not(all(target_os = "macos", feature = "unix-file-copy-paste")))]
+fn copied_files_for_viewer(_clip: (), _files_on: bool) -> Option<hbb_common::message_proto::Message> {
+    None
+}
+
+#[cfg(all(target_os = "macos", feature = "unix-file-copy-paste"))]
+fn serve_copied_files(
+    msg: &hbb_common::message_proto::Message,
+    conn_id: i32,
+    files_on: bool,
+) -> Option<Vec<hbb_common::message_proto::Message>> {
+    use hbb_common::message_proto::{cliprdr, message};
+    let Some(message::Union::Cliprdr(clip)) = &msg.union else {
+        return None;
+    };
+    let Some(clip) = crate::clipboard_file::msg_2_clip(clip.clone()).filter(|_| files_on) else {
+        return Some(vec![]);
+    };
+    if ::clipboard::platform::unix::macos::should_handle_msg(&clip) {
+        match ::clipboard::ContextSend::make_sure_enabled() {
+            Ok(()) => {
+                let _ = ::clipboard::ContextSend::proc(|context| -> ResultType<()> {
+                    context.server_clip_file(conn_id, clip).map_err(|e| e.into())
+                });
+            }
+            Err(e) => log::error!("Session agent: the pasteboard for copied files did not start: {}", e),
+        }
+        return Some(vec![]);
+    }
+    let replies = crate::clipboard_file::unix_file_clip::serve_clip_messages(
+        crate::clipboard::ClipboardSide::Host,
+        clip,
+        conn_id,
+    );
+    Some(
+        replies
+            .into_iter()
+            .filter(|reply| {
+                !matches!(
+                    &reply.union,
+                    Some(message::Union::Cliprdr(c)) if matches!(c.union, Some(cliprdr::Union::Files(_)))
+                )
+            })
+            .collect(),
+    )
+}
+
+#[cfg(not(all(target_os = "macos", feature = "unix-file-copy-paste")))]
+fn serve_copied_files(
+    msg: &hbb_common::message_proto::Message,
+    _conn_id: i32,
+    _files_on: bool,
+) -> Option<Vec<hbb_common::message_proto::Message>> {
+    use hbb_common::message_proto::message;
+    matches!(msg.union, Some(message::Union::Cliprdr(_))).then(Vec::new)
 }
 
 async fn wait_for_recordings_to_close() {
@@ -413,6 +626,14 @@ fn mark_bound_session(mut msg: hbb_common::message_proto::Message) -> hbb_common
         .unwrap_or_default();
         additions.insert("bound_session".to_owned(), serde_json::Value::Bool(true));
         pi.platform_additions = serde_json::Value::Object(additions).to_string();
+    }
+    msg
+}
+
+#[cfg(target_os = "macos")]
+fn with_own_encoding(mut msg: hbb_common::message_proto::Message) -> hbb_common::message_proto::Message {
+    if let Some(hbb_common::message_proto::message::Union::PeerInfo(pi)) = msg.union.as_mut() {
+        pi.encoding = Some(scrap::codec::Encoder::supported_encoding()).into();
     }
     msg
 }

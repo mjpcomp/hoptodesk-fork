@@ -279,47 +279,103 @@ fn part_matches(doc: &Document, key: NodeKey, part: &SelectorPart) -> bool {
     true
 }
 
-// 1-based position of `key` among its element siblings (for :nth-child(odd/even/N)).
-fn nth_child_index(doc: &Document, key: NodeKey) -> Option<usize> {
-    let parent = doc.arena.get(key).and_then(|n| n.parent)?;
-    doc.arena
-        .get(parent)?
-        .children
-        .iter()
-        .copied()
-        .filter(|k| doc.arena.get(*k).map_or(false, |n| !n.is_text()))
-        .position(|k| k == key)
-        .map(|i| i + 1)
+#[derive(Clone, Copy)]
+struct SiblingPos {
+    index: usize,
+    count: usize,
+    prev: Option<NodeKey>,
 }
 
-fn is_nth_child(doc: &Document, key: NodeKey, n: usize) -> bool {
-    let parent = doc.arena.get(key).and_then(|n| n.parent);
-    match parent.and_then(|p| doc.arena.get(p)) {
-        Some(p) => {
-            let elems: Vec<NodeKey> = p
-                .children
+struct SiblingMemo {
+    doc: *const Document,
+    positions: HashMap<NodeKey, SiblingPos>,
+}
+
+thread_local! {
+    static SIBLING_MEMO: std::cell::RefCell<Option<SiblingMemo>> = const { std::cell::RefCell::new(None) };
+}
+
+pub struct SiblingMemoGuard {
+    installed: bool,
+}
+
+impl Drop for SiblingMemoGuard {
+    fn drop(&mut self) {
+        if self.installed {
+            SIBLING_MEMO.with(|m| *m.borrow_mut() = None);
+        }
+    }
+}
+
+pub fn memo_sibling_positions(doc: &Document) -> SiblingMemoGuard {
+    let installed = SIBLING_MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.is_some() {
+            return false;
+        }
+        *m = Some(SiblingMemo {
+            doc: doc as *const Document,
+            positions: HashMap::new(),
+        });
+        true
+    });
+    SiblingMemoGuard { installed }
+}
+
+fn element_siblings(doc: &Document, parent: NodeKey) -> Vec<NodeKey> {
+    doc.arena
+        .get(parent)
+        .map(|p| {
+            p.children
                 .iter()
                 .copied()
                 .filter(|k| doc.arena.get(*k).map_or(false, |n| !n.is_text()))
-                .collect();
-            elems.get(n) == Some(&key)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn scan_sibling_pos(doc: &Document, parent: NodeKey, key: NodeKey) -> Option<SiblingPos> {
+    let elems = element_siblings(doc, parent);
+    let index = elems.iter().position(|&k| k == key)?;
+    Some(SiblingPos {
+        index,
+        count: elems.len(),
+        prev: index.checked_sub(1).map(|i| elems[i]),
+    })
+}
+
+fn sibling_pos(doc: &Document, key: NodeKey) -> Option<SiblingPos> {
+    let parent = doc.arena.get(key).and_then(|n| n.parent)?;
+    SIBLING_MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        let memo = match m.as_mut() {
+            Some(memo) if std::ptr::eq(memo.doc, doc) => memo,
+            _ => return scan_sibling_pos(doc, parent, key),
+        };
+        if let Some(pos) = memo.positions.get(&key) {
+            return Some(*pos);
         }
-        None => false,
-    }
+        let elems = element_siblings(doc, parent);
+        let count = elems.len();
+        for (index, k) in elems.iter().enumerate() {
+            let prev = index.checked_sub(1).map(|i| elems[i]);
+            memo.positions.insert(*k, SiblingPos { index, count, prev });
+        }
+        memo.positions.get(&key).copied()
+    })
+}
+
+fn nth_child_index(doc: &Document, key: NodeKey) -> Option<usize> {
+    sibling_pos(doc, key).map(|p| p.index + 1)
+}
+
+fn is_nth_child(doc: &Document, key: NodeKey, n: usize) -> bool {
+    sibling_pos(doc, key).map_or(false, |p| p.index == n)
 }
 
 fn is_last_child(doc: &Document, key: NodeKey) -> bool {
-    let parent = doc.arena.get(key).and_then(|n| n.parent);
-    match parent.and_then(|p| doc.arena.get(p)) {
-        Some(p) => p
-            .children
-            .iter()
-            .copied()
-            .filter(|k| doc.arena.get(*k).map_or(false, |n| !n.is_text()))
-            .last()
-            == Some(key),
-        None => false,
-    }
+    sibling_pos(doc, key).map_or(false, |p| p.index + 1 == p.count)
 }
 
 pub fn matches(doc: &Document, key: NodeKey, selector: &Selector) -> bool {
@@ -352,23 +408,10 @@ pub fn matches(doc: &Document, key: NodeKey, selector: &Selector) -> bool {
                 }
                 false
             }
-            Combinator::Adjacent => {
-                let parent = doc.arena.get(key).and_then(|n| n.parent);
-                if let Some(p) = parent.and_then(|p| doc.arena.get(p)) {
-                    let elems: Vec<NodeKey> = p
-                        .children
-                        .iter()
-                        .copied()
-                        .filter(|k| doc.arena.get(*k).map_or(false, |n| !n.is_text()))
-                        .collect();
-                    if let Some(pos) = elems.iter().position(|&k| k == key) {
-                        if pos > 0 {
-                            return match_from(doc, elems[pos - 1], parts, idx - 1);
-                        }
-                    }
-                }
-                false
-            }
+            Combinator::Adjacent => match sibling_pos(doc, key).and_then(|p| p.prev) {
+                Some(prev) => match_from(doc, prev, parts, idx - 1),
+                None => false,
+            },
         }
     }
     match_from(doc, key, parts, parts.len() - 1)
@@ -764,6 +807,107 @@ pub struct MatchedStyle {
     pub vars: HashMap<String, String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SelectorRef {
+    sheet: u32,
+    rule: u32,
+    selector: u32,
+}
+
+pub struct RuleIndex<'a> {
+    sheets: &'a [Stylesheet],
+    by_id: HashMap<&'a str, Vec<SelectorRef>>,
+    by_class: HashMap<&'a str, Vec<SelectorRef>>,
+    by_tag: HashMap<&'a str, Vec<SelectorRef>>,
+    rest: Vec<SelectorRef>,
+}
+
+impl<'a> RuleIndex<'a> {
+    pub fn new(sheets: &'a [Stylesheet]) -> RuleIndex<'a> {
+        let mut index = RuleIndex {
+            sheets,
+            by_id: HashMap::new(),
+            by_class: HashMap::new(),
+            by_tag: HashMap::new(),
+            rest: Vec::new(),
+        };
+        for (si, sheet) in sheets.iter().enumerate() {
+            for (ri, rule) in sheet.rules.iter().enumerate() {
+                for (xi, sel) in rule.selectors.iter().enumerate() {
+                    if sel.pseudo_element.is_some() {
+                        continue;
+                    }
+                    let Some(last) = sel.parts.last() else { continue };
+                    let r = SelectorRef {
+                        sheet: si as u32,
+                        rule: ri as u32,
+                        selector: xi as u32,
+                    };
+                    if let Some(id) = &last.id {
+                        index.by_id.entry(id.as_str()).or_default().push(r);
+                    } else if let Some(class) = last.classes.first() {
+                        index.by_class.entry(class.as_str()).or_default().push(r);
+                    } else if let Some(tag) = &last.tag {
+                        index.by_tag.entry(tag.as_str()).or_default().push(r);
+                    } else {
+                        index.rest.push(r);
+                    }
+                }
+            }
+        }
+        index
+    }
+
+    fn candidates(&self, doc: &Document, key: NodeKey) -> Vec<SelectorRef> {
+        let mut out: Vec<SelectorRef> = self.rest.clone();
+        if let Some(node) = doc.arena.get(key).filter(|n| !n.is_text()) {
+            if let Some(list) = node.id().and_then(|id| self.by_id.get(id)) {
+                out.extend_from_slice(list);
+            }
+            for class in node.classes() {
+                if let Some(list) = self.by_class.get(class) {
+                    out.extend_from_slice(list);
+                }
+            }
+            if let Some(list) = self.by_tag.get(node.tag.as_str()) {
+                out.extend_from_slice(list);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    pub fn compute_matched(&self, doc: &Document, key: NodeKey) -> MatchedStyle {
+        let mut applicable: Vec<(u32, u32, &Vec<(String, String)>)> = Vec::new();
+        let mut current: Option<(u32, u32, u32)> = None;
+        for r in self.candidates(doc, key) {
+            let rule = &self.sheets[r.sheet as usize].rules[r.rule as usize];
+            let sel = &rule.selectors[r.selector as usize];
+            if !matches(doc, key, sel) {
+                continue;
+            }
+            match current {
+                Some((s, ru, spec)) if s == r.sheet && ru == r.rule => {
+                    current = Some((s, ru, spec.max(sel.specificity)));
+                }
+                _ => {
+                    if let Some((s, ru, spec)) = current {
+                        let prev = &self.sheets[s as usize].rules[ru as usize];
+                        applicable.push((spec, prev.order, &prev.declarations));
+                    }
+                    current = Some((r.sheet, r.rule, sel.specificity));
+                }
+            }
+        }
+        if let Some((s, ru, spec)) = current {
+            let prev = &self.sheets[s as usize].rules[ru as usize];
+            applicable.push((spec, prev.order, &prev.declarations));
+        }
+        merge_matched(doc, key, applicable)
+    }
+}
+
 pub fn compute_matched(
     doc: &Document,
     sheets: &[Stylesheet],
@@ -783,6 +927,14 @@ pub fn compute_matched(
             }
         }
     }
+    merge_matched(doc, key, applicable)
+}
+
+fn merge_matched(
+    doc: &Document,
+    key: NodeKey,
+    mut applicable: Vec<(u32, u32, &Vec<(String, String)>)>,
+) -> MatchedStyle {
     applicable.sort_by_key(|(spec, order, _)| (*spec, *order));
     let mut declarations: Vec<(String, String)> = Vec::new();
     let mut vars: HashMap<String, String> = HashMap::new();

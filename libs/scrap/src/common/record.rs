@@ -75,7 +75,7 @@ impl RecorderContext2 {
             .chars()
             .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' })
             .collect();
-        let file = if ctx.server { "incoming" } else { "outgoing" }.to_string()
+        let stem = if ctx.server { "incoming" } else { "outgoing" }.to_string()
             + "_"
             + &peer
             + &part(&ctx.label)
@@ -87,20 +87,25 @@ impl RecorderContext2 {
                 if ctx.camera { "camera" } else { "display" },
                 ctx.display_idx
             )
-            + &self.format.to_string().to_lowercase()
-            + if self.format == CodecFormat::VP9
-                || self.format == CodecFormat::VP8
-                //|| self.format == CodecFormat::AV1
-            {
-                ".webm"
+            + &self.format.to_string().to_lowercase();
+        let extension = if self.format == CodecFormat::VP9 || self.format == CodecFormat::VP8 {
+            ".webm"
+        } else {
+            ".mp4"
+        };
+        for copy in 0..MAX_SAME_NAME {
+            let file = if copy == 0 {
+                format!("{stem}{extension}")
             } else {
-                ".mp4"
+                format!("{stem}_{copy}{extension}")
             };
-        self.filename = PathBuf::from(&ctx.dir)
-            .join(file)
-            .to_string_lossy()
-            .to_string();
-        Ok(())
+            let path = PathBuf::from(&ctx.dir).join(file);
+            if std::fs::symlink_metadata(&path).is_err() {
+                self.filename = path.to_string_lossy().to_string();
+                return Ok(());
+            }
+        }
+        bail!("no free recording file name")
     }
 }
 
@@ -233,38 +238,49 @@ impl Recorder {
             video_frame::Union::Vp8s(vp8s) => {
                 for f in vp8s.frames.iter() {
                     let pts = self.check_pts(f.pts, f.key)?;
-                    self.as_mut().map(|x| x.write_video(f, pts));
+                    self.write_video(f, pts)?;
                 }
             }
             video_frame::Union::Vp9s(vp9s) => {
                 for f in vp9s.frames.iter() {
                     let pts = self.check_pts(f.pts, f.key)?;
-                    self.as_mut().map(|x| x.write_video(f, pts));
+                    self.write_video(f, pts)?;
                 }
             }
             video_frame::Union::Av1s(av1s) => {
                 for f in av1s.frames.iter() {
                     let pts = self.check_pts(f.pts, f.key)?;
-                    self.as_mut().map(|x| x.write_video(f, pts));
+                    self.write_video(f, pts)?;
                 }
             }
             #[cfg(feature = "nativecodec")]
             video_frame::Union::H264s(h264s) => {
                 for f in h264s.frames.iter() {
                     let pts = self.check_pts(f.pts, f.key)?;
-                    self.as_mut().map(|x| x.write_video(f, pts));
+                    self.write_video(f, pts)?;
                 }
             }
             #[cfg(feature = "nativecodec")]
             video_frame::Union::H265s(h265s) => {
                 for f in h265s.frames.iter() {
                     let pts = self.check_pts(f.pts, f.key)?;
-                    self.as_mut().map(|x| x.write_video(f, pts));
+                    self.write_video(f, pts)?;
                 }
             }
             _ => bail!("unsupported frame type"),
         }
         self.send_state(RecordState::NewFrame);
+        Ok(())
+    }
+
+    pub fn started(&self) -> bool {
+        self.pts.is_some()
+    }
+
+    fn write_video(&mut self, frame: &EncodedVideoFrame, pts: i64) -> ResultType<()> {
+        if !self.as_mut().map_or(false, |x| x.write_video(frame, pts)) {
+            bail!("the frame was not written");
+        }
         Ok(())
     }
 
@@ -312,7 +328,6 @@ impl RecorderApi for WebmRecorder {
                 .open(&ctx2.filename)
         } {
             Ok(file) => file,
-            Err(ref e) if e.kind() == io::ErrorKind::AlreadyExists => File::create(&ctx2.filename)?,
             Err(e) => return Err(e.into()),
         };
         let mut webm = match mux::Segment::new(mux::Writer::new(out)) {
@@ -408,6 +423,8 @@ impl Drop for WebmRecorder {
         OPEN_RECORDERS.fetch_sub(1, Ordering::SeqCst);
     }
 }
+
+const MAX_SAME_NAME: usize = 100;
 
 pub fn recording_outbox_path() -> PathBuf {
     #[cfg(test)]
@@ -719,6 +736,37 @@ mod tests {
         assert_eq!(outbox_lines_naming(&recording_outbox_path(), &name).len(), 1);
         list_interrupted_recordings();
         assert_eq!(outbox_lines_naming(&recording_outbox_path(), &name).len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn context_in(dir: &Path) -> RecorderContext {
+        RecorderContext {
+            server: true,
+            id: "100000001".to_owned(),
+            dir: dir.to_string_lossy().to_string(),
+            display_idx: 0,
+            camera: false,
+            label: "DESKTOP-EXAMPLE demo".to_owned(),
+            technician_id: "100000002".to_owned(),
+            technician_name: "user@example".to_owned(),
+            tx: None,
+        }
+    }
+
+    #[test]
+    fn a_new_recording_never_empties_an_existing_file() {
+        let dir = scratch("same-name");
+        let ctx = context_in(&dir);
+        let mut first = RecorderContext2 { width: 64, height: 64, format: CodecFormat::VP9, filename: String::new() };
+        first.set_filename(&ctx).unwrap();
+        std::fs::write(&first.filename, b"kept").unwrap();
+        assert!(WebmRecorder::new(ctx.clone(), RecorderContext2 { filename: first.filename.clone(), ..first.clone() }).is_err());
+        assert_eq!(std::fs::read(&first.filename).unwrap(), b"kept");
+        let mut second = RecorderContext2 { width: 64, height: 64, format: CodecFormat::VP9, filename: String::new() };
+        second.set_filename(&ctx).unwrap();
+        assert_ne!(second.filename, first.filename);
+        assert!(second.filename.ends_with(".webm"));
+        assert!(Path::new(&second.filename).file_name().unwrap().to_string_lossy().starts_with("incoming_"));
         std::fs::remove_dir_all(&dir).ok();
     }
 

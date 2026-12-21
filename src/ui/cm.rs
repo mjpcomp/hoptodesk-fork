@@ -127,6 +127,11 @@ impl InvokeUiCM for CmUiHandler {
         );
     }
 
+    fn update_usb_devices(&self, id: i32, names: Vec<String>) {
+        let list: Vec<String> = names.iter().map(|n| crate::common::plain_ui_text(n, 80)).collect();
+        self.call("updateUsbDevices", &make_args!(id, list.join(", ")));
+    }
+
     fn file_transfer_log(&self, action: &str, log: &str) {
         self.ui_tx
             .send(UiCall::TransferLog(action.to_string(), log.to_string()))
@@ -263,10 +268,6 @@ impl CmConnectionManager {
     fn t(&self, name: String) -> String {
         crate::client::translate(name)
     }
-
-    fn can_elevate(&self) -> bool {
-        crate::ui_cm_interface::can_elevate()
-    }
     
     fn elevate_portable(&self, id: i32) {
         crate::ui_cm_interface::elevate_portable(id);
@@ -358,7 +359,6 @@ impl wireui::EventHandler for CmConnectionManager {
         fn set_session_issue(i32, String);
         fn switch_permission(i32, String, bool);
         fn send_msg(i32, String);
-        fn can_elevate();
         fn elevate_portable(i32);
         fn get_option(String);
         fn is_cm_hidden();

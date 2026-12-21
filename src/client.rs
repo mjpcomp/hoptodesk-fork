@@ -459,6 +459,14 @@ impl Client {
 				crate::turn_client::forget_servers();
 				crate::session_network::record_outside(peer_id, session_type);
 				peer_info = Self::get_peer_info(peer_id).await;
+			} else if not_found && is_device_id(peer_id) && crate::session_network::look_on_eu() {
+				let eu = Self::get_peer_info(peer_id).await;
+				if matches!(&eu, Ok((peer, _)) if !peer.id_pk.is_empty()) {
+					crate::turn_client::forget_servers();
+					peer_info = eu;
+				} else {
+					crate::session_network::back_to_own();
+				}
 			}
 			match peer_info {
 				Ok((peer, sender)) => {
@@ -2780,6 +2788,10 @@ impl LoginConfigHandler {
         }
     }
 
+    pub fn is_usb_offered(&self) -> bool {
+        self.features.as_ref().map_or(false, |f| f.usb_devices)
+    }
+
     pub fn is_remote_printing_supported(&self) -> bool {
         if let Some(features) = &self.features {
             features.remote_printing
@@ -2976,6 +2988,7 @@ impl LoginConfigHandler {
         };
         let mut config = self.load_config();
         config.info = serde;
+        crate::session_network::remember(&mut config.options);
         if let Some(pk) = self.changed_peer_pk.take() {
             config.public_key = pk;
         }
@@ -4175,6 +4188,8 @@ pub trait Interface: Send + Clone + 'static + Sized {
 /// Data used by the client interface.
 #[derive(Clone)]
 pub enum Data {
+    UsbShare(String),
+    UsbStop(u32),
     Close,
     CloseID(String),
     Login((String, String, String, bool)),

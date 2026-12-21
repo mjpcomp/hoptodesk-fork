@@ -1024,6 +1024,35 @@ fn os_locale_datetime(ms: i64) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
+fn mac_date_formatter(template: &'static [u8]) -> *mut objc::runtime::Object {
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
+    thread_local! {
+        static FORMATTERS: std::cell::RefCell<Vec<(&'static [u8], usize)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    FORMATTERS.with(|f| {
+        if let Some((_, fmt)) = f.borrow().iter().find(|(t, _)| *t == template) {
+            return *fmt as *mut Object;
+        }
+        let fmt: *mut Object = unsafe {
+            let fmt: *mut Object = msg_send![class!(NSDateFormatter), alloc];
+            let fmt: *mut Object = msg_send![fmt, init];
+            if !fmt.is_null() {
+                let tpl: *mut Object =
+                    msg_send![class!(NSString), stringWithUTF8String: template.as_ptr()];
+                let _: () = msg_send![fmt, setLocalizedDateFormatFromTemplate: tpl];
+            }
+            fmt
+        };
+        if !fmt.is_null() {
+            f.borrow_mut().push((template, fmt as usize));
+        }
+        fmt
+    })
+}
+
+#[cfg(target_os = "macos")]
 fn os_locale_datetime(ms: i64) -> Option<String> {
     use objc::runtime::Object;
     use objc::{class, msg_send, sel, sel_impl};
@@ -1035,28 +1064,21 @@ fn os_locale_datetime(ms: i64) -> Option<String> {
             return None;
         }
         let part = |template: &'static [u8]| -> Option<String> {
+            let fmt = mac_date_formatter(template);
+            if fmt.is_null() {
+                return None;
+            }
             unsafe {
-                let fmt: *mut Object = msg_send![class!(NSDateFormatter), alloc];
-                let fmt: *mut Object = msg_send![fmt, init];
-                if fmt.is_null() {
+                let s: *mut Object = msg_send![fmt, stringFromDate: date];
+                if s.is_null() {
                     return None;
                 }
-                let tpl: *mut Object =
-                    msg_send![class!(NSString), stringWithUTF8String: template.as_ptr()];
-                let _: () = msg_send![fmt, setLocalizedDateFormatFromTemplate: tpl];
-                let s: *mut Object = msg_send![fmt, stringFromDate: date];
-                let out = if s.is_null() {
+                let utf8: *const std::os::raw::c_char = msg_send![s, UTF8String];
+                if utf8.is_null() {
                     None
                 } else {
-                    let utf8: *const std::os::raw::c_char = msg_send![s, UTF8String];
-                    if utf8.is_null() {
-                        None
-                    } else {
-                        Some(std::ffi::CStr::from_ptr(utf8).to_string_lossy().into_owned())
-                    }
-                };
-                let _: () = msg_send![fmt, release];
-                out
+                    Some(std::ffi::CStr::from_ptr(utf8).to_string_lossy().into_owned())
+                }
             }
         };
         let date_part = part(b"yMd\0")?;

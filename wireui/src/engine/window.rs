@@ -1569,9 +1569,7 @@ impl Gpu {
 
     fn release_surface(&mut self) {
         if let GpuBackend::Wgpu { surface, .. } = &mut self.backend {
-            if surface.take().is_some() {
-                log::info!("Window drawing: surface released while hidden");
-            }
+            surface.take();
         }
     }
 
@@ -2000,7 +1998,6 @@ impl Gpu {
                         return;
                     };
                     fresh.configure(&core.device, config);
-                    log::info!("Window drawing: surface restored");
                     *surface = Some(fresh);
                 }
                 let Some(surface) = surface.as_ref() else {
@@ -2012,12 +2009,15 @@ impl Gpu {
                         surface.configure(&core.device, config);
                         match surface.get_current_texture() {
                             Ok(t) => t,
-                            Err(_) => return,
+                            Err(e) => {
+                                warn_frame_once(0, &format!("no surface texture: {}", e));
+                                return;
+                            }
                         }
                     }
                 };
                 core.sync_video(scene);
-                core.renderer
+                if let Err(e) = core.renderer
                     .borrow_mut()
                     .render_to_surface(
                         &core.device,
@@ -2031,7 +2031,9 @@ impl Gpu {
                             antialiasing_method: vello::AaConfig::Area,
                         },
                     )
-                    .ok();
+                {
+                    warn_frame_once(1, &format!("frame not drawn: {}", e));
+                }
                 surface_tex.present();
             }
             GpuBackend::Cpu(c) => {
@@ -2446,7 +2448,6 @@ unsafe fn note_display_state(hwnd: isize, setting: *const PowerBroadcastSetting)
     };
     let off = off && process_in_console_session();
     if DISPLAY_OFF.swap(off, std::sync::atomic::Ordering::Relaxed) != off {
-        log::info!("Window drawing: display {}", if off { "off" } else { "on" });
         InvalidateRect(hwnd, std::ptr::null(), 0);
     }
 }
@@ -3069,6 +3070,17 @@ fn gpu_first_frame_drops_content(
 
 static GPU_FAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+fn warn_frame_once(kind: usize, what: &str) {
+    static WARNED: [std::sync::atomic::AtomicBool; 3] = [
+        std::sync::atomic::AtomicBool::new(false),
+        std::sync::atomic::AtomicBool::new(false),
+        std::sync::atomic::AtomicBool::new(false),
+    ];
+    if !WARNED[kind].swap(true, std::sync::atomic::Ordering::Relaxed) {
+        log::warn!("Window drawing: {}", what);
+    }
+}
+
 fn note_gpu_error(e: wgpu::Error) {
     let text = e.to_string();
     let out_of_memory = matches!(e, wgpu::Error::OutOfMemory { .. });
@@ -3076,6 +3088,7 @@ fn note_gpu_error(e: wgpu::Error) {
         GPU_FAULT.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     eprintln!("wgpu error (non-fatal): {:?}", e);
+    warn_frame_once(2, &format!("GPU error: {}", text));
 }
 
 fn exit_to_cpu_if_gpu_faulted() {
@@ -3812,6 +3825,14 @@ pub fn run_window_source(
                     window.request_redraw();
                 }
             }
+            if host::take_quit_request() {
+                host::run_window_closing(&mut interp, &engine);
+                window.set_visible(false);
+                host::clear_window_hooks();
+                host::detach_behaviors(&engine);
+                elwt.exit();
+                return;
+            }
             if host::take_view_close() {
                 if host::run_window_closing(&mut interp, &engine) {
                     window.set_visible(false);
@@ -4536,7 +4557,7 @@ pub fn run_window_source(
                         // a press runs the clicked item and dismisses the menu.
                         if engine.borrow().edit_menu.is_some() {
                             let hit = { let e = engine.borrow(); hit_test_ordered(&e.doc, &e.screen_rects, &e.screen_order, cursor.0, cursor.1) };
-                            host::edit_menu_click(&engine, hit);
+                            host::edit_menu_click_notify(&mut interp, &engine, hit);
                             window.request_redraw();
                             return;
                         }

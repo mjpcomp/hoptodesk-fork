@@ -594,6 +594,58 @@ impl<T: InvokeUiSession> Session<T> {
 		self.lc.read().unwrap().is_privacy_mode_supported()
     }
 
+    pub fn usb_key(&self) -> String {
+        self.lc.read().unwrap().session_id.to_string()
+    }
+
+    pub fn is_usb_supported(&self) -> bool {
+        #[cfg(any(target_os = "linux", all(windows, any(target_arch = "x86_64", target_arch = "x86"))))]
+        {
+            self.lc.read().unwrap().is_usb_offered() && crate::platform::is_installed()
+        }
+        #[cfg(not(any(target_os = "linux", all(windows, any(target_arch = "x86_64", target_arch = "x86")))))]
+        {
+            false
+        }
+    }
+
+    pub fn usb_devices(&self) -> String {
+        #[cfg(any(target_os = "linux", all(windows, any(target_arch = "x86_64", target_arch = "x86"))))]
+        {
+            let list: Vec<_> = crate::usb_share::viewer::list(&self.usb_key())
+                .into_iter()
+                .map(|l| {
+                    serde_json::json!({
+                        "instance": l.device.instance_id,
+                        "name": l.device.name,
+                        "vendor": format!("{:04x}", l.device.vendor),
+                        "product": format!("{:04x}", l.device.product),
+                        "refusal": l.device.refusal.unwrap_or(""),
+                        "input": l.device.input,
+                        "id": l.id,
+                        "shared": l.shared,
+                        "here": l.here,
+                    })
+                })
+                .collect();
+            serde_json::Value::Array(list).to_string()
+        }
+        #[cfg(not(any(target_os = "linux", all(windows, any(target_arch = "x86_64", target_arch = "x86")))))]
+        {
+            "[]".to_owned()
+        }
+    }
+
+    pub fn usb_share(&self, instance: String) {
+        self.send(Data::UsbShare(instance));
+    }
+
+    pub fn usb_stop(&self, id: i32) {
+        if let Ok(id) = u32::try_from(id) {
+            self.send(Data::UsbStop(id));
+        }
+    }
+
     #[cfg(not(feature = "flutter"))]
     pub fn is_remote_printing_supported(&self) -> bool {
         self.lc.read().unwrap().is_remote_printing_supported()

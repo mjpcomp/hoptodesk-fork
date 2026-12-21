@@ -83,6 +83,38 @@ lazy_static::lazy_static! {
     static ref ACCEPTED_ASKS: Arc::<Mutex<HashMap<SessionKey, (Instant, bool)>>> = Default::default();
 }
 
+#[cfg(target_os = "macos")]
+lazy_static::lazy_static! {
+    static ref SHARED_SCREENS_TO_PRINT_ON: Mutex<HashMap<i32, mpsc::UnboundedSender<Vec<u8>>>> = Default::default();
+}
+
+#[cfg(target_os = "macos")]
+pub fn set_up_shared_printer() {
+    let wanted = Config::get_option("enable-remote-printing") == "Y"
+        && !dashboard_policy_denies("enable-remote-printing");
+    let done = if wanted {
+        crate::platform::macos::install_virtual_printer_as_root()
+    } else {
+        crate::platform::macos::uninstall_virtual_printer_as_root()
+    };
+    if let Err(e) = done {
+        log::error!("{}", e);
+    }
+    if wanted && crate::platform::macos::is_virtual_printer_installed() {
+        crate::server::printer_service::start_remote_printing();
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn print_on_shared_screens(data: Vec<u8>) -> usize {
+    if !Connection::is_remote_printing_supported() {
+        return 0;
+    }
+    let mut screens = SHARED_SCREENS_TO_PRINT_ON.lock().unwrap();
+    screens.retain(|_, screen| screen.send(data.clone()).is_ok());
+    screens.len()
+}
+
 #[cfg(not(target_os = "ios"))]
 lazy_static::lazy_static! {
     static ref WAKELOCK_SENDER: Arc::<Mutex<std::sync::mpsc::Sender<(usize, usize)>>> = Arc::new(Mutex::new(start_wakelock_thread()));
@@ -93,6 +125,8 @@ lazy_static::lazy_static! {
     static ref WALLPAPER_REMOVER: Arc<Mutex<Option<WallPaperRemover>>> = Default::default();
 }
 pub static CLICK_TIME: AtomicI64 = AtomicI64::new(0);
+#[cfg(target_os = "macos")]
+const SHARED_ACCEPT_AFTER_VIEWER_CLICK_MS: i64 = 500;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub static MOUSE_MOVE_TIME: AtomicI64 = AtomicI64::new(0);
 
@@ -243,6 +277,8 @@ const CAPTURE_QUEUE: usize = 4096;
 #[cfg(target_os = "macos")]
 const MAX_CAPTURE_INPUT_BYTES: usize = 256 * 1024;
 #[cfg(target_os = "macos")]
+const MAX_CAPTURE_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
+#[cfg(target_os = "macos")]
 const MAX_CAPTURE_IN_FLIGHT: usize = 8;
 #[cfg(target_os = "macos")]
 const CAPTURE_ROOM_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
@@ -291,6 +327,7 @@ struct CaptureView {
     options: OptionMessage,
     display: usize,
     all_shown: Vec<i32>,
+    drawing: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -342,6 +379,63 @@ impl CaptureView {
 
 #[cfg(target_os = "macos")]
 #[derive(Clone, Default)]
+struct CaptureServices {
+    clipboard: Arc<AtomicBool>,
+    audio: Arc<AtomicBool>,
+    files: Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "macos")]
+impl CaptureServices {
+    fn set(&self, clipboard: bool, audio: bool, files: bool) {
+        self.clipboard.store(clipboard, Ordering::SeqCst);
+        self.audio.store(audio, Ordering::SeqCst);
+        self.files.store(files, Ordering::SeqCst);
+    }
+
+    fn copies_files_for(&self, uid: u32) -> bool {
+        crate::shared_mac::is_person(uid) && self.files.load(Ordering::SeqCst)
+    }
+
+
+    fn for_capture(&self, uid: u32) -> Vec<Message> {
+        [
+            (Permission::Clipboard, self.clipboard.load(Ordering::SeqCst)),
+            (Permission::Audio, self.audio.load(Ordering::SeqCst)),
+            (Permission::File, self.copies_files_for(uid)),
+        ]
+        .into_iter()
+        .map(|(permission, enabled)| {
+            let mut misc = Misc::new();
+            misc.set_permission_info(PermissionInfo {
+                permission: permission.into(),
+                enabled,
+                ..Default::default()
+            });
+            let mut msg = Message::new();
+            msg.set_misc(misc);
+            msg
+        })
+        .collect()
+    }
+
+    fn allow(&self, msg: &Message, uid: u32) -> bool {
+        match &msg.union {
+            Some(message::Union::Clipboard(_)) | Some(message::Union::MultiClipboards(_)) => {
+                self.clipboard.load(Ordering::SeqCst)
+            }
+            Some(message::Union::Cliprdr(_)) => self.copies_files_for(uid),
+            Some(message::Union::AudioFrame(_)) => self.audio.load(Ordering::SeqCst),
+            Some(message::Union::Misc(misc)) if matches!(misc.union, Some(misc::Union::AudioFormat(_))) => {
+                self.audio.load(Ordering::SeqCst)
+            }
+            _ => true,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Default)]
 struct CaptureFlow {
     in_flight: Arc<AtomicUsize>,
     drained: Arc<tokio::sync::Notify>,
@@ -375,6 +469,9 @@ struct CaptureLink {
     tx: mpsc::Sender<CaptureInput>,
     additions: String,
     view: Arc<Mutex<CaptureView>>,
+    services: CaptureServices,
+    record: bool,
+    encoding: Option<SupportedEncoding>,
     flow: CaptureFlow,
     drop_logged: AtomicBool,
     _seat: CaptureSeat,
@@ -389,6 +486,9 @@ impl CaptureLink {
             tx,
             additions: String::new(),
             view: Default::default(),
+            services: CaptureServices::default(),
+            record: false,
+            encoding: None,
             flow: CaptureFlow::default(),
             drop_logged: AtomicBool::new(false),
             _seat: seat,
@@ -417,16 +517,34 @@ impl CaptureLink {
         let Some(uid) = self.console_user_it_shows() else {
             return;
         };
-        if Self::is_input(&msg) && !self.input_open.load(Ordering::SeqCst) {
+        if matches!(msg.union, Some(message::Union::Cliprdr(_))) && !self.services.copies_files_for(uid) {
+            return;
+        }
+        let input = Self::is_input(&msg);
+        if input && !self.input_open.load(Ordering::SeqCst) {
             return;
         }
         let Ok(v) = hbb_common::protobuf::Message::write_to_bytes(&msg) else {
             return;
         };
-        if (v.len() > MAX_CAPTURE_INPUT_BYTES || self.tx.try_send((uid, v.into())).is_err())
-            && !self.drop_logged.swap(true, Ordering::SeqCst)
-        {
-            log::warn!("Input for the capture process of user {} was dropped: too large or the queue is full", uid);
+        if v.len() > Self::size_limit_of(&msg) {
+            log::warn!("A message of {} bytes for the capture process of user {} was too large and was dropped", v.len(), uid);
+            return;
+        }
+        if input {
+            crate::local_activity::remote_input();
+        }
+        if self.tx.try_send((uid, v.into())).is_err() && !self.drop_logged.swap(true, Ordering::SeqCst) {
+            log::warn!("Input for the capture process of user {} was dropped: the queue is full", uid);
+        }
+    }
+
+    fn size_limit_of(msg: &Message) -> usize {
+        match msg.union {
+            Some(message::Union::Clipboard(_))
+            | Some(message::Union::MultiClipboards(_))
+            | Some(message::Union::Cliprdr(_)) => MAX_CAPTURE_CLIPBOARD_BYTES,
+            _ => MAX_CAPTURE_INPUT_BYTES,
         }
     }
 }
@@ -443,6 +561,152 @@ struct PendingCapture {
 enum CaptureEnd {
     ScreenGone,
     ViewerGone,
+    RecordingFailed,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, PartialEq)]
+struct RecordedScreens {
+    sizes: HashMap<usize, (usize, usize)>,
+}
+
+#[cfg(target_os = "macos")]
+impl RecordedScreens {
+    fn on(displays: &[DisplayInfo]) -> Self {
+        let sizes = displays
+            .iter()
+            .enumerate()
+            .map(|(index, d)| (index, (d.width.max(0) as usize, d.height.max(0) as usize)))
+            .collect();
+        Self { sizes }
+    }
+
+    fn frame_size(&mut self, msg: &Message) -> Option<(usize, usize, usize)> {
+        match &msg.union {
+            Some(message::Union::PeerInfo(pi)) => {
+                *self = Self::on(&pi.displays);
+                None
+            }
+            Some(message::Union::Misc(misc)) => {
+                if let Some(misc::Union::SwitchDisplay(s)) = &misc.union {
+                    self.sizes
+                        .insert(s.display.max(0) as usize, (s.width.max(0) as usize, s.height.max(0) as usize));
+                }
+                None
+            }
+            Some(message::Union::VideoFrame(vf)) => {
+                let display = vf.display.max(0) as usize;
+                let (width, height) = *self.sizes.get(&display)?;
+                (width > 0 && height > 0).then_some((display, width, height))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, PartialEq)]
+enum Recorded {
+    NotAPicture,
+    Written,
+    Dropped,
+    WantsAPicture,
+    Failed,
+}
+
+#[cfg(target_os = "macos")]
+struct ConsoleRecording {
+    dir: String,
+    label: String,
+    technician_id: String,
+    technician_name: String,
+    screens: RecordedScreens,
+    recorders: HashMap<usize, scrap::record::Recorder>,
+    last_asked: Option<Instant>,
+}
+
+#[cfg(target_os = "macos")]
+impl ConsoleRecording {
+    fn start(uid: u32, technician_id: &str, technician_name: &str, displays: &[DisplayInfo]) -> Option<Self> {
+        let chosen = crate::ui_interface::video_save_directory(false);
+        let Some(dir) = crate::platform::private_folder_of(std::path::Path::new(&chosen), 0) else {
+            log::error!("The recordings folder {} is not a folder only root can open", chosen);
+            return None;
+        };
+        Some(Self::to(dir.to_string_lossy().into_owned(), uid, technician_id, technician_name, displays))
+    }
+
+    fn to(dir: String, uid: u32, technician_id: &str, technician_name: &str, displays: &[DisplayInfo]) -> Self {
+        let label = match crate::shared_mac::user_name_of(uid) {
+            Some(name) => format!("{} {}", crate::common::hostname(), name),
+            None => crate::common::hostname(),
+        };
+        Self {
+            dir,
+            label,
+            technician_id: technician_id.to_owned(),
+            technician_name: technician_name.to_owned(),
+            screens: RecordedScreens::on(displays),
+            recorders: HashMap::new(),
+            last_asked: None,
+        }
+    }
+
+    fn recorder_for(&mut self, display: usize) -> Option<&mut scrap::record::Recorder> {
+        if !self.recorders.contains_key(&display) {
+            let recorder = scrap::record::Recorder::new(scrap::record::RecorderContext {
+                server: true,
+                id: Config::get_id(),
+                dir: self.dir.clone(),
+                display_idx: display,
+                camera: false,
+                label: self.label.clone(),
+                technician_id: self.technician_id.clone(),
+                technician_name: self.technician_name.clone(),
+                tx: None,
+            })
+            .ok()?;
+            self.recorders.insert(display, recorder);
+        }
+        self.recorders.get_mut(&display)
+    }
+
+    fn encoded_frames(frame: &video_frame::Union) -> usize {
+        match frame {
+            video_frame::Union::Vp8s(f) | video_frame::Union::Vp9s(f) | video_frame::Union::Av1s(f) => f.frames.len(),
+            video_frame::Union::H264s(f) | video_frame::Union::H265s(f) => f.frames.len(),
+            _ => 0,
+        }
+    }
+
+    fn write(&mut self, msg: &Message) -> Recorded {
+        let sized = self.screens.frame_size(msg);
+        let vf = match &msg.union {
+            Some(message::Union::VideoFrame(vf)) => vf,
+            Some(message::Union::ScreenshotResponse(_)) => return Recorded::Dropped,
+            _ => return Recorded::NotAPicture,
+        };
+        let (Some((display, width, height)), Some(frame)) = (sized, &vf.union) else {
+            return Recorded::Dropped;
+        };
+        if Self::encoded_frames(frame) == 0 {
+            return Recorded::Dropped;
+        }
+        let Some(recorder) = self.recorder_for(display) else {
+            return Recorded::Failed;
+        };
+        if recorder.write_frame(frame, width, height).is_ok() {
+            return Recorded::Written;
+        }
+        if recorder.inner.is_none() || recorder.started() {
+            return Recorded::Failed;
+        }
+        if self.last_asked.map_or(false, |at| at.elapsed() < RECORDING_PICTURE_ASK_GAP) {
+            return Recorded::Dropped;
+        }
+        self.last_asked = Some(Instant::now());
+        Recorded::WantsAPicture
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -450,24 +714,32 @@ struct CaptureRelay {
     conn_id: i32,
     technician_id: String,
     technician_name: String,
+    record: bool,
     inner: ConnInner,
     flow: CaptureFlow,
     bound: Arc<std::sync::atomic::AtomicI64>,
     input_open: Arc<AtomicBool>,
     view: Arc<Mutex<CaptureView>>,
+    services: CaptureServices,
     additions: String,
     viewer_shows_notices: bool,
     notice_shown: AtomicBool,
     gap_started: Option<tokio::time::Instant>,
+    only_shows: Option<u32>,
 }
 
 #[cfg(target_os = "macos")]
 impl CaptureRelay {
+    fn may_show(&self, uid: Option<u32>) -> bool {
+        self.only_shows.is_none() || self.only_shows == uid
+    }
+
     async fn layout_of(
         conn_id: i32,
         technician_id: &str,
         technician_name: &str,
         uid: u32,
+        record: bool,
         mut capture: ipc::Connection,
     ) -> Result<PendingOpen, &'static str> {
         let bind = ipc::Data::SessionAgent(ipc::DataSessionAgent::Bind {
@@ -475,13 +747,13 @@ impl CaptureRelay {
             display: 0,
             technician_id: technician_id.to_owned(),
             technician_name: technician_name.to_owned(),
-            record: false,
+            record,
         });
         if capture.send(&bind).await.is_err() {
             return Err(NO_CONSOLE_SCREEN);
         }
         let deadline = tokio::time::Instant::now() + CAPTURE_LAYOUT_WAIT;
-        let displays = loop {
+        let (displays, encoding) = loop {
             let Ok(Ok(raw)) = tokio::time::timeout_at(deadline, capture.next_raw()).await else {
                 log::error!("#{} the capture process of user {} sent no screen layout", conn_id, uid);
                 return Err(NO_CONSOLE_SCREEN);
@@ -490,13 +762,13 @@ impl CaptureRelay {
                 continue;
             };
             if let Some(message::Union::PeerInfo(pi)) = &msg.union {
-                break Connection::capture_displays_of(pi);
+                break (Connection::capture_displays_of(pi), Connection::capture_encoding_of(pi));
             }
         };
         if displays.is_empty() || crate::shared_mac::console_uid() != Some(uid) {
             return Err(NO_CONSOLE_SCREEN);
         }
-        Ok(PendingOpen { uid, conn: capture, displays })
+        Ok(PendingOpen { uid, conn: capture, displays, encoding })
     }
 
     fn carries_a_picture(msg: &Message) -> bool {
@@ -523,6 +795,16 @@ impl CaptureRelay {
             .into()
     }
 
+    fn drawing_on() -> Message {
+        let mut annotation = Annotation::new();
+        annotation.set_active(true);
+        let mut misc = Misc::new();
+        misc.set_annotation(annotation);
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        msg
+    }
+
     fn waiting_notice() -> Message {
         message_box("custom-nocancel-nook-hasclose", "Waiting", "Connected, waiting for image...")
     }
@@ -531,11 +813,11 @@ impl CaptureRelay {
         message_box("", "", "")
     }
 
-    fn layout_for_viewer(&self, displays: &[DisplayInfo], display: usize) -> Vec<Message> {
+    fn layout_for_viewer(&self, uid: u32, displays: &[DisplayInfo], display: usize) -> Vec<Message> {
         let mut layout = Message::new();
         layout.set_peer_info(PeerInfo {
             displays: displays.to_vec(),
-            platform_additions: self.additions.clone(),
+            platform_additions: Connection::additions_for(&self.additions, Some(uid)),
             ..Default::default()
         });
         let mut messages = vec![layout];
@@ -615,23 +897,32 @@ impl CaptureRelay {
     async fn next_console_screen(&mut self, rx: &mut mpsc::Receiver<CaptureInput>) -> Option<PendingOpen> {
         log::info!("#{} waits for the screen of the console", self.conn_id);
         loop {
-            if !Self::drop_gap_input(rx) || !crate::shared_mac::still_on() {
+            if !Self::drop_gap_input(rx)
+                || !crate::shared_mac::still_on()
+                || !self.may_show(crate::shared_mac::console_uid())
+            {
                 return None;
             }
             if let Some((uid, capture)) = crate::shared_mac::claim_console_capture().await {
-                if !Self::drop_gap_input(rx) {
+                if !Self::drop_gap_input(rx) || !self.may_show(Some(uid)) {
                     return None;
                 }
                 self.show_notice_if_due();
-                let opened = Self::layout_of(self.conn_id, &self.technician_id, &self.technician_name, uid, capture).await;
+                let opened =
+                    Self::layout_of(self.conn_id, &self.technician_id, &self.technician_name, uid, self.record, capture)
+                        .await;
                 if let Ok(mut open) = opened {
                     self.bound.store(open.uid as i64, Ordering::SeqCst);
-                    let (display, for_capture) = {
+                    let (display, mut for_capture) = {
                         let mut view = self.view.lock().unwrap();
                         view.display = view.display_on(&open.displays);
                         let all_shown = view.all_shown_on(&open.displays);
                         (view.display, Self::view_for_capture(&view, view.display, all_shown))
                     };
+                    for_capture.extend(self.services.for_capture(open.uid));
+                    if self.view.lock().unwrap().drawing && crate::shared_mac::is_person(open.uid) {
+                        for_capture.push(Self::drawing_on());
+                    }
                     let mut replayed = true;
                     for msg in for_capture {
                         let Ok(bytes) = hbb_common::protobuf::Message::write_to_bytes(&msg) else {
@@ -640,7 +931,7 @@ impl CaptureRelay {
                         replayed &= open.conn.send_raw(bytes.into()).await.is_ok();
                     }
                     if replayed {
-                        for msg in self.layout_for_viewer(&open.displays, display) {
+                        for msg in self.layout_for_viewer(open.uid, &open.displays, display) {
                             self.flow.note_queued();
                             self.inner.send(Arc::new(msg));
                         }
@@ -654,15 +945,26 @@ impl CaptureRelay {
         }
     }
 
+    fn stop_for_recording(&mut self, uid: u32) {
+        log::error!("#{} the session of user {} cannot be recorded, it ends", self.conn_id, uid);
+        let mut misc = Misc::new();
+        misc.set_close_reason(RECORDING_NOT_READY.to_owned());
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        self.inner.send(Arc::new(msg));
+    }
+
     async fn relay(
         &mut self,
         uid: u32,
         capture: ipc::Connection,
+        mut recording: Option<ConsoleRecording>,
         rx: &mut mpsc::Receiver<CaptureInput>,
     ) -> CaptureEnd {
         let conn_id = self.conn_id;
         let flow = self.flow.clone();
         let additions = self.additions.clone();
+        let services = self.services.clone();
         let mut inner = self.inner.clone();
         let mut notice_inner = self.inner.clone();
         let input_open = self.input_open.clone();
@@ -670,6 +972,7 @@ impl CaptureRelay {
         let notice_due_from = self.gap_started.filter(|_| self.viewer_shows_notices);
         let (mut reader, mut writer) = capture.split();
         let (mut video_frames, mut dropped) = (0u64, 0u64);
+        let wants_a_picture = tokio::sync::Notify::new();
         let to_viewer = async {
             loop {
                 while !flow.has_room() {
@@ -687,9 +990,23 @@ impl CaptureRelay {
                 }
                 let allowed = <Message as hbb_common::protobuf::Message>::parse_from_bytes(&raw)
                     .ok()
-                    .and_then(|msg| Connection::capture_may_send(msg, &additions));
+                    .and_then(|msg| Connection::capture_may_send(msg, &additions, &services, uid));
                 match allowed {
                     Some(msg) => {
+                        Connection::note_privacy_answer(conn_id, &msg);
+                        match recording.as_mut().map(|recording| recording.write(&msg)) {
+                            Some(Recorded::Failed) => return CaptureEnd::RecordingFailed,
+                            Some(Recorded::WantsAPicture) => {
+                                wants_a_picture.notify_one();
+                                dropped += 1;
+                                continue;
+                            }
+                            Some(Recorded::Dropped) => {
+                                dropped += 1;
+                                continue;
+                            }
+                            _ => {}
+                        }
                         let is_picture = Self::carries_a_picture(&msg);
                         if is_picture {
                             video_frames += 1;
@@ -726,6 +1043,7 @@ impl CaptureRelay {
                         log::info!("#{} asks user {} for a picture again", conn_id, uid);
                         refresh_request.clone()
                     }
+                    _ = wants_a_picture.notified() => refresh_request.clone(),
                 };
                 if crate::shared_mac::console_uid() != Some(uid) || writer.send_raw(bytes).await.is_err() {
                     return CaptureEnd::ScreenGone;
@@ -762,20 +1080,41 @@ impl CaptureRelay {
     }
 
     async fn run(mut self, first: PendingCapture) {
-        let PendingCapture { uid, conn, mut rx, .. } = first;
-        let mut next = Some((uid, conn));
+        let PendingCapture { uid, conn, displays, mut rx } = first;
+        let mut next = Some((uid, conn, displays));
         loop {
-            let (uid, conn) = match next.take() {
+            let (uid, conn, displays) = match next.take() {
                 Some(link) => link,
                 None => match self.next_console_screen(&mut rx).await {
                     Some(open) => {
                         log::info!("#{} now shows the screen of user {} ({} displays)", self.conn_id, open.uid, open.displays.len());
-                        (open.uid, open.conn)
+                        (open.uid, open.conn, open.displays)
                     }
                     None => break,
                 },
             };
-            let end = self.relay(uid, conn, &mut rx).await;
+            let recording = if self.record {
+                match ConsoleRecording::start(uid, &self.technician_id, &self.technician_name, &displays) {
+                    Some(recording) => Some(recording),
+                    None => {
+                        self.stop_for_recording(uid);
+                        break;
+                    }
+                }
+            } else {
+                None
+            };
+            let end = self.relay(uid, conn, recording, &mut rx).await;
+            if crate::shared_mac::privacy_left_by(self.conn_id) && !matches!(end, CaptureEnd::ViewerGone) {
+                self.inner.send(Arc::new(crate::common::make_privacy_mode_msg(
+                    back_notification::PrivacyModeState::PrvOffByPeer,
+                    String::new(),
+                )));
+            }
+            if matches!(end, CaptureEnd::RecordingFailed) {
+                self.stop_for_recording(uid);
+                break;
+            }
             self.bound.store(NOBODY, Ordering::SeqCst);
             let saw_a_picture = self.input_open.swap(false, Ordering::SeqCst);
             if saw_a_picture || self.gap_started.is_none() {
@@ -794,12 +1133,17 @@ struct PendingOpen {
     uid: u32,
     conn: ipc::Connection,
     displays: Vec<DisplayInfo>,
+    encoding: Option<SupportedEncoding>,
 }
 
 pub struct Connection {
     inner: ConnInner,
     #[cfg(target_os = "macos")]
     capture: Option<CaptureLink>,
+    shared_files: Option<SharedUserLink>,
+    shared_terminal: Option<SharedUserLink>,
+    #[cfg(target_os = "macos")]
+    shared_downloads: HashMap<i32, String>,
     #[cfg(target_os = "macos")]
     pending_capture: Option<PendingCapture>,
     #[cfg(windows)]
@@ -809,6 +1153,8 @@ pub struct Connection {
     session_agent: Option<SessionAgentLink>,
     #[cfg(windows)]
     cm_tx_from: mpsc::UnboundedSender<ipc::Data>,
+    #[cfg(target_os = "macos")]
+    shared_print_tx: mpsc::UnboundedSender<Vec<u8>>,
     #[cfg(windows)]
     offered_sessions: Vec<u32>,
     #[cfg(windows)]
@@ -836,11 +1182,16 @@ pub struct Connection {
     view_camera: bool,
     camera: bool,
     terminal: bool,
+    #[cfg(windows)]
+    usb: crate::usb_share::Host,
     login_conn_kind: Option<u8>,
     port_forward_socket: Option<Framed<TcpStream, BytesCodec>>,
     port_forward_address: String,
     port_forward_rdp: bool,
     tunnel_streams: bool,
+    tunnel_dial_as: Option<u32>,
+    #[cfg(target_os = "macos")]
+    tunnel_console: Option<u32>,
     tunnel_framed: bool,
     tx_to_cm: mpsc::UnboundedSender<ipc::Data>,
     authorized: bool,
@@ -905,6 +1256,10 @@ pub struct Connection {
     switch_return: bool,
     history: Option<crate::session_history::Open>,
     approved_with: &'static str,
+    #[cfg(target_os = "macos")]
+    one_time_password_of: Option<u32>,
+    #[cfg(target_os = "macos")]
+    accepted_at_console: bool,
     approval_clicked: bool,
     second_factor_passed: bool,
     tfa_wrong_codes: u32,
@@ -1064,6 +1419,22 @@ pub fn authed_peer_ids() -> Vec<String> {
         .iter()
         .map(|(_, _, key)| key.peer_id.clone())
         .collect()
+}
+
+#[cfg(target_os = "macos")]
+static AGENT_STREAM_RECORDABLE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+pub fn set_agent_stream_recordable(recordable: bool) {
+    AGENT_STREAM_RECORDABLE.store(recordable, Ordering::SeqCst);
+}
+
+pub fn stream_must_be_recordable() -> bool {
+    #[cfg(target_os = "macos")]
+    if crate::common::is_session_agent() {
+        return AGENT_STREAM_RECORDABLE.load(Ordering::SeqCst);
+    }
+    false
 }
 
 pub fn recording_forced_or_enabled() -> bool {
@@ -1247,6 +1618,7 @@ impl Connection {
         let (tx_from_cm_holder, mut rx_from_cm) = mpsc::unbounded_channel::<ipc::Data>();
         // holding tx_from_cm_holder to avoid cpu burning of rx_from_cm.recv when all sender closed
         let tx_from_cm = tx_from_cm_holder.clone();
+        let (_shared_print_holder, mut rx_shared_print) = mpsc::unbounded_channel::<Vec<u8>>();
         let (tx_to_cm, rx_to_cm) = mpsc::unbounded_channel::<ipc::Data>();
         let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
         let (tx_video, mut rx_video) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
@@ -1274,6 +1646,10 @@ impl Connection {
             },
             #[cfg(target_os = "macos")]
             capture: None,
+            shared_files: None,
+            shared_terminal: None,
+            #[cfg(target_os = "macos")]
+            shared_downloads: HashMap::new(),
             #[cfg(target_os = "macos")]
             pending_capture: None,
             #[cfg(windows)]
@@ -1283,6 +1659,8 @@ impl Connection {
             session_agent: None,
             #[cfg(windows)]
             cm_tx_from: tx_from_cm_holder.clone(),
+            #[cfg(target_os = "macos")]
+            shared_print_tx: _shared_print_holder.clone(),
             #[cfg(windows)]
             offered_sessions: Vec::new(),
             #[cfg(windows)]
@@ -1311,11 +1689,16 @@ impl Connection {
             view_camera: false,
             camera: true,
             terminal: false,
+            #[cfg(windows)]
+            usb: Default::default(),
             login_conn_kind: None,
             port_forward_socket: None,
             port_forward_address: "".to_owned(),
             port_forward_rdp: false,
             tunnel_streams: false,
+            tunnel_dial_as: None,
+            #[cfg(target_os = "macos")]
+            tunnel_console: None,
             tunnel_framed: false,
             tx_to_cm,
             authorized: false,
@@ -1375,6 +1758,10 @@ impl Connection {
             only_display: None,
             history: None,
             approved_with: "",
+            #[cfg(target_os = "macos")]
+            one_time_password_of: None,
+            #[cfg(target_os = "macos")]
+            accepted_at_console: false,
             approval_clicked: false,
             second_factor_passed: false,
             tfa_wrong_codes: 0,
@@ -1491,10 +1878,25 @@ impl Connection {
                         continue;
                     }
                     #[cfg(target_os = "macos")]
-                    if crate::shared_mac::is_host() {
-                        log::warn!("#{} dropped a window message: the shared host has no connection window", conn.inner.id());
-                        continue;
-                    }
+                    let data = if crate::shared_mac::is_host() {
+                        let asked_root = matches!(
+                            data,
+                            ipc::Data::SwitchPermission { .. }
+                                | ipc::Data::SessionAgent(ipc::DataSessionAgent::WindowAccepted { .. })
+                        );
+                        match conn.from_shared_window(data) {
+                            Some(data) => data,
+                            None => {
+                                log::warn!("#{} dropped a message from the connection window", conn.inner.id());
+                                if asked_root {
+                                    conn.show_window_the_session();
+                                }
+                                continue;
+                            }
+                        }
+                    } else {
+                        data
+                    };
                     #[cfg(windows)]
                     if (conn.is_bound_to_agent() && !Self::bound_cm_allows(&data))
                         || (conn.files_routed && !Self::routed_files_cm_allows(&data))
@@ -1514,7 +1916,11 @@ impl Connection {
                             if conn.asked_session.is_some() {
                                 conn.asked_window_accepted = true;
                             }
-                            let _second_factor_was_open = conn.require_2fa.take().is_some();
+                            #[cfg(target_os = "macos")]
+                            let click_ends_second_factor = !crate::shared_mac::is_host();
+                            #[cfg(not(target_os = "macos"))]
+                            let click_ends_second_factor = true;
+                            let _second_factor_was_open = click_ends_second_factor && conn.require_2fa.take().is_some();
                             #[cfg(windows)]
                             if _second_factor_was_open && conn.tfa_prompt_open {
                                 conn.password_login = false;
@@ -1752,6 +2158,26 @@ impl Connection {
                         conn.file_timer = crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
                     }
                 }
+                Some(job) = rx_shared_print.recv() => {
+                    #[cfg(target_os = "macos")]
+                    conn.send_printer_data(job).await;
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = job;
+                }
+                Some(reply) = next_user_link_reply(&mut conn.shared_files) => {
+                    #[cfg(target_os = "macos")]
+                    conn.note_shared_download(&reply);
+                    if let Err(err) = conn.send(reply).await {
+                        conn.on_close(&err.to_string(), false).await;
+                        break;
+                    }
+                }
+                Some(reply) = next_user_link_reply(&mut conn.shared_terminal) => {
+                    if let Err(err) = conn.send(reply).await {
+                        conn.on_close(&err.to_string(), false).await;
+                        break;
+                    }
+                }
                 _ = direct_link_room(&conn.direct_backlog), if !direct_link_has_room(&conn.direct_backlog) => {}
                 Some((instant, value)) = rx_video.recv(), if direct_link_has_room(&conn.direct_backlog) => {
                     #[cfg(target_os = "macos")]
@@ -1868,6 +2294,30 @@ impl Connection {
                     }
                     #[cfg(windows)]
                     conn.portable_check();
+                    #[cfg(windows)]
+                    conn.usb_recheck();
+                    #[cfg(target_os = "macos")]
+                    if conn.one_time_password_is_over() {
+                        conn.send_close_reason_no_retry(conn.console_owner_left()).await;
+                        conn.on_close("the user whose one-time password opened it left the console", false).await;
+                        break;
+                    }
+                    #[cfg(target_os = "macos")]
+                    if let Some(link) = &conn.shared_files {
+                        if link.has_ended() || link.left_the_console() {
+                            conn.on_close("the signed-in user whose files were shared is gone", false).await;
+                            break;
+                        }
+                        if !conn.file_transfer_allowed() {
+                            conn.close_file_transfer_denied().await;
+                            break;
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    if conn.shared_terminal.as_ref().map_or(false, |link| link.has_ended() || link.left_the_console()) {
+                        conn.on_close("the signed-in user whose terminal was open is gone", false).await;
+                        break;
+                    }
                     #[cfg(target_os = "macos")]
                     if conn.capture.as_ref().map_or(false, |link| link.has_ended()) {
                         conn.on_close("the shared host stopped following the console", false).await;
@@ -1953,7 +2403,7 @@ impl Connection {
                 }
                 _ = terminal_timer.tick() => {
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    if conn.terminal && conn.authorized && !conn.terminal_service_id.is_empty() {
+                    if conn.terminal && conn.authorized && !conn.terminal_service_id.is_empty() && conn.shared_terminal.is_none() {
                         let proxy = crate::terminal_service::TerminalServiceProxy::new(
                             conn.terminal_service_id.clone(), None, None,
                         );
@@ -2015,6 +2465,8 @@ impl Connection {
                 let _ = Self::turn_off_privacy_to_msg(id);
             }
         }
+        #[cfg(target_os = "macos")]
+        crate::shared_mac::privacy_left_by(id);
         video_service::notify_video_frame_fetched(id, None);
         if conn.authorized {
 			let unattended = Config::get_option("unattended-access");
@@ -2171,6 +2623,9 @@ impl Connection {
                         if let Some(reason) = Self::tunnel_switched_off() {
                             bail!(reason);
                         }
+                        if self.tunnel_lost_its_person() {
+                            bail!(TUNNEL_PERSON_CHANGED);
+                        }
                     }
                                     Some(data) = rx_from_cm.recv() => {
                         match data {
@@ -2243,6 +2698,7 @@ impl Connection {
             crate::tunnel_mux::Role::Host {
                 target: self.port_forward_address.clone(),
                 target_label,
+                dial_as: self.tunnel_dial_as,
             },
             crate::tunnel_mux::Limits::from_options(),
         );
@@ -2293,6 +2749,10 @@ impl Connection {
                     }
                     if let Some(reason) = Self::tunnel_switched_off() {
                         bail!(reason);
+                    }
+                    if self.tunnel_lost_its_person() {
+                        self.tell_tunnel_viewer_why(TUNNEL_PERSON_CHANGED).await;
+                        bail!(TUNNEL_PERSON_CHANGED);
                     }
                 }
             }
@@ -2384,6 +2844,18 @@ impl Connection {
     }
 
     async fn check_privacy_mode_on(&mut self) -> bool {
+        #[cfg(target_os = "macos")]
+        if crate::shared_mac::is_host() {
+            let Some(owner) = crate::shared_mac::privacy_owner() else {
+                return true;
+            };
+            if !Self::alive_conns().contains(&owner) {
+                crate::shared_mac::privacy_left_by(owner);
+                return true;
+            }
+            self.send_login_error("Someone turned on privacy mode, exiting.").await;
+            return false;
+        }
         if !privacy_mode::is_in_privacy_mode() {
             return true;
         }
@@ -2497,11 +2969,18 @@ impl Connection {
             self.send_login_error(RECORDING_NOT_READY).await;
             return false;
         }
+        #[cfg(target_os = "macos")]
+        if crate::shared_mac::is_host() && !self.port_forward_address.is_empty() {
+            if let Err(reason) = self.bind_console_tunnel() {
+                self.send_login_error(reason).await;
+                return false;
+            }
+        }
         if !self.port_forward_address.is_empty()
             && self.port_forward_socket.is_none()
             && !self.tunnel_streams
         {
-            match timeout(3000, TcpStream::connect(&self.port_forward_address)).await {
+            match timeout(3000, crate::tunnel_mux::dial_target(&self.port_forward_address, self.tunnel_dial_as)).await {
                 Ok(Ok(sock)) => {
                     self.port_forward_socket = Some(Framed::new(sock, BytesCodec::new()));
                 }
@@ -2524,7 +3003,16 @@ impl Connection {
         let mut capture_displays = None;
         #[cfg(target_os = "macos")]
         if crate::shared_mac::is_host() {
-            match self.bind_console_capture().await {
+            let bound = if self.file_transfer.is_some() {
+                self.bind_console_files().await.map(|_| Vec::new())
+            } else if self.terminal {
+                self.bind_console_terminal().await.map(|_| Vec::new())
+            } else if !self.port_forward_address.is_empty() {
+                Ok(Vec::new())
+            } else {
+                self.bind_console_capture().await
+            };
+            match bound {
                 Ok(displays) => capture_displays = Some(displays),
                 Err(reason) => {
                     self.send_login_error(reason).await;
@@ -2551,6 +3039,13 @@ impl Connection {
             auth_conn_type,
             self.session_key(),
         ));
+        #[cfg(target_os = "macos")]
+        if auth_conn_type == AuthConnType::Remote && crate::shared_mac::is_host() {
+            SHARED_SCREENS_TO_PRINT_ON
+                .lock()
+                .unwrap()
+                .insert(self.inner.id(), self.shared_print_tx.clone());
+        }
         self.history = Some(crate::session_history::Open::start(
             self.inner.id(),
             &self.lr.my_id,
@@ -2646,6 +3141,10 @@ impl Connection {
         #[cfg(target_os = "macos")]
         if crate::shared_mac::is_host() {
             platform_additions.insert("bound_session".into(), json!(true));
+            platform_additions.insert(
+                "supported_privacy_mode_impl".into(),
+                json!(privacy_mode::get_supported_privacy_mode_impl()),
+            );
         } else {
             platform_additions.insert(
                 "supported_privacy_mode_impl".into(),
@@ -2669,8 +3168,7 @@ impl Connection {
             let is_both_windows = cfg!(target_os = "windows")
                 && self.lr.my_platform == hbb_common::whoami::Platform::Windows.to_string();
             let has_file_clipboard = is_both_windows
-                || (self.lr.cross_platform_file_clipboard
-                    && crate::common::has_cross_platform_file_clipboard());
+                || (self.lr.cross_platform_file_clipboard && crate::common::has_cross_platform_file_clipboard());
             platform_additions.insert("has_file_clipboard".into(), json!(has_file_clipboard));
         }
 
@@ -2690,6 +3188,10 @@ impl Connection {
         #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows", target_os = "macos", target_os = "android"))]
         if !platform_additions.is_empty() {
             pi.platform_additions = serde_json::to_string(&platform_additions).unwrap_or("".into());
+            #[cfg(target_os = "macos")]
+            if crate::shared_mac::is_host() {
+                pi.platform_additions = Self::additions_for(&pi.platform_additions, crate::shared_mac::console_uid());
+            }
         }
         #[cfg(target_os = "macos")]
         if let Some(link) = self.capture.as_mut() {
@@ -2772,8 +3274,10 @@ impl Connection {
             safe_mode_restart: Self::is_safe_mode_restart_supported(),
             os_login: cfg!(any(target_os = "windows", target_os = "macos")),
             kvm_disabled: crate::desk::switched_off(&Config::get_options()) || !self.rights_allow("kvm"),
+            usb_devices: self.usb_offered(),
             direct_connections: self.stream.is_secured() && crate::direct_probe::host_allowed(),
             parallel_lanes: self.file_transfer.is_some()
+                && !Self::is_shared_mac_host()
                 && self.stream.is_secured()
                 && crate::lanes::host_can_dial(self.lane_dial),
             ..Default::default()
@@ -2811,6 +3315,13 @@ impl Connection {
             res.set_peer_info(pi);
             self.update_codec_on_login();
         } else {
+            #[cfg(target_os = "macos")]
+            let supported_encoding = self
+                .capture
+                .as_ref()
+                .and_then(|link| link.encoding.clone())
+                .unwrap_or_else(scrap::codec::Encoder::supported_encoding);
+            #[cfg(not(target_os = "macos"))]
             let supported_encoding = scrap::codec::Encoder::supported_encoding();
             self.last_supported_encoding = Some(supported_encoding.clone());
             log::info!("peer info supported_encoding: {:?}", supported_encoding);
@@ -2926,7 +3437,7 @@ impl Connection {
             self.route_files_to_bound_session();
         }
         if let Some((dir, show_hidden)) = self.file_transfer.clone() {
-            let dir = if !dir.is_empty() && std::path::Path::new(&dir).is_dir() {
+            let dir = if !dir.is_empty() && (Self::is_shared_mac_host() || std::path::Path::new(&dir).is_dir()) {
                 &dir
             } else {
                 ""
@@ -3138,7 +3649,7 @@ impl Connection {
 
     #[cfg(feature = "unix-file-copy-paste")]
     fn file_clipboard_refused(&self) -> bool {
-        *self.root_without_user.get_or_init(acts_as_root_without_user)
+        Self::is_shared_mac_host() || *self.root_without_user.get_or_init(acts_as_root_without_user)
     }
 
     #[cfg(feature = "unix-file-copy-paste")]
@@ -3162,7 +3673,10 @@ impl Connection {
         }
         #[cfg(target_os = "macos")]
         if crate::shared_mac::is_host() {
-            return;
+            if !authorized && !self.shared_click_could_let_in() {
+                return;
+            }
+            self.start_shared_window();
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         self.try_start_cm_ipc();
@@ -3274,6 +3788,38 @@ impl Connection {
         self.fs_local_tx.as_ref().unwrap()
     }
 
+    fn usb_offered(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.is_remote()
+                && !self.is_bound_to_agent()
+                && Connection::permission(crate::usb_share::OPTION)
+                && self.rights_allow("usb")
+                && crate::usb_share::host_ready()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    #[cfg(windows)]
+    fn usb_rights(&self) -> Option<crate::usb_share::usbip::ClassRights> {
+        (self.authorized && self.usb_offered()).then(|| crate::usb_share::usbip::ClassRights {
+            input: self.peer_keyboard_enabled() && self.rights_allow("keyboard"),
+            storage: self.file_transfer_allowed() && self.rights_allow("file"),
+            network: Connection::permission("enable-tunnel") && self.rights_allow("tunnel"),
+        })
+    }
+
+    #[cfg(windows)]
+    fn usb_recheck(&mut self) {
+        if self.usb.is_active() {
+            let rights = self.usb_rights();
+            self.usb.recheck(rights);
+        }
+    }
+
     fn file_transfer_allowed(&self) -> bool {
         self.file && Connection::permission(keys::OPTION_ENABLE_FILE_TRANSFER)
     }
@@ -3293,6 +3839,11 @@ impl Connection {
 
     #[inline]
     fn send_fs(&mut self, data: ipc::FS) {
+        #[cfg(target_os = "macos")]
+        if crate::shared_mac::is_host() {
+            log::warn!("#{} the shared host does no file work itself", self.inner.id());
+            return;
+        }
         #[cfg(windows)]
         if self.files_routed {
             self.send_to_cm(ipc::Data::FS(data));
@@ -3369,6 +3920,9 @@ impl Connection {
             | Some(message::Union::MouseEvent(_))
             | Some(message::Union::PointerDeviceEvent(_))
             | Some(message::Union::KeyEvent(_))
+            | Some(message::Union::Clipboard(_))
+            | Some(message::Union::MultiClipboards(_))
+            | Some(message::Union::Cliprdr(_))
             | Some(message::Union::ScreenshotRequest(_)) => true,
             Some(message::Union::Misc(misc)) => matches!(
                 misc.union,
@@ -3378,6 +3932,11 @@ impl Connection {
                     | Some(misc::Union::CaptureDisplays(_))
                     | Some(misc::Union::RefreshVideo(_))
                     | Some(misc::Union::RefreshVideoDisplay(_))
+                    | Some(misc::Union::ClientRecordStatus(_))
+                    | Some(misc::Union::RecordingFinished(_))
+                    | Some(misc::Union::ChatMessage(_))
+                    | Some(misc::Union::TogglePrivacyMode(_))
+                    | Some(misc::Union::Annotation(_))
             ),
             _ => false,
         }
@@ -3385,14 +3944,197 @@ impl Connection {
 
     #[cfg(target_os = "macos")]
     fn asks_for_more_than_the_screen(lr: &LoginRequest) -> bool {
-        lr.union.is_some() || crate::desk::is_token(&lr.tokenex)
+        let runs_as_the_user = matches!(
+            lr.union,
+            Some(login_request::Union::FileTransfer(_))
+                | Some(login_request::Union::Terminal(_))
+                | Some(login_request::Union::PortForward(_))
+        );
+        (lr.union.is_some() && !runs_as_the_user) || crate::desk::is_token(&lr.tokenex)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn shared_terminal_allows(msg: &Message) -> bool {
+        matches!(
+            msg.union,
+            Some(message::Union::LoginRequest(_))
+                | Some(message::Union::Auth2fa(_))
+                | Some(message::Union::TestDelay(_))
+                | Some(message::Union::TerminalAction(_))
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn shared_files_allow(msg: &Message) -> bool {
+        matches!(
+            msg.union,
+            Some(message::Union::LoginRequest(_))
+                | Some(message::Union::Auth2fa(_))
+                | Some(message::Union::TestDelay(_))
+                | Some(message::Union::FileAction(_))
+                | Some(message::Union::FileResponse(_))
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn bind_console_files(&mut self) -> Result<(), &'static str> {
+        self.may_act_as_the_console_user()?;
+        let link = super::shared_files::open(self.inner.id(), self.lr.version.clone()).await?;
+        self.link_belongs_to_the_password_giver(link.uid)?;
+        self.shared_files = Some(link);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn bind_console_terminal(&mut self) -> Result<(), &'static str> {
+        self.may_act_as_the_console_user()?;
+        let link = super::shared_terminal::open(self.inner.id(), self.terminal_service_id.clone()).await?;
+        self.link_belongs_to_the_password_giver(link.uid)?;
+        self.shared_terminal = Some(link);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn bind_console_tunnel(&mut self) -> Result<(), &'static str> {
+        self.may_act_as_the_console_user()?;
+        let console = crate::shared_mac::console_uid();
+        let person = console.filter(|uid| crate::shared_mac::is_person(*uid));
+        match person {
+            Some(uid) => self.link_belongs_to_the_password_giver(uid)?,
+            None if self.one_time_password_of.is_some() => {
+                log::info!("#{} refused: the person who gave the one-time password left", self.inner.id());
+                return Err(self.console_owner_left());
+            }
+            None => {}
+        }
+        self.tunnel_dial_as = person;
+        self.tunnel_console = console;
+        log::info!("#{} the tunnel dials as user {}", self.inner.id(), person.unwrap_or(0));
+        Ok(())
+    }
+
+    fn tunnel_lost_its_person(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return Self::is_shared_mac_host() && crate::shared_mac::console_uid() != self.tunnel_console;
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    fn may_act_as_the_console_user(&self) -> Result<(), &'static str> {
+        if self.guest || self.desk_link_accepted {
+            log::info!("#{} refused: the shared host takes a plain password sign-in to act as a user", self.inner.id());
+            return Err("Not available");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn link_belongs_to_the_password_giver(&self, uid: u32) -> Result<(), &'static str> {
+        if self.one_time_password_of.map_or(false, |owner| owner != uid) {
+            log::info!("#{} refused: the one-time password was for another user of this Mac", self.inner.id());
+            return Err(self.console_owner_left());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn forward_to_user_terminal(&mut self, action: TerminalAction) -> bool {
+        let Some(link) = &self.shared_terminal else {
+            return true;
+        };
+        let mut msg = Message::new();
+        msg.set_terminal_action(action);
+        if link.forward(&msg).await {
+            return true;
+        }
+        self.on_close("the terminal link of the signed-in user ended", false).await;
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn forward_to_user_files(&mut self, msg: Message) -> bool {
+        let Some(link) = &self.shared_files else {
+            return true;
+        };
+        if link.forward(&msg).await {
+            return true;
+        }
+        self.on_close("the file link of the signed-in user ended", false).await;
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    fn log_shared_file_action(&mut self, fa: &FileAction) {
+        match &fa.union {
+            Some(file_action::Union::Send(s)) => {
+                if self.shared_downloads.len() >= MAX_SHARED_DOWNLOADS_LISTED {
+                    self.shared_downloads.clear();
+                }
+                self.shared_downloads.insert(s.id, s.path.clone());
+                self.file_transferred = true;
+            }
+            Some(file_action::Union::Receive(r)) => {
+                crate::dashboard::log_file_transfer(
+                    "upload",
+                    &r.path,
+                    r.files.iter().map(|f| (f.name.clone(), f.size as i64)).collect(),
+                    self.lr.my_name.clone(),
+                );
+                self.file_transferred = true;
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn note_shared_download(&mut self, reply: &Message) {
+        let Some((id, files)) = super::shared_files::listed_download(reply) else {
+            return;
+        };
+        if let Some(path) = self.shared_downloads.remove(&id) {
+            crate::dashboard::log_file_transfer("download", &path, files, self.lr.my_name.clone());
+        }
     }
 
     #[cfg(target_os = "macos")]
     fn shared_host_refuses(lr: &LoginRequest) -> bool {
         Self::asks_for_more_than_the_screen(lr)
-            || Self::click_approval_required()
-            || !crate::shared_mac::admin_password_is_set()
+            || Self::nobody_can_let_in(
+                Self::click_approval_required(),
+                password::approve_mode(),
+                Self::shared_host_has_a_password(),
+                crate::shared_mac::person_at_console().is_some(),
+            )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn nobody_can_let_in(click_required: bool, mode: ApproveMode, has_password: bool, person: bool) -> bool {
+        match (click_required, mode) {
+            (true, _) => !person,
+            (false, ApproveMode::Both) => !has_password && !person,
+            (false, _) => !has_password,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn shared_host_has_a_password() -> bool {
+        (password::permanent_enabled() && crate::shared_mac::admin_password_is_set())
+            || crate::shared_mac::one_time_password().is_some()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn console_owner_left(&self) -> &'static str {
+        if self.accepted_at_console {
+            ACCEPTER_LEFT
+        } else {
+            PASSWORD_GIVER_LEFT
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn one_time_password_is_over(&self) -> bool {
+        self.one_time_password_of.is_some() && self.one_time_password_of != crate::shared_mac::console_uid()
     }
 
     #[cfg(target_os = "macos")]
@@ -3402,18 +4144,73 @@ impl Connection {
         }
     }
 
+    #[cfg(all(target_os = "macos", feature = "unix-file-copy-paste"))]
+    fn shared_file_clipboard(&self) -> bool {
+        self.clipboard_enabled()
+            && self.file_transfer_enabled()
+            && self.lr.cross_platform_file_clipboard
+            && crate::get_builtin_option(keys::OPTION_ONE_WAY_FILE_TRANSFER) != "Y"
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "unix-file-copy-paste")))]
+    fn shared_file_clipboard(&self) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sync_capture_services(&self) {
+        let Some(link) = &self.capture else {
+            return;
+        };
+        link.services.set(self.can_sub_clipboard_service(), self.audio_enabled(), self.shared_file_clipboard());
+        let uid = link.console_user_it_shows().unwrap_or(0);
+        for msg in link.services.for_capture(uid) {
+            self.forward_to_capture(msg);
+        }
+    }
+
     #[cfg(target_os = "macos")]
     fn handle_shared_host_message(&mut self, msg: &Message) -> bool {
-        if let Some(message::Union::ScreenshotRequest(_)) = &msg.union {
-            self.forward_to_capture(msg.clone());
-            return true;
+        match &msg.union {
+            Some(message::Union::ScreenshotRequest(request)) => {
+                if self.capture.as_ref().map_or(false, |link| link.record) {
+                    let mut response = ScreenshotResponse::new();
+                    response.sid = request.sid.clone();
+                    response.msg = "Failed to take screenshot, please try again later.".to_owned();
+                    let mut msg_out = Message::new();
+                    msg_out.set_screenshot_response(response);
+                    self.inner.send(Arc::new(msg_out));
+                } else {
+                    self.forward_to_capture(msg.clone());
+                }
+                return true;
+            }
+            Some(message::Union::Clipboard(_)) | Some(message::Union::MultiClipboards(_)) => {
+                if self.clipboard && self.is_authed_remote_conn() {
+                    self.forward_to_capture(msg.clone());
+                }
+                return true;
+            }
+            Some(message::Union::Cliprdr(_)) => {
+                if self.is_authed_remote_conn() {
+                    self.forward_to_capture(msg.clone());
+                }
+                return true;
+            }
+            _ => {}
         }
         let Some(message::Union::Misc(misc)) = &msg.union else {
             return false;
         };
         match &misc.union {
             Some(misc::Union::Option(o)) => {
+                self.apply_bound_option_flags(o);
+                self.sync_capture_services();
                 self.forward_view_options_to_capture(o);
+                true
+            }
+            Some(misc::Union::ClientRecordStatus(_)) => {
+                self.forward_to_capture(msg.clone());
                 true
             }
             Some(misc::Union::SwitchDisplay(s)) => {
@@ -3437,7 +4234,114 @@ impl Connection {
                 self.forward_to_capture(msg.clone());
                 true
             }
+            Some(misc::Union::TogglePrivacyMode(t)) => {
+                self.toggle_shared_privacy(t, msg);
+                true
+            }
+            Some(misc::Union::Annotation(a)) => {
+                self.draw_on_shared_screen(a);
+                true
+            }
             _ => false,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn draw_on_shared_screen(&self, a: &Annotation) {
+        let turning_off = matches!(a.union, Some(annotation::Union::Active(false)));
+        if !self.is_authed_remote_conn() || (!self.keyboard && !turning_off) {
+            return;
+        }
+        let Some(link) = &self.capture else {
+            return;
+        };
+        if let Some(annotation::Union::Active(on)) = a.union {
+            link.view.lock().unwrap().drawing = on;
+        }
+        if !link.console_user_it_shows().map_or(false, crate::shared_mac::is_person) {
+            return;
+        }
+        let mut mapped = a.clone();
+        if let Some(annotation::Union::Shape(s)) = mapped.union.as_mut() {
+            self.retina.map_shape(s, self.display_idx);
+        }
+        let mut misc = Misc::new();
+        misc.set_annotation(mapped);
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        self.forward_to_capture(msg);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn toggle_shared_privacy(&mut self, t: &TogglePrivacyMode, msg: &Message) {
+        if !self.is_authed_remote_conn() || (t.on && !self.keyboard) {
+            return;
+        }
+        let shows_a_person = self
+            .capture
+            .as_ref()
+            .and_then(|link| link.console_user_it_shows())
+            .map_or(false, crate::shared_mac::is_person);
+        if t.on && !shows_a_person {
+            self.inner.send(Arc::new(crate::common::make_privacy_mode_msg_with_details(
+                back_notification::PrivacyModeState::PrvOnFailed,
+                PRIVACY_NEEDS_A_PERSON.to_owned(),
+                t.impl_key.clone(),
+            )));
+            return;
+        }
+        self.forward_to_capture(msg.clone());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn additions_for(additions: &str, console: Option<u32>) -> String {
+        let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str::<serde_json::Value>(additions) else {
+            return additions.to_owned();
+        };
+        if console.map_or(false, crate::shared_mac::is_person) {
+            map.insert("bound_session_tools".into(), json!(SHARED_HOST_TOOLS));
+        } else {
+            map.remove("bound_session_tools");
+        }
+        serde_json::to_string(&map).unwrap_or_else(|_| additions.to_owned())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn privacy_answer_state(msg: &Message) -> Option<back_notification::PrivacyModeState> {
+        use back_notification::PrivacyModeState::*;
+        let Some(message::Union::Misc(misc)) = &msg.union else {
+            return None;
+        };
+        let Some(misc::Union::BackNotification(notification)) = &misc.union else {
+            return None;
+        };
+        let Some(back_notification::Union::PrivacyModeState(state)) = &notification.union else {
+            return None;
+        };
+        state.enum_value().ok().filter(|state| {
+            matches!(
+                state,
+                PrvNotSupported
+                    | PrvOnSucceeded
+                    | PrvOnFailed
+                    | PrvOnFailedPlugin
+                    | PrvOffSucceeded
+                    | PrvOffFailed
+                    | PrvOffByPeer
+                    | PrvOffUnknown
+            )
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn note_privacy_answer(conn_id: i32, msg: &Message) {
+        use back_notification::PrivacyModeState::*;
+        match Self::privacy_answer_state(msg) {
+            Some(PrvOnSucceeded) => crate::shared_mac::privacy_turned_on_by(conn_id),
+            Some(PrvOffFailed) | None => {}
+            Some(_) => {
+                crate::shared_mac::privacy_left_by(conn_id);
+            }
         }
     }
 
@@ -3464,6 +4368,18 @@ impl Connection {
         let mut msg = Message::new();
         msg.set_misc(misc);
         self.forward_to_capture(msg);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn capture_encoding_of(pi: &PeerInfo) -> Option<SupportedEncoding> {
+        let encoding = pi.encoding.as_ref()?;
+        Some(SupportedEncoding {
+            h264: encoding.h264,
+            h265: encoding.h265,
+            vp8: encoding.vp8,
+            i444: encoding.i444.clone(),
+            ..Default::default()
+        })
     }
 
     #[cfg(target_os = "macos")]
@@ -3494,18 +4410,25 @@ impl Connection {
             | Some(message::Union::CursorId(_))
             | Some(message::Union::CursorPosition(_))
             | Some(message::Union::ScreenshotResponse(_))
-            | Some(message::Union::PeerInfo(_)) => true,
-            Some(message::Union::Misc(misc)) => matches!(
-                misc.union,
-                Some(misc::Union::SwitchDisplay(_)) | Some(misc::Union::FollowCurrentDisplay(_))
-            ),
+            | Some(message::Union::PeerInfo(_))
+            | Some(message::Union::Clipboard(_))
+            | Some(message::Union::MultiClipboards(_))
+            | Some(message::Union::Cliprdr(_))
+            | Some(message::Union::AudioFrame(_)) => true,
+            Some(message::Union::Misc(misc)) => match &misc.union {
+                Some(misc::Union::SwitchDisplay(_))
+                | Some(misc::Union::FollowCurrentDisplay(_))
+                | Some(misc::Union::AudioFormat(_)) => true,
+                Some(misc::Union::BackNotification(_)) => Self::privacy_answer_state(msg).is_some(),
+                _ => false,
+            },
             _ => false,
         }
     }
 
     #[cfg(target_os = "macos")]
-    fn capture_may_send(msg: Message, additions: &str) -> Option<Message> {
-        if !Self::is_capture_kind(&msg) {
+    fn capture_may_send(msg: Message, additions: &str, services: &CaptureServices, uid: u32) -> Option<Message> {
+        if !Self::is_capture_kind(&msg) || !services.allow(&msg, uid) {
             return None;
         }
         match &msg.union {
@@ -3513,7 +4436,7 @@ impl Connection {
                 let mut layout = Message::new();
                 layout.set_peer_info(PeerInfo {
                     displays: Self::capture_displays_of(pi),
-                    platform_additions: additions.to_owned(),
+                    platform_additions: Self::additions_for(additions, Some(uid)),
                     ..Default::default()
                 });
                 Some(layout)
@@ -3525,8 +4448,8 @@ impl Connection {
     #[cfg(target_os = "macos")]
     async fn bind_console_capture(&mut self) -> Result<Vec<DisplayInfo>, &'static str> {
         let conn_id = self.inner.id();
-        if self.guest || self.desk_link_accepted || recording_forced_or_enabled() {
-            log::info!("#{} refused: the shared host takes a plain password sign-in with no recording", conn_id);
+        if self.guest || self.desk_link_accepted {
+            log::info!("#{} refused: the shared host takes a plain password sign-in", conn_id);
             return Err("Not available");
         }
         let Some(seat) = CaptureSeat::take() else {
@@ -3545,10 +4468,19 @@ impl Connection {
             log::info!("#{} no capture process is free for the console", conn_id);
             return Err(NO_CONSOLE_SCREEN);
         };
-        let PendingOpen { uid, conn, displays } =
-            CaptureRelay::layout_of(conn_id, &self.lr.my_id, &self.lr.my_name, uid, capture).await?;
+        if self.one_time_password_of.map_or(false, |owner| owner != uid) {
+            log::info!("#{} refused: the one-time password was for another user of this Mac", conn_id);
+            return Err(self.console_owner_left());
+        }
+        let record = recording_forced_or_enabled();
+        let PendingOpen { uid, conn, displays, encoding } =
+            CaptureRelay::layout_of(conn_id, &self.lr.my_id, &self.lr.my_name, uid, record, capture)
+                .await?;
         let (tx, rx) = mpsc::channel(CAPTURE_QUEUE);
-        self.capture = Some(CaptureLink::new(uid, tx, seat));
+        let mut link = CaptureLink::new(uid, tx, seat);
+        link.record = record;
+        link.encoding = encoding;
+        self.capture = Some(link);
         self.pending_capture = Some(PendingCapture {
             uid,
             conn,
@@ -3556,20 +4488,101 @@ impl Connection {
             rx,
         });
         if let Some(o) = self.options_in_login.take() {
+            self.apply_bound_option_flags(&o);
             self.forward_view_options_to_capture(&o);
         }
+        self.sync_capture_services();
         log::info!("#{} bound to the capture process of user {} ({} displays)", conn_id, uid, displays.len());
         Ok(displays)
     }
 
     #[cfg(target_os = "macos")]
+    fn from_shared_window(&mut self, data: ipc::Data) -> Option<ipc::Data> {
+        if let ipc::Data::SessionAgent(ipc::DataSessionAgent::WindowAccepted { uid }) = data {
+            if !self.shared_click_counts(uid) {
+                return None;
+            }
+            self.one_time_password_of = Some(uid);
+            self.accepted_at_console = true;
+            return Some(ipc::Data::Authorize);
+        }
+        let allowed = match &data {
+            ipc::Data::SwitchPermission { name, enabled: true } => self.shared_window_may_turn_on(name),
+            ipc::Data::SwitchPermission { name, enabled: false } => super::shared_window::SWITCHES.contains(&name.as_str()),
+            ipc::Data::Close | ipc::Data::ChatMessage { .. } => true,
+            _ => false,
+        };
+        allowed.then_some(data)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn shared_click_counts(&self, uid: u32) -> bool {
+        crate::shared_mac::person_at_console() == Some(uid)
+            && self.one_time_password_of.map_or(true, |owner| owner == uid)
+            && !self.tfa_prompt_open
+            && self.shared_click_could_let_in()
+            && !Self::soon_after_a_viewer_click(get_time(), CLICK_TIME.load(Ordering::SeqCst))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn soon_after_a_viewer_click(now: i64, viewer_click: i64) -> bool {
+        now.saturating_sub(viewer_click) < SHARED_ACCEPT_AFTER_VIEWER_CLICK_MS
+    }
+
+    #[cfg(target_os = "macos")]
+    fn show_window_the_session(&mut self) {
+        if self.authorized {
+            self.refresh_rights_in_cm();
+        } else if self.shared_click_could_let_in() {
+            let login = self.cm_login_data(
+                self.lr.my_id.clone(),
+                self.lr.my_name.clone(),
+                self.lr.avatar_image.clone(),
+                false,
+            );
+            self.send_to_cm(login);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn start_shared_window(&mut self) {
+        if let Some(p) = self.start_cm_ipc_para.take() {
+            tokio::spawn(super::shared_window::serve_session(
+                p.rx_to_cm,
+                p.tx_from_cm,
+                self.inner.id(),
+                password::hide_cm(),
+            ));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn shared_click_could_let_in(&self) -> bool {
+        Self::click_may_let_in(
+            self.authorized,
+            Self::click_approval_required(),
+            password::approve_mode(),
+            self.stream.is_secured(),
+            self.approval_deadline.is_some() || self.rights_asking,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn click_may_let_in(authorized: bool, click_required: bool, mode: ApproveMode, secured: bool, waiting: bool) -> bool {
+        !authorized && (click_required || mode != ApproveMode::Password || !secured || waiting)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn shared_window_may_turn_on(&self, name: &str) -> bool {
+        super::shared_window::SWITCHES.contains(&name)
+            && permission_option(name).map_or(false, Self::permission)
+            && self.rights_allow(name)
+    }
+
+    #[cfg(target_os = "macos")]
     fn screen_only_notices() -> Vec<Message> {
         [
-            Permission::Clipboard,
-            Permission::Audio,
-            Permission::File,
             Permission::Restart,
-            Permission::Recording,
             Permission::BlockInput,
             Permission::Camera,
         ]
@@ -3620,20 +4633,23 @@ impl Connection {
             conn_id: self.inner.id(),
             technician_id: self.lr.my_id.clone(),
             technician_name: self.lr.my_name.clone(),
+            record: link.record,
             inner: self.inner.clone(),
             flow: link.flow.clone(),
             bound: link.bound.clone(),
             input_open: link.input_open.clone(),
             view: link.view.clone(),
+            services: link.services.clone(),
             additions: link.additions.clone(),
             viewer_shows_notices: Self::viewer_shows_host_notices(&self.lr.my_platform),
             notice_shown: AtomicBool::new(false),
             gap_started: None,
+            only_shows: self.one_time_password_of,
         };
         for msg in Self::screen_only_notices() {
             relay.inner.send(Arc::new(msg));
         }
-        for msg in relay.layout_for_viewer(&pending.displays, 0).into_iter().take(1) {
+        for msg in relay.layout_for_viewer(pending.uid, &pending.displays, 0).into_iter().take(1) {
             relay.flow.note_queued();
             relay.inner.send(Arc::new(msg));
         }
@@ -3737,7 +4753,7 @@ impl Connection {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn apply_bound_option_flags(&mut self, o: &OptionMessage) {
         if let Ok(q) = o.disable_clipboard.enum_value() {
             if q != BoolOption::NotSet {
@@ -3757,6 +4773,7 @@ impl Connection {
         if let Ok(q) = o.enable_file_transfer.enum_value() {
             if q != BoolOption::NotSet {
                 self.enable_file_transfer = q == BoolOption::Yes;
+                #[cfg(windows)]
                 self.send_to_cm(ipc::Data::ClipboardFileEnabled(self.file_transfer_enabled()));
             }
         }
@@ -4243,6 +5260,9 @@ impl Connection {
         }
         #[cfg(target_os = "macos")]
         if crate::shared_mac::is_host() {
+            if is_activation_key(&msg) {
+                CLICK_TIME.store(get_time(), Ordering::SeqCst);
+            }
             let mut msg = msg;
             msg.press = press;
             let mut m = Message::new();
@@ -4565,7 +5585,10 @@ impl Connection {
     }
 
     fn refresh_rights_in_cm(&mut self) {
-        if !self.authorized || self.session_rights.is_none() {
+        let window_shows_rights = self.session_rights.is_some();
+        #[cfg(target_os = "macos")]
+        let window_shows_rights = window_shows_rights || crate::shared_mac::is_host();
+        if !self.authorized || !window_shows_rights {
             return;
         }
         let login = self.cm_login_data(
@@ -4677,6 +5700,8 @@ impl Connection {
         }
         #[cfg(windows)]
         self.sync_bound_services();
+        #[cfg(target_os = "macos")]
+        self.sync_capture_services();
     }
 
     #[cfg(not(target_os = "ios"))]
@@ -4882,9 +5907,11 @@ impl Connection {
     async fn wait_for_approval(&mut self, wait_secs: u32) {
         #[cfg(target_os = "macos")]
         if crate::shared_mac::is_host() {
-            log::info!("#{} refused: nobody can be asked for approval on the shared host", self.inner.id());
-            self.send_login_error("Not available").await;
-            return;
+            if crate::shared_mac::person_at_console().is_none() {
+                log::info!("#{} refused: nobody is at the screen of the shared host to approve", self.inner.id());
+                self.send_login_error("Not available").await;
+                return;
+            }
         }
         log::info!(
             "{} accepted for {}; waiting up to {}s for approval",
@@ -4908,7 +5935,24 @@ impl Connection {
     }
 
     #[cfg(target_os = "macos")]
+    fn validate_console_password(&mut self) -> bool {
+        let Some((uid, password)) = crate::shared_mac::one_time_password() else {
+            return false;
+        };
+        if !self.validate_one_password(&Zeroizing::new(password)) {
+            return false;
+        }
+        self.count_temporary_password_attempt(true);
+        self.one_time_password_of = Some(uid);
+        self.approved_with = "one_time_password";
+        true
+    }
+
+    #[cfg(target_os = "macos")]
     fn validate_admin_password(&mut self) -> bool {
+        if !password::permanent_enabled() {
+            return false;
+        }
         if !crate::shared_mac::admin_password_is_set() {
             log::warn!("#{} refused: no administrator password is stored for this Mac", self.inner.id());
             return false;
@@ -4916,6 +5960,7 @@ impl Connection {
         if !self.validate_one_password(&Zeroizing::new(Config::get_permanent_password())) {
             return false;
         }
+        self.one_time_password_of = None;
         self.approved_with = "permanent_password";
         true
     }
@@ -4923,7 +5968,7 @@ impl Connection {
     async fn validate_password(&mut self) -> bool {
         #[cfg(target_os = "macos")]
         if crate::shared_mac::is_host() {
-            return self.validate_admin_password();
+            return self.validate_admin_password() || self.validate_console_password();
         }
 		if self.easy_access_token_ok().await {
 			self.approved_with = "easy_access";
@@ -5114,7 +6159,6 @@ impl Connection {
     fn try_start_cm_ipc(&mut self) {
         #[cfg(target_os = "macos")]
         if crate::shared_mac::is_host() {
-            self.start_cm_ipc_para = None;
             return;
         }
         if let Some(p) = self.start_cm_ipc_para.take() {
@@ -5155,11 +6199,18 @@ impl Connection {
     async fn on_message(&mut self, msg: Message) -> bool {
         #[cfg(target_os = "macos")]
         if crate::shared_mac::is_host() {
-            if !Self::shared_host_allows(&msg) {
+            let allowed = if self.file_transfer.is_some() {
+                Self::shared_files_allow(&msg)
+            } else if self.terminal {
+                Self::shared_terminal_allows(&msg)
+            } else {
+                Self::shared_host_allows(&msg)
+            };
+            if !allowed {
                 log::debug!("#{} dropped a message the shared host does not handle", self.inner.id());
                 return true;
             }
-            if self.authorized && self.handle_shared_host_message(&msg) {
+            if self.authorized && self.file_transfer.is_none() && !self.terminal && self.handle_shared_host_message(&msg) {
                 return true;
             }
         }
@@ -5286,9 +6337,10 @@ impl Connection {
                         } else {
                             t.service_id.clone()
                         };
-                        if let Err(e) = crate::terminal_service::get_or_create_service(
-                            service_id.clone(), false,
-                        ) {
+                        let shell_runs_here = !Self::is_shared_mac_host();
+                        if let Some(Err(e)) = shell_runs_here
+                            .then(|| crate::terminal_service::get_or_create_service(service_id.clone(), false))
+                        {
                             self.send_login_error(format!("Failed to create terminal service: {}", e)).await;
                             sleep(1.).await;
                             return false;
@@ -6071,6 +7123,13 @@ impl Connection {
                                 return true;
                             }
                         }
+                        #[cfg(target_os = "macos")]
+                        if self.shared_files.is_some() {
+                            self.log_shared_file_action(&fa);
+                            let mut out = Message::new();
+                            out.set_file_action(fa);
+                            return self.forward_to_user_files(out).await;
+                        }
                         #[cfg(target_os = "android")]
                         {
                             let (paths, job_id): (Vec<String>, i32) = match &fa.union {
@@ -6320,9 +7379,35 @@ impl Connection {
                         }
                     }
                 }
+                #[cfg(windows)]
+                Some(message::Union::UsbStream(stream)) => {
+                    let rights = self.usb_rights();
+                    let tx = self.inner.tx.clone();
+                    let emit: crate::usb_share::link::Emit = Arc::new(move |out| {
+                        if let Some(tx) = &tx {
+                            let _ = tx.send((Instant::now(), Arc::new(crate::usb_share::to_message(out))));
+                        }
+                    });
+                    let tx_cm = self.tx_to_cm.clone();
+                    let conn_id = self.inner.id();
+                    let peer_id = self.lr.my_id.clone();
+                    let peer_name = self.lr.my_name.clone();
+                    self.usb.handle(stream, rights, emit, move || {
+                        Arc::new(move |names, attached| {
+                            tx_cm.send(ipc::Data::UsbDevices { id: conn_id, names }).ok();
+                            if let Some(device) = attached {
+                                crate::dashboard::queue_usb_attached(&peer_id, &peer_name, &device);
+                            }
+                        })
+                    });
+                }
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 Some(message::Union::TerminalAction(action)) => {
                     log::debug!("Received TerminalAction: terminal={}, authorized={}", self.terminal, self.authorized);
+                    #[cfg(target_os = "macos")]
+                    if self.terminal && self.authorized && self.shared_terminal.is_some() {
+                        return self.forward_to_user_terminal(action).await;
+                    }
                     if self.terminal && self.authorized {
                         let mut proxy = crate::terminal_service::TerminalServiceProxy::new(
                             self.terminal_service_id.clone(), None, None,
@@ -6348,6 +7433,12 @@ impl Connection {
                 {
                     self.close_file_transfer_denied().await;
                     return false;
+                }
+                #[cfg(target_os = "macos")]
+                Some(message::Union::FileResponse(fr)) if self.shared_files.is_some() => {
+                    let mut out = Message::new();
+                    out.set_file_response(fr);
+                    return self.forward_to_user_files(out).await;
                 }
                 Some(message::Union::FileResponse(fr)) => match fr.union {
                     Some(file_response::Union::Block(block)) => {
@@ -7610,49 +8701,11 @@ impl Connection {
                     whiteboard::unregister_whiteboard(key);
                 }
             }
-            Some(annotation::Union::Shape(s)) => {
-                let argb = if s.argb == 0 { 0xFFFF3B30 } else { s.argb };
-                #[allow(unused_mut)]
-                let (mut x1, mut y1, mut x2, mut y2) = (s.x1, s.y1, s.x2, s.y2);
+            #[allow(unused_mut)]
+            Some(annotation::Union::Shape(mut s)) => {
                 #[cfg(target_os = "macos")]
-                {
-                    (x1, y1) = self.retina.map_point(x1, y1, self.display_idx);
-                    (x2, y2) = self.retina.map_point(x2, y2, self.display_idx);
-                }
-                #[cfg(target_os = "macos")]
-                let points: Vec<f32> = s
-                    .points
-                    .get(..s.points.len().min(whiteboard::MAX_SHAPE_POINT_VALUES))
-                    .unwrap_or_default()
-                    .chunks_exact(2)
-                    .flat_map(|p| {
-                        let (px, py) = self.retina.map_point(p[0], p[1], self.display_idx);
-                        [px as f32, py as f32]
-                    })
-                    .collect();
-                #[cfg(not(target_os = "macos"))]
-                let points: Vec<f32> = s
-                    .points
-                    .iter()
-                    .take(whiteboard::MAX_SHAPE_POINT_VALUES)
-                    .map(|v| *v as f32)
-                    .collect();
-                whiteboard::update_whiteboard(
-                    key,
-                    whiteboard::CustomEvent::Shape(whiteboard::Shape {
-                        kind: s.kind,
-                        x1: x1 as f32,
-                        y1: y1 as f32,
-                        x2: x2 as f32,
-                        y2: y2 as f32,
-                        argb,
-                        width: s.width as f32,
-                        points,
-                        id: s.shape_id,
-                        ttl_ms: s.ttl_ms.min(whiteboard::MAX_TTL_MS),
-                        born: None,
-                    }),
-                );
+                self.retina.map_shape(&mut s, self.display_idx);
+                whiteboard::update_whiteboard(key, whiteboard::CustomEvent::Shape(whiteboard::shape_of(&s)));
             }
             Some(annotation::Union::Undo(_)) => {
                 whiteboard::update_whiteboard(key, whiteboard::CustomEvent::Undo);
@@ -7875,7 +8928,7 @@ impl Connection {
         self.port_forward_socket.take();
         self.tunnel_streams = false;
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        if self.terminal && !self.terminal_service_id.is_empty() {
+        if self.terminal && !self.terminal_service_id.is_empty() && self.shared_terminal.is_none() {
             crate::terminal_service::TerminalServiceProxy::new(
                 self.terminal_service_id.clone(),
                 None,
@@ -7925,6 +8978,11 @@ impl Connection {
     }
     
     fn read_dir(&mut self, dir: &str, include_hidden: bool) {
+        #[cfg(target_os = "macos")]
+        if let Some(link) = &self.shared_files {
+            link.try_forward(super::shared_files::read_dir_message(dir, include_hidden));
+            return;
+        }
         let dir = if crate::common::is_peer_path_allowed(dir, true) {
             dir.to_string()
         } else {
@@ -8078,6 +9136,10 @@ impl Connection {
 
     #[cfg(feature = "nativecodec")]
     fn update_supported_encoding(&mut self) {
+        #[cfg(target_os = "macos")]
+        if self.capture.is_some() {
+            return;
+        }
         let Some(last) = &self.last_supported_encoding else {
             return;
         };
@@ -8581,8 +9643,36 @@ const SESSION_TAKEN: &str = "Another technician is already connected to this use
 
 #[cfg(target_os = "macos")]
 const NO_CONSOLE_SCREEN: &str = "No displays";
+#[cfg(target_os = "macos")]
+const MAX_SHARED_DOWNLOADS_LISTED: usize = 256;
+#[cfg(target_os = "macos")]
+const RECORDING_PICTURE_ASK_GAP: std::time::Duration = std::time::Duration::from_secs(1);
 
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+type SharedUserLink = super::user_link::UserLink;
+#[cfg(not(target_os = "macos"))]
+type SharedUserLink = ();
+
+async fn next_user_link_reply(link: &mut Option<SharedUserLink>) -> Option<Message> {
+    #[cfg(target_os = "macos")]
+    return super::user_link::next_from(link).await;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = link;
+        std::future::pending().await
+    }
+}
+const TUNNEL_PERSON_CHANGED: &str = "the person at the shared Mac changed";
+#[cfg(target_os = "macos")]
+const PRIVACY_NEEDS_A_PERSON: &str = "Privacy mode is not available while no user is logged in";
+#[cfg(target_os = "macos")]
+const SHARED_HOST_TOOLS: &[&str] = &["privacy-mode", "annotate"];
+#[cfg(target_os = "macos")]
+const PASSWORD_GIVER_LEFT: &str = "The person who gave this password is no longer at the computer. Ask for a new one-time password.";
+#[cfg(target_os = "macos")]
+const ACCEPTER_LEFT: &str = "The person who accepted this connection is no longer at the computer.";
+
+#[cfg(any(windows, target_os = "macos"))]
 const RECORDING_NOT_READY: &str = "The recordings folder on this server is not ready";
 
 #[cfg(windows)]
@@ -8856,6 +9946,8 @@ impl Drop for Connection {
             self.release_pressed_modifiers();
             release_mouse_owner(self.inner.id());
         }
+        #[cfg(target_os = "macos")]
+        SHARED_SCREENS_TO_PRINT_ON.lock().unwrap().remove(&self.inner.id());
     }
 }
 
@@ -8957,6 +10049,21 @@ impl Retina {
     }
 
     #[inline]
+    fn map_shape(&self, s: &mut DrawShape, current: usize) {
+        (s.x1, s.y1) = self.map_point(s.x1, s.y1, current);
+        (s.x2, s.y2) = self.map_point(s.x2, s.y2, current);
+        s.points.truncate(crate::whiteboard::MAX_SHAPE_POINT_VALUES);
+        let points: Vec<i32> = s
+            .points
+            .chunks_exact(2)
+            .flat_map(|p| {
+                let (x, y) = self.map_point(p[0], p[1], current);
+                [x, y]
+            })
+            .collect();
+        s.points = points;
+    }
+
     fn map_point(&self, x: i32, y: i32, current: usize) -> (i32, i32) {
         let Some(d) = self.displays.get(current) else {
             return (x, y);
@@ -9071,11 +10178,12 @@ mod raii {
                         log::error!("Failed to install virtual printer on session start: {}", e);
                     }
                     #[cfg(target_os = "macos")]
-                    if !crate::platform::macos::is_virtual_printer_installed() {
+                    if !crate::shared_mac::is_host() && !crate::platform::macos::is_virtual_printer_installed() {
                         log::warn!("Remote printing enabled but printer not installed — skipping (enable in Settings to install)");
                     }
                     #[cfg(target_os = "macos")]
-                    let should_start_printing = crate::platform::macos::is_virtual_printer_installed();
+                    let should_start_printing = !crate::shared_mac::is_host()
+                        && crate::platform::macos::is_virtual_printer_installed();
                     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                     let should_start_printing = crate::platform::linux::is_virtual_printer_installed();
                     #[cfg(target_os = "windows")]
@@ -9084,6 +10192,10 @@ mod raii {
                         crate::server::printer_service::start_remote_printing();
                     }
                 }
+            }
+            #[cfg(target_os = "macos")]
+            if conn_type == AuthConnType::Remote && crate::shared_mac::is_host() {
+                set_up_shared_printer();
             }
             #[cfg(target_os = "windows")]
             if conn_type == AuthConnType::Remote
@@ -9315,6 +10427,42 @@ mod test {
         let pos = msg.cursor_position();
         assert_eq!(pos.x, 510);
         assert_eq!(pos.y, 510);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_drawing_lands_where_the_mouse_would() {
+        let retina = Retina {
+            displays: vec![DisplayInfo {
+                x: 10,
+                y: 10,
+                width: 1000,
+                height: 1000,
+                scale: 2.0,
+                ..Default::default()
+            }],
+        };
+        let mut shape = DrawShape {
+            x1: 510,
+            y1: 510,
+            x2: 110,
+            y2: 110,
+            points: vec![510, 510, 110],
+            ttl_ms: u32::MAX,
+            ..Default::default()
+        };
+        retina.map_shape(&mut shape, 0);
+        assert_eq!((shape.x1, shape.y1, shape.x2, shape.y2), (260, 260, 60, 60));
+        assert_eq!(shape.points, vec![260, 260]);
+        let drawn = crate::whiteboard::shape_of(&shape);
+        assert_eq!(drawn.ttl_ms, crate::whiteboard::MAX_TTL_MS);
+        assert_ne!(drawn.argb, 0);
+        let mut long = DrawShape {
+            points: vec![1; crate::whiteboard::MAX_SHAPE_POINT_VALUES + 3],
+            ..Default::default()
+        };
+        retina.map_shape(&mut long, 0);
+        assert_eq!(long.points.len(), crate::whiteboard::MAX_SHAPE_POINT_VALUES);
     }
 }
 
@@ -9621,24 +10769,28 @@ mod shared_mac_host_tests {
             misc(|m| m.set_option(OptionMessage::new())),
             misc(|m| m.set_refresh_video(true)),
             misc(|m| m.set_switch_display(SwitchDisplay::new())),
+            misc(|m| m.set_client_record_status(true)),
+            misc(|m| m.set_chat_message(ChatMessage::new())),
         ] {
             assert!(Connection::shared_host_allows(&msg));
         }
+        let mut clipboard = Message::new();
+        clipboard.set_clipboard(Clipboard::new());
+        let mut clipboards = Message::new();
+        clipboards.set_multi_clipboards(MultiClipboards::new());
+        assert!(Connection::shared_host_allows(&clipboard));
+        assert!(Connection::shared_host_allows(&clipboards));
     }
 
     #[test]
     fn the_viewer_may_do_nothing_else() {
-        let mut clipboard = Message::new();
-        clipboard.set_clipboard(Clipboard::new());
         let mut file = Message::new();
         file.set_file_action(FileAction::new());
         let mut os_login = Message::new();
         os_login.set_os_login(OSLogin::new());
         for msg in [
-            clipboard,
             file,
             os_login,
-            misc(|m| m.set_chat_message(ChatMessage::new())),
             misc(|m| m.set_restart_remote_device(true)),
             misc(|m| m.set_elevation_request(ElevationRequest::new())),
             Message::new(),
@@ -9648,14 +10800,150 @@ mod shared_mac_host_tests {
     }
 
     #[test]
-    fn a_file_or_terminal_sign_in_is_refused() {
+    fn a_camera_sign_in_is_refused() {
         assert!(!Connection::asks_for_more_than_the_screen(&LoginRequest::new()));
         let mut lr = LoginRequest::new();
         lr.set_file_transfer(FileTransfer::new());
-        assert!(Connection::asks_for_more_than_the_screen(&lr));
+        assert!(!Connection::asks_for_more_than_the_screen(&lr));
         let mut lr = LoginRequest::new();
         lr.set_port_forward(PortForward::new());
+        assert!(!Connection::asks_for_more_than_the_screen(&lr));
+        let mut lr = LoginRequest::new();
+        lr.set_terminal(Terminal::new());
+        assert!(!Connection::asks_for_more_than_the_screen(&lr));
+        let mut lr = LoginRequest::new();
+        lr.set_view_camera(ViewCamera::new());
         assert!(Connection::asks_for_more_than_the_screen(&lr));
+    }
+
+    fn display(width: i32, height: i32) -> DisplayInfo {
+        DisplayInfo { width, height, ..Default::default() }
+    }
+
+    fn frame_of(display: i32) -> Message {
+        let mut msg = Message::new();
+        msg.set_video_frame(VideoFrame { display, ..Default::default() });
+        msg
+    }
+
+    #[test]
+    fn every_shown_screen_is_recorded_at_its_size() {
+        let mut screens = RecordedScreens::on(&[display(1920, 1080), display(1280, 800)]);
+        assert_eq!(screens.frame_size(&frame_of(0)), Some((0, 1920, 1080)));
+        assert_eq!(screens.frame_size(&frame_of(1)), Some((1, 1280, 800)));
+        assert_eq!(screens.frame_size(&frame_of(2)), None);
+        let resized = misc(|m| {
+            m.set_switch_display(SwitchDisplay { display: 1, width: 2560, height: 1600, ..Default::default() })
+        });
+        assert_eq!(screens.frame_size(&resized), None);
+        assert_eq!(screens.frame_size(&frame_of(1)), Some((1, 2560, 1600)));
+        assert_eq!(screens.frame_size(&frame_of(0)), Some((0, 1920, 1080)));
+        let mut cursor = Message::new();
+        cursor.set_cursor_position(CursorPosition::new());
+        assert_eq!(screens.frame_size(&cursor), None);
+    }
+
+    #[test]
+    fn a_screen_of_unknown_size_is_not_recorded() {
+        let mut screens = RecordedScreens::on(&[display(0, 0)]);
+        assert_eq!(screens.frame_size(&frame_of(0)), None);
+        let mut layout = Message::new();
+        layout.set_peer_info(PeerInfo { displays: vec![display(800, 600)].into(), ..Default::default() });
+        assert_eq!(screens.frame_size(&layout), None);
+        assert_eq!(screens.frame_size(&frame_of(0)), Some((0, 800, 600)));
+    }
+
+    #[test]
+    fn a_frame_that_cannot_start_a_file_asks_for_a_picture_once_a_second() {
+        let scratch = std::env::temp_dir().join(format!("htd-console-recording-{}", std::process::id()));
+        let mut recording = ConsoleRecording::to(scratch.to_string_lossy().into_owned(), 0, "", "", &[display(64, 64)]);
+        let mut frame = Message::new();
+        frame.set_video_frame(VideoFrame {
+            union: Some(video_frame::Union::Vp9s(EncodedVideoFrames {
+                frames: vec![EncodedVideoFrame { key: false, ..Default::default() }].into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert_eq!(recording.write(&frame), Recorded::WantsAPicture);
+        assert_eq!(recording.write(&frame), Recorded::Dropped);
+        let mut cursor = Message::new();
+        cursor.set_cursor_position(CursorPosition::new());
+        assert_eq!(recording.write(&cursor), Recorded::NotAPicture);
+        assert_eq!(recording.write(&frame_of(5)), Recorded::Dropped);
+        let mut empty = Message::new();
+        empty.set_video_frame(VideoFrame {
+            union: Some(video_frame::Union::Vp9s(EncodedVideoFrames::default())),
+            ..Default::default()
+        });
+        assert_eq!(recording.write(&empty), Recorded::Dropped);
+        let mut screenshot = Message::new();
+        screenshot.set_screenshot_response(ScreenshotResponse { data: vec![1].into(), ..Default::default() });
+        assert_eq!(recording.write(&screenshot), Recorded::Dropped);
+        drop(recording);
+        std::fs::remove_dir_all(&scratch).ok();
+    }
+
+    #[test]
+    fn the_viewer_may_list_its_own_recording() {
+        assert!(Connection::shared_host_allows(&misc(|m| m.set_recording_finished(RecordingFinished::new()))));
+    }
+
+    #[test]
+    fn a_file_session_may_only_send_file_work() {
+        let mut action = Message::new();
+        action.set_file_action(FileAction::new());
+        let mut response = Message::new();
+        response.set_file_response(FileResponse::new());
+        let mut login = Message::new();
+        login.set_login_request(LoginRequest::new());
+        for msg in [action, response, login] {
+            assert!(Connection::shared_files_allow(&msg));
+        }
+        let mut key = Message::new();
+        key.set_key_event(KeyEvent::new());
+        let mut clipboard = Message::new();
+        clipboard.set_clipboard(Clipboard::new());
+        let mut terminal = Message::new();
+        terminal.set_terminal_action(TerminalAction::new());
+        for msg in [
+            key,
+            clipboard,
+            terminal,
+            misc(|m| m.set_chat_message(ChatMessage::new())),
+            misc(|m| m.set_option(OptionMessage::new())),
+            Message::new(),
+        ] {
+            assert!(!Connection::shared_files_allow(&msg));
+        }
+    }
+
+    #[test]
+    fn a_terminal_session_may_only_send_terminal_work() {
+        let mut action = Message::new();
+        action.set_terminal_action(TerminalAction::new());
+        let mut login = Message::new();
+        login.set_login_request(LoginRequest::new());
+        for msg in [action, login] {
+            assert!(Connection::shared_terminal_allows(&msg));
+        }
+        let mut key = Message::new();
+        key.set_key_event(KeyEvent::new());
+        let mut file = Message::new();
+        file.set_file_action(FileAction::new());
+        let mut reply = Message::new();
+        reply.set_terminal_response(TerminalResponse::new());
+        for msg in [key, file, reply, misc(|m| m.set_option(OptionMessage::new())), Message::new()] {
+            assert!(!Connection::shared_terminal_allows(&msg));
+        }
+        let mut reply = Message::new();
+        reply.set_terminal_response(TerminalResponse::new());
+        let mut action = Message::new();
+        action.set_terminal_action(TerminalAction::new());
+        assert!(super::super::shared_terminal::user_may_send(&reply));
+        assert!(!super::super::shared_terminal::user_may_send(&action));
+        assert!(super::super::shared_terminal::viewer_may_send(&action));
+        assert!(!super::super::shared_terminal::viewer_may_send(&reply));
     }
 
     #[test]
@@ -9667,8 +10955,52 @@ mod shared_mac_host_tests {
         let mut screenshot = Message::new();
         screenshot.set_screenshot_response(ScreenshotResponse::new());
         for msg in [frame, cursor, screenshot, misc(|m| m.set_switch_display(SwitchDisplay::new()))] {
-            assert!(Connection::capture_may_send(msg, "").is_some());
+            assert!(Connection::capture_may_send(msg, "", &CaptureServices::default(), 501).is_some());
         }
+    }
+
+    #[test]
+    fn privacy_mode_goes_to_the_user_and_only_its_answer_comes_back() {
+        use back_notification::PrivacyModeState::*;
+        let answer = |state| crate::common::make_privacy_mode_msg(state, String::new());
+        let mut block = BackNotification::new();
+        block.set_block_input_state(back_notification::BlockInputState::BlkOnSucceeded);
+        assert!(Connection::shared_host_allows(&misc(|m| m.set_toggle_privacy_mode(TogglePrivacyMode::new()))));
+        assert!(Connection::shared_host_allows(&misc(|m| m.set_annotation(Annotation::new()))));
+        for state in [PrvOnSucceeded, PrvOnFailed, PrvOffSucceeded, PrvOffByPeer, PrvNotSupported] {
+            assert!(Connection::capture_may_send(answer(state), "", &CaptureServices::default(), 501).is_some());
+        }
+        for msg in [answer(PrvOnByOther), answer(PrvStateUnknown), misc(|m| m.set_back_notification(block))] {
+            assert!(Connection::capture_may_send(msg, "", &CaptureServices::default(), 501).is_none());
+        }
+    }
+
+    #[test]
+    fn the_tools_are_offered_only_while_a_person_is_at_the_screen() {
+        let base = r#"{"bound_session":true,"bound_session_tools":["privacy-mode"]}"#;
+        for console in [None, Some(0)] {
+            assert_eq!(Connection::additions_for(base, console), r#"{"bound_session":true}"#);
+        }
+        assert!(Connection::additions_for(base, Some(501)).contains("annotate"));
+        assert_eq!(Connection::additions_for("", Some(501)), "");
+    }
+
+    #[test]
+    fn privacy_mode_belongs_to_one_session_until_it_ends() {
+        let (owner, other) = (100000001, 100000002);
+        crate::shared_mac::privacy_left_by(crate::shared_mac::privacy_owner().unwrap_or(owner));
+        let on = crate::common::make_privacy_mode_msg(back_notification::PrivacyModeState::PrvOnSucceeded, String::new());
+        let off = crate::common::make_privacy_mode_msg(back_notification::PrivacyModeState::PrvOffSucceeded, String::new());
+        let failed = crate::common::make_privacy_mode_msg(back_notification::PrivacyModeState::PrvOnFailed, String::new());
+        Connection::note_privacy_answer(owner, &on);
+        Connection::note_privacy_answer(other, &failed);
+        assert_eq!(crate::shared_mac::privacy_owner(), Some(owner));
+        assert!(!crate::shared_mac::privacy_left_by(other));
+        Connection::note_privacy_answer(owner, &off);
+        assert_eq!(crate::shared_mac::privacy_owner(), None);
+        Connection::note_privacy_answer(owner, &on);
+        assert!(crate::shared_mac::privacy_left_by(owner));
+        assert!(!crate::shared_mac::privacy_left_by(owner));
     }
 
     #[test]
@@ -9683,16 +11015,30 @@ mod shared_mac_host_tests {
             conn_id: 1,
             technician_id: String::new(),
             technician_name: String::new(),
+            record: false,
             inner: ConnInner { id: 1, tx: None, tx_video: None },
             flow: CaptureFlow::default(),
             bound: Arc::new(std::sync::atomic::AtomicI64::new(NOBODY)),
             input_open: Default::default(),
             view: Default::default(),
+            services: CaptureServices::default(),
             additions: r#"{"bound_session":true}"#.to_owned(),
             viewer_shows_notices: true,
             notice_shown: AtomicBool::new(false),
             gap_started: None,
+            only_shows: None,
         }
+    }
+
+    #[test]
+    fn a_one_time_password_session_shows_only_the_user_it_came_from() {
+        let mut relay = relay_for_tests();
+        assert!(relay.may_show(Some(501)) && relay.may_show(Some(0)) && relay.may_show(None));
+        relay.only_shows = Some(501);
+        assert!(relay.may_show(Some(501)));
+        assert!(!relay.may_show(Some(502)));
+        assert!(!relay.may_show(Some(0)));
+        assert!(!relay.may_show(None));
     }
 
     fn two_displays() -> Vec<DisplayInfo> {
@@ -9705,32 +11051,41 @@ mod shared_mac_host_tests {
     #[test]
     fn the_viewer_is_told_only_the_screen_is_shared() {
         let notices = Connection::screen_only_notices();
-        assert_eq!(notices.len(), 7);
+        assert_eq!(notices.len(), 3);
         for notice in &notices {
             let Some(message::Union::Misc(m)) = &notice.union else {
                 panic!("not a permission notice");
             };
             assert!(!m.permission_info().enabled);
-            assert_ne!(m.permission_info().permission.enum_value(), Ok(Permission::Keyboard));
+            let permission = m.permission_info().permission.enum_value();
+            for shared in [
+                Permission::Keyboard,
+                Permission::Clipboard,
+                Permission::Audio,
+                Permission::File,
+                Permission::Recording,
+            ] {
+                assert_ne!(permission, Ok(shared));
+            }
         }
     }
 
     #[test]
     fn the_viewer_gets_the_layout_of_the_new_screen() {
         let relay = relay_for_tests();
-        let messages = relay.layout_for_viewer(&two_displays(), 1);
+        let messages = relay.layout_for_viewer(0, &two_displays(), 1);
         let Some(message::Union::PeerInfo(layout)) = &messages[0].union else {
             panic!("no layout");
         };
         assert_eq!(layout.displays.len(), 2);
-        assert_eq!(layout.platform_additions, relay.additions);
+        assert_eq!(layout.platform_additions, Connection::additions_for(&relay.additions, Some(0)));
         assert!(layout.username.is_empty());
         assert_eq!(Connection::display_the_capture_switched_to(&messages[1]), Some(1));
         let Some(message::Union::Misc(m)) = &messages[1].union else {
             panic!("no display switch");
         };
         assert_eq!((m.switch_display().x, m.switch_display().width, m.switch_display().height), (1280, 1920, 1080));
-        assert_eq!(relay.layout_for_viewer(&two_displays(), 5).len(), 1);
+        assert_eq!(relay.layout_for_viewer(0, &two_displays(), 5).len(), 1);
     }
 
     #[test]
@@ -9806,7 +11161,7 @@ mod shared_mac_host_tests {
         assert!(notice.message_box().msgtype.contains("custom"));
         assert!(notice.message_box().msgtype.contains("hasclose"));
         assert!(CaptureRelay::end_of_notice().message_box().msgtype.is_empty());
-        assert!(Connection::capture_may_send(notice, "").is_none());
+        assert!(Connection::capture_may_send(notice, "", &CaptureServices::default(), 501).is_none());
     }
 
     #[test]
@@ -9833,8 +11188,6 @@ mod shared_mac_host_tests {
 
     #[test]
     fn a_capture_process_may_send_nothing_else() {
-        let mut clipboard = Message::new();
-        clipboard.set_clipboard(Clipboard::new());
         let mut login = Message::new();
         login.set_login_response(LoginResponse::new());
         let mut hash = Message::new();
@@ -9844,17 +11197,182 @@ mod shared_mac_host_tests {
         let mut box_msg = Message::new();
         box_msg.set_message_box(MessageBox::new());
         for msg in [
-            clipboard,
             login,
             hash,
             file,
             box_msg,
             misc(|m| m.set_close_reason("x".to_owned())),
             misc(|m| m.set_chat_message(ChatMessage::new())),
+            misc(|m| m.set_permission_info(PermissionInfo::new())),
             Message::new(),
         ] {
-            assert!(Connection::capture_may_send(msg, "").is_none());
+            let services = CaptureServices::default();
+            services.set(true, true, true);
+            assert!(Connection::capture_may_send(msg, "", &services, 501).is_none());
         }
+    }
+
+    fn user_clipboard_and_sound() -> Vec<Message> {
+        let mut clipboard = Message::new();
+        clipboard.set_clipboard(Clipboard::new());
+        let mut clipboards = Message::new();
+        clipboards.set_multi_clipboards(MultiClipboards::new());
+        let mut sound = Message::new();
+        sound.set_audio_frame(AudioFrame::new());
+        vec![clipboard, clipboards, sound, misc(|m| m.set_audio_format(AudioFormat::new()))]
+    }
+
+    #[test]
+    fn the_user_clipboard_and_sound_pass_only_while_allowed() {
+        let services = CaptureServices::default();
+        for msg in user_clipboard_and_sound() {
+            assert!(Connection::capture_may_send(msg, "", &services, 501).is_none());
+        }
+        services.set(true, false, false);
+        let passed: Vec<bool> = user_clipboard_and_sound()
+            .into_iter()
+            .map(|msg| Connection::capture_may_send(msg, "", &services, 501).is_some())
+            .collect();
+        assert_eq!(passed, vec![true, true, false, false]);
+        services.set(false, true, false);
+        let passed: Vec<bool> = user_clipboard_and_sound()
+            .into_iter()
+            .map(|msg| Connection::capture_may_send(msg, "", &services, 501).is_some())
+            .collect();
+        assert_eq!(passed, vec![false, false, true, true]);
+    }
+
+    #[test]
+    fn a_large_clipboard_may_go_to_the_capture_process() {
+        let mut clipboard = Message::new();
+        clipboard.set_clipboard(Clipboard::new());
+        let mut mouse = Message::new();
+        mouse.set_mouse_event(MouseEvent::new());
+        assert_eq!(CaptureLink::size_limit_of(&clipboard), MAX_CAPTURE_CLIPBOARD_BYTES);
+        assert_eq!(CaptureLink::size_limit_of(&mouse), MAX_CAPTURE_INPUT_BYTES);
+    }
+
+    #[test]
+    fn a_new_capture_process_learns_what_is_allowed() {
+        let services = CaptureServices::default();
+        services.set(true, false, false);
+        let told: Vec<(Permission, bool)> = services
+            .for_capture(501)
+            .iter()
+            .map(|msg| {
+                let Some(message::Union::Misc(m)) = &msg.union else {
+                    panic!("not a permission switch");
+                };
+                (m.permission_info().permission.enum_value().unwrap(), m.permission_info().enabled)
+            })
+            .collect();
+        assert_eq!(
+            told,
+            vec![(Permission::Clipboard, true), (Permission::Audio, false), (Permission::File, false)]
+        );
+        let mut relay = relay_for_tests();
+        relay.services = services.clone();
+        assert_eq!(relay.services.for_capture(501).len(), 3);
+    }
+
+    fn file_clip() -> Message {
+        let mut msg = Message::new();
+        msg.set_cliprdr(Cliprdr::new());
+        msg
+    }
+
+    #[test]
+    fn copied_files_pass_only_while_allowed_and_never_for_the_login_window() {
+        assert!(Connection::shared_host_allows(&file_clip()));
+        let services = CaptureServices::default();
+        assert!(Connection::capture_may_send(file_clip(), "", &services, 501).is_none());
+        services.set(false, false, true);
+        assert!(Connection::capture_may_send(file_clip(), "", &services, 501).is_some());
+        assert!(Connection::capture_may_send(file_clip(), "", &services, 0).is_none());
+        assert!(Connection::capture_may_send(file_clip(), "", &services, 89).is_none());
+        let told_root: Vec<bool> = services
+            .for_capture(0)
+            .iter()
+            .map(|msg| {
+                let Some(message::Union::Misc(m)) = &msg.union else {
+                    panic!("not a permission switch");
+                };
+                m.permission_info().enabled
+            })
+            .collect();
+        assert_eq!(told_root, vec![false, false, false]);
+        assert_eq!(CaptureLink::size_limit_of(&file_clip()), MAX_CAPTURE_CLIPBOARD_BYTES);
+    }
+
+    fn file_clip_of(fill: impl FnOnce(&mut Cliprdr)) -> Message {
+        let mut clip = Cliprdr::new();
+        fill(&mut clip);
+        let mut msg = Message::new();
+        msg.set_cliprdr(clip);
+        msg
+    }
+
+    #[test]
+    fn nothing_of_a_file_copy_passes_once_files_are_off() {
+        let starts = file_clip_of(|c| c.set_format_list(CliprdrServerFormatList::new()));
+        let reads = file_clip_of(|c| c.set_file_contents_request(CliprdrFileContentsRequest::new()));
+        let services = CaptureServices::default();
+        services.set(false, false, true);
+        assert!(services.allow(&starts, 501) && services.allow(&reads, 501));
+        services.set(false, false, false);
+        assert!(!services.allow(&starts, 501) && !services.allow(&reads, 501));
+    }
+
+    #[test]
+    fn an_accept_right_after_a_viewer_click_is_not_taken() {
+        assert!(Connection::soon_after_a_viewer_click(10_000, 9_900));
+        assert!(Connection::soon_after_a_viewer_click(10_000, 10_000));
+        assert!(Connection::soon_after_a_viewer_click(10_000, 9_501));
+        assert!(!Connection::soon_after_a_viewer_click(10_000, 9_500));
+        assert!(!Connection::soon_after_a_viewer_click(10_000, 0));
+    }
+
+    #[test]
+    fn a_click_lets_in_only_a_session_that_waits_for_one() {
+        assert!(!Connection::click_may_let_in(true, true, ApproveMode::Click, true, true));
+        assert!(!Connection::click_may_let_in(false, false, ApproveMode::Password, true, false));
+        assert!(Connection::click_may_let_in(false, true, ApproveMode::Password, true, false));
+        assert!(Connection::click_may_let_in(false, false, ApproveMode::Both, true, false));
+        assert!(Connection::click_may_let_in(false, false, ApproveMode::Click, true, false));
+        assert!(Connection::click_may_let_in(false, false, ApproveMode::Password, false, false));
+        assert!(Connection::click_may_let_in(false, false, ApproveMode::Password, true, true));
+    }
+
+    #[test]
+    fn someone_must_be_able_to_let_a_viewer_in() {
+        for mode in [ApproveMode::Password, ApproveMode::Click, ApproveMode::Both] {
+            assert!(Connection::nobody_can_let_in(true, mode, true, false));
+            assert!(!Connection::nobody_can_let_in(true, mode, false, true));
+        }
+        assert!(!Connection::nobody_can_let_in(false, ApproveMode::Both, true, false));
+        assert!(!Connection::nobody_can_let_in(false, ApproveMode::Both, false, true));
+        assert!(Connection::nobody_can_let_in(false, ApproveMode::Both, false, false));
+        assert!(Connection::nobody_can_let_in(false, ApproveMode::Password, false, true));
+        assert!(!Connection::nobody_can_let_in(false, ApproveMode::Password, true, false));
+    }
+
+    #[test]
+    fn the_codec_list_comes_from_the_capture_process() {
+        let pi = PeerInfo {
+            encoding: Some(SupportedEncoding {
+                h264: true,
+                h265: true,
+                vp8: true,
+                av1: true,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+        let taken = Connection::capture_encoding_of(&pi).unwrap();
+        assert!(taken.h264 && taken.h265 && taken.vp8);
+        assert!(!taken.av1);
+        assert!(Connection::capture_encoding_of(&PeerInfo::new()).is_none());
     }
 
     #[test]
@@ -9878,12 +11396,12 @@ mod shared_mac_host_tests {
         pi.displays.insert(0, DisplayInfo::default());
         let mut msg = Message::new();
         msg.set_peer_info(pi);
-        let sent = Connection::capture_may_send(msg, r#"{"bound_session":true}"#).unwrap();
+        let sent = Connection::capture_may_send(msg, r#"{"bound_session":true}"#, &CaptureServices::default(), 501).unwrap();
         let Some(message::Union::PeerInfo(sent)) = sent.union else {
             panic!("the display list was not passed on");
         };
         assert!(sent.username.is_empty() && sent.hostname.is_empty());
-        assert_eq!(sent.platform_additions, r#"{"bound_session":true}"#);
+        assert_eq!(sent.platform_additions, r#"{"bound_session":true,"bound_session_tools":["privacy-mode","annotate"]}"#);
         assert_eq!(sent.displays.len(), MAX_CAPTURE_DISPLAYS - 1);
         assert!(sent.displays.iter().all(|d| d.name.len() == MAX_CAPTURE_DISPLAY_NAME && d.scale == 2.0));
     }

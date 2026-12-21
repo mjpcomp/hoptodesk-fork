@@ -332,8 +332,10 @@ pub fn is_installed_daemon(prompt: bool) -> bool {
     let agent_plist_file = agent_plist_path();
 
 	if !prompt {
-        return std::path::Path::new(&agent_plist_file).exists()
-            && (crate::shared_mac::mode_on() || !std::path::Path::new(&daemon_plist_path()).exists());
+        return crate::shared_mac::service_is_complete(
+            std::path::Path::new(&agent_plist_file).exists(),
+            std::path::Path::new(&daemon_plist_path()).exists(),
+        ) && !crate::service_signer::agent_refuses_this_build();
     }
 
     let Some(install_script) = PRIVILEGES_SCRIPTS_DIR.get_file("install.scpt") else {
@@ -966,8 +968,15 @@ pub fn virtual_printer_name() -> String {
     format!("{}-Printer", crate::get_app_name().replace(' ', ""))
 }
 
-fn cups_backend_path() -> String {
+pub fn cups_backend_path() -> String {
     format!("/usr/libexec/cups/backend/{}", crate::get_app_name_lower())
+}
+
+const SENDS_TO_ROOT_OR_CONSOLE_OWNER: &str = r#"if [ -n "$SOCKET_OWNER" ] && [ -n "$CONSOLE_OWNER" ] && [ "$SOCKET_OWNER" != "0" ] && [ "$SOCKET_OWNER" != "$CONSOLE_OWNER" ]; then"#;
+const SENDS_TO_ROOT_ONLY: &str = r#"if [ "$SOCKET_OWNER" != "0" ]; then"#;
+
+fn shared_cups_backend_script() -> String {
+    cups_backend_script().replace(SENDS_TO_ROOT_OR_CONSOLE_OWNER, SENDS_TO_ROOT_ONLY)
 }
 
 fn cups_backend_script() -> String {
@@ -1170,6 +1179,74 @@ pub fn uninstall_virtual_printer() -> ResultType<()> {
     }
 }
 
+pub fn install_virtual_printer_as_root() -> ResultType<()> {
+    let backend = cups_backend_path();
+    let script = shared_cups_backend_script();
+    if is_virtual_printer_installed() && std::fs::read_to_string(&backend).map_or(false, |content| content == script) {
+        return Ok(());
+    }
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o700)
+            .custom_flags(hbb_common::libc::O_NOFOLLOW)
+            .open(&backend)?;
+        std::io::Write::write_all(&mut file, script.as_bytes())?;
+    }
+    std::fs::set_permissions(&backend, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    let ppd = hbb_common::fs::write_private_temp_file(
+        "hoptodesk-cups",
+        "ppd",
+        hbb_common::brand::text(CUPS_PPD_CONTENT).as_bytes(),
+    )?;
+    let status = std::process::Command::new("/usr/sbin/lpadmin")
+        .args(["-p", &virtual_printer_name(), "-v", &crate::get_uri_prefix(), "-E", "-P"])
+        .arg(&ppd)
+        .args(["-o", "printer-is-shared=false"])
+        .status();
+    let _ = std::fs::remove_file(&ppd);
+    if status?.success() {
+        log::info!("The shared host installed the virtual printer");
+        Ok(())
+    } else {
+        bail!("The shared host could not add the virtual printer")
+    }
+}
+
+pub fn remove_shared_printer() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let shared = std::fs::read_to_string(cups_backend_path()).map_or(false, |content| content.contains(SENDS_TO_ROOT_ONLY));
+    if shared {
+        if let Err(e) = uninstall_virtual_printer_as_root() {
+            log::warn!("{}", e);
+        }
+    }
+    let socket = super::print_socket::PRINTER_SOCKET_PATH;
+    let roots = std::fs::symlink_metadata(socket).map_or(false, |meta| meta.file_type().is_socket() && meta.uid() == 0);
+    if roots {
+        let _ = std::fs::remove_file(socket);
+    }
+}
+
+pub fn uninstall_virtual_printer_as_root() -> ResultType<()> {
+    if !is_virtual_printer_installed() {
+        return Ok(());
+    }
+    let status = std::process::Command::new("/usr/sbin/lpadmin")
+        .args(["-x", &virtual_printer_name()])
+        .status()?;
+    let _ = std::fs::remove_file(cups_backend_path());
+    if status.success() {
+        log::info!("The shared host removed the virtual printer");
+        Ok(())
+    } else {
+        bail!("The shared host could not remove the virtual printer")
+    }
+}
+
 fn user_settings_dirs() -> Vec<PathBuf> {
     let app_name = hbb_common::config::APP_NAME.read().unwrap().clone();
     let org = hbb_common::config::ORG.read().unwrap().clone();
@@ -1285,7 +1362,7 @@ pub fn give_settings_back_before_a_host_restart() {
     writeln!(std::io::stdout(), "{}", summary).ok();
 }
 
-fn prelogin_owner_config_dirs() -> Vec<PathBuf> {
+pub fn prelogin_owner_config_dirs() -> Vec<PathBuf> {
     let app_name = hbb_common::config::APP_NAME.read().unwrap().clone();
     let mut found = Vec::new();
     for dir in user_settings_dirs() {
@@ -1299,12 +1376,46 @@ fn prelogin_owner_config_dirs() -> Vec<PathBuf> {
     found.into_iter().map(|(_, dir)| dir).collect()
 }
 
+struct PreloginCandidate {
+    dir: PathBuf,
+    id: String,
+    linked: bool,
+}
+
+fn pick_prelogin_identity(newest_first: Vec<PreloginCandidate>, enrolled: Option<&str>) -> Option<PathBuf> {
+    if let Some(enrolled) = enrolled {
+        return newest_first.into_iter().find(|candidate| candidate.id == enrolled).map(|candidate| candidate.dir);
+    }
+    let mut linked_ids: Vec<&str> = Vec::new();
+    for candidate in newest_first.iter().filter(|candidate| candidate.linked) {
+        if !linked_ids.contains(&candidate.id.as_str()) {
+            linked_ids.push(&candidate.id);
+        }
+    }
+    if linked_ids.len() > 1 {
+        log::warn!(
+            "Several dashboard-linked IDs on this Mac ({}), the login window uses the newest: {}",
+            linked_ids.join(", "),
+            linked_ids[0]
+        );
+    }
+    let first_linked = newest_first.iter().position(|candidate| candidate.linked).unwrap_or(0);
+    newest_first.into_iter().nth(first_linked).map(|candidate| candidate.dir)
+}
+
 pub fn prelogin_identity_dir() -> Option<PathBuf> {
     let enrolled = crate::device_link::pinned().map(|link| link.device_id).filter(|id| !id.is_empty());
-    prelogin_owner_config_dirs().into_iter().find(|dir| match Config::load_from_dir(dir) {
-        Some(config) => enrolled.as_ref().map_or(true, |id| *id == config.id),
-        None => false,
-    })
+    let candidates = prelogin_owner_config_dirs()
+        .into_iter()
+        .filter_map(|dir| {
+            let id = Config::load_from_dir(&dir)?.id.clone();
+            let linked = Config2::load_from_dir(&dir).map_or(false, |config2| {
+                config2.options.get("dashboard_user_id").map_or(false, |account| !account.is_empty())
+            });
+            Some(PreloginCandidate { dir, id, linked })
+        })
+        .collect();
+    pick_prelogin_identity(candidates, enrolled.as_deref())
 }
 
 pub fn mirror_identity_from(dir: &std::path::Path) -> bool {
@@ -1376,6 +1487,50 @@ mod swap_exhaustion_tests {
 }
 
 #[cfg(test)]
+mod prelogin_identity_tests {
+    use super::*;
+
+    fn candidate(name: &str, id: &str, linked: bool) -> PreloginCandidate {
+        PreloginCandidate { dir: PathBuf::from(format!("/Users/{}/Library/Preferences/app", name)), id: id.to_owned(), linked }
+    }
+
+    fn dir(name: &str) -> Option<PathBuf> {
+        Some(PathBuf::from(format!("/Users/{}/Library/Preferences/app", name)))
+    }
+
+    #[test]
+    fn a_linked_user_wins_over_a_newer_unlinked_one() {
+        let found = vec![candidate("example2", "100000002", false), candidate("example", "100000001", true)];
+        assert_eq!(pick_prelogin_identity(found, None), dir("example"));
+    }
+
+    #[test]
+    fn without_a_linked_user_the_newest_wins() {
+        let found = vec![candidate("example2", "100000002", false), candidate("example", "100000001", false)];
+        assert_eq!(pick_prelogin_identity(found, None), dir("example2"));
+        assert_eq!(pick_prelogin_identity(Vec::new(), None), None);
+    }
+
+    #[test]
+    fn among_linked_users_the_newest_wins() {
+        let found = vec![
+            candidate("example3", "100000003", false),
+            candidate("example2", "100000002", true),
+            candidate("example", "100000001", true),
+        ];
+        assert_eq!(pick_prelogin_identity(found, None), dir("example2"));
+    }
+
+    #[test]
+    fn an_enrolled_id_still_decides() {
+        let found = vec![candidate("example2", "100000002", true), candidate("example", "100000001", false)];
+        assert_eq!(pick_prelogin_identity(found, Some("100000001")), dir("example"));
+        let found = vec![candidate("example2", "100000002", true)];
+        assert_eq!(pick_prelogin_identity(found, Some("100000009")), None);
+    }
+}
+
+#[cfg(test)]
 mod give_back_order_tests {
     use super::*;
     use std::path::Path;
@@ -1415,5 +1570,19 @@ mod give_back_order_tests {
         assert!(count.summary().ends_with("settings give-back: checked 3 entries of /Users, given back 1, refused 1"));
         count.stopped_early = true;
         assert!(count.summary().ends_with("refused 1, stopped after 10 seconds because a home folder did not answer"));
+    }
+}
+
+#[cfg(test)]
+mod shared_printer_tests {
+    use super::*;
+
+    #[test]
+    fn the_shared_printer_sends_only_to_a_socket_root_owns() {
+        let shared = shared_cups_backend_script();
+        assert!(shared.contains(SENDS_TO_ROOT_ONLY));
+        assert!(!shared.contains(SENDS_TO_ROOT_OR_CONSOLE_OWNER));
+        assert!(cups_backend_script().contains(SENDS_TO_ROOT_OR_CONSOLE_OWNER));
+        assert_eq!(shared.replace(SENDS_TO_ROOT_ONLY, SENDS_TO_ROOT_OR_CONSOLE_OWNER), cups_backend_script());
     }
 }

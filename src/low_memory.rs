@@ -14,7 +14,7 @@ const FILE_APPEND_DATA: u32 = 0x0004;
 const FILE_SHARE_READ: u32 = 0x0001;
 const OPEN_ALWAYS: u32 = 4;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
-const INVALID_HANDLE_VALUE: isize = -1;
+const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
 
 #[repr(C)]
 #[derive(Default)]
@@ -42,15 +42,15 @@ extern "system" {
         disposition: u32,
         flags: u32,
         template: *mut c_void,
-    ) -> isize;
+    ) -> *mut c_void;
     fn WriteFile(
-        file: isize,
+        file: *mut c_void,
         buffer: *const u8,
         len: u32,
         written: *mut u32,
         overlapped: *mut c_void,
     ) -> i32;
-    fn CloseHandle(handle: isize) -> i32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
 }
 
 static NOTE_PATH: OnceLock<Vec<u16>> = OnceLock::new();

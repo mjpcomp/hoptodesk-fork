@@ -31,6 +31,7 @@ const LINK_POLL_INTERVAL_SECS: u64 = 30;
 static DASHBOARD_RUNNING: AtomicBool = AtomicBool::new(false);
 static DASHBOARD_START_REQUESTS: AtomicU64 = AtomicU64::new(0);
 static LAST_LINK_ATTEMPT: Mutex<Option<(std::time::Instant, String)>> = Mutex::new(None);
+static LAST_LINK_REFUSAL: Mutex<Option<(String, String)>> = Mutex::new(None);
 static IN_SESSION: AtomicBool = AtomicBool::new(false);
 static REGISTER_ACKED: AtomicBool = AtomicBool::new(false);
 static REGISTER_WITH_NEW_KEY: AtomicBool = AtomicBool::new(false);
@@ -254,7 +255,7 @@ pub async fn validate_invite(invite_code: &str) -> ResultType<(String, String, S
     );
     let resp: serde_json::Value = client.get(&url).send().await?.json().await?;
     if resp["success"].as_bool() != Some(true) {
-        hbb_common::bail!("validateInvite failed: {}", resp);
+        hbb_common::bail!("{}: {}", INVITE_ERROR_PREFIX, invite_refusal(&resp));
     }
     apply_region_from_response(&resp);
     let invite = &resp["invite"];
@@ -326,9 +327,18 @@ fn follows_service() -> bool {
     false
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn tools_need_the_administrators_link() -> bool {
+    #[cfg(target_os = "macos")]
+    if crate::shared_mac::is_host() {
+        return true;
+    }
+    crate::server::acts_as_root_without_user()
+}
+
 fn key_scheme() -> u8 {
     #[cfg(target_os = "macos")]
-    if crate::platform::is_root() {
+    if crate::platform::is_root() && !crate::shared_mac::is_host() {
         return 1;
     }
     if cfg!(target_os = "freebsd") {
@@ -665,8 +675,25 @@ pub fn unlink() {
     for key in ["dashboard_device_id", "dashboard_account_name"] {
         Config::set_option(key.to_owned(), String::new());
     }
-    *LAST_LINK_ATTEMPT.lock().unwrap() = None;
+    allow_link_attempt_now();
     LINK_CHANGED.notify_one();
+}
+
+pub fn allow_link_attempt_now() {
+    *LAST_LINK_ATTEMPT.lock().unwrap() = None;
+    *LAST_LINK_REFUSAL.lock().unwrap() = None;
+}
+
+#[derive(Debug, Clone, Default, hbb_common::serde_derive::Serialize, hbb_common::serde_derive::Deserialize)]
+pub struct LinkState {
+    pub linked: bool,
+    pub code_digest: String,
+    pub refusal: String,
+}
+
+pub fn link_state() -> LinkState {
+    let (code_digest, refusal) = LAST_LINK_REFUSAL.lock().unwrap().clone().unwrap_or_default();
+    LinkState { linked: is_linked(), code_digest, refusal }
 }
 
 #[cfg(target_os = "android")]
@@ -707,7 +734,7 @@ fn apply_session_notes(enabled: bool) {
     }
 }
 
-const POLICY_OPTIONS: [(&str, &str); 9] = [
+const POLICY_OPTIONS: [(&str, &str); 10] = [
     ("file_transfer", "enable-file-transfer"),
     ("clipboard", "enable-clipboard"),
     ("keyboard", "enable-keyboard"),
@@ -717,6 +744,7 @@ const POLICY_OPTIONS: [(&str, &str); 9] = [
     ("tunnel", "enable-tunnel"),
     ("kvm", "enable-kvm"),
     ("sensor_reads", OPTION_SENSOR_READS),
+    ("usb_devices", "enable-usb-devices"),
 ];
 
 pub fn policy_option_key(enable_prefix_option: &str) -> String {
@@ -729,6 +757,14 @@ pub const POLICY_REQUIRE_APPROVAL: &str = "policy-require-approval";
 pub const POLICY_APPROVAL_COUNTDOWN: &str = "policy-approval-countdown";
 const MAX_APPROVAL_COUNTDOWN_SECS: u64 = 300;
 pub const POLICY_DIRECT_CONNECTIONS: &str = "policy-direct-connections";
+pub const POLICY_REMOTE_PRINTING_ON: &str = "policy-remote-printing-on";
+const OPTION_REMOTE_PRINTING: &str = "enable-remote-printing";
+fn policy_can_force_printing() -> bool {
+    #[cfg(target_os = "macos")]
+    return crate::shared_mac::is_host();
+    #[cfg(not(target_os = "macos"))]
+    cfg!(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))
+}
 const OPTION_DIRECT_CONNECTIONS: &str = "allow-direct-connections";
 pub const POLICY_SKIP_FILE_TRANSFER_APPROVAL: &str = "policy-skip-file-transfer-approval";
 pub const POLICY_SKIP_TERMINAL_APPROVAL: &str = "policy-skip-terminal-approval";
@@ -830,6 +866,10 @@ pub fn is_option_forced(key: &str) -> bool {
         "recording-retention-days" => !Config::get_option(POLICY_RECORDING_RETENTION).is_empty(),
         "approve-mode" => Config::get_option(POLICY_REQUIRE_APPROVAL) == "Y",
         OPTION_DIRECT_CONNECTIONS => Config::get_option(POLICY_DIRECT_CONNECTIONS) == "Y",
+        OPTION_REMOTE_PRINTING => {
+            Config::get_option(POLICY_REMOTE_PRINTING_ON) == "Y"
+                || Config::get_option(&policy_option_key(key)) == "N"
+        }
         OPTION_LOCK_AFTER_SESSION => Config::get_option(POLICY_LOCK_AFTER_SESSION) == "Y",
         "allow-auto-disconnect" | "auto-disconnect-timeout" => {
             !Config::get_option(POLICY_SESSION_TIMEOUT).is_empty()
@@ -899,6 +939,14 @@ fn apply_device_policy(data: &serde_json::Value) {
         POLICY_DIRECT_CONNECTIONS,
         data["direct_connections"].as_bool() == Some(true),
         OPTION_DIRECT_CONNECTIONS,
+        "Y",
+    );
+    apply_forced_option(
+        POLICY_REMOTE_PRINTING_ON,
+        policy_can_force_printing()
+            && data["remote_printing_on"].as_bool() == Some(true)
+            && data["remote_printing"].as_bool() != Some(false),
+        OPTION_REMOTE_PRINTING,
         "Y",
     );
     for (field, option) in [
@@ -1186,6 +1234,8 @@ pub fn desk_link_ended(peer: String, seconds: u64) {
 }
 
 pub const DEVICE_LIMIT_ERROR_PREFIX: &str = "device_limit";
+const REGISTER_ERROR_PREFIX: &str = "registerDevice failed";
+const INVITE_ERROR_PREFIX: &str = "validateInvite failed";
 pub fn upgrade_url() -> String {
     format!("{}/pro?offer=trial-app", web_base_url())
 }
@@ -1194,21 +1244,20 @@ pub fn is_device_limit_error(e: &hbb_common::anyhow::Error) -> bool {
     e.to_string().starts_with(DEVICE_LIMIT_ERROR_PREFIX)
 }
 
-pub fn take_link_error() -> String {
-    let msg = Config::get_option("dashboard_link_error");
-    if !msg.is_empty() {
-        Config::set_option("dashboard_link_error".to_owned(), String::new());
+pub fn link_error_text(e: &hbb_common::anyhow::Error) -> String {
+    if e.downcast_ref::<reqwest::Error>().is_some() {
+        return "Could not reach the dashboard. Try again later.".to_owned();
     }
-    msg
+    let message = e.to_string();
+    let reason = [DEVICE_LIMIT_ERROR_PREFIX, REGISTER_ERROR_PREFIX, INVITE_ERROR_PREFIX]
+        .iter()
+        .find_map(|prefix| message.strip_prefix(prefix)?.strip_prefix(": "))
+        .unwrap_or(&message);
+    if reason.is_empty() { "Connection failed".to_owned() } else { reason.to_owned() }
 }
 
-fn set_link_error(e: &hbb_common::anyhow::Error) {
-    let msg = e.to_string();
-    let display = msg
-        .strip_prefix(&format!("{}: ", DEVICE_LIMIT_ERROR_PREFIX))
-        .unwrap_or(&msg)
-        .to_string();
-    Config::set_option("dashboard_link_error".to_owned(), display);
+fn invite_refusal(resp: &serde_json::Value) -> &str {
+    resp["message"].as_str().or_else(|| resp["error"].as_str()).unwrap_or("")
 }
 
 fn fetch_invite(invite_code: &str, timeout_secs: u64) -> ResultType<serde_json::Value> {
@@ -1221,12 +1270,7 @@ fn fetch_invite(invite_code: &str, timeout_secs: u64) -> ResultType<serde_json::
     );
     let resp: serde_json::Value = client.get(&url).send()?.json()?;
     if resp["success"].as_bool() != Some(true) {
-        let reason = resp["message"]
-            .as_str()
-            .or_else(|| resp["error"].as_str())
-            .unwrap_or("")
-            .to_string();
-        hbb_common::bail!("{}", reason);
+        hbb_common::bail!("{}: {}", INVITE_ERROR_PREFIX, invite_refusal(&resp));
     }
     Ok(resp)
 }
@@ -1277,11 +1321,11 @@ pub async fn register_device(
     let resp: serde_json::Value = client.post(&url).form(&params).send().await?.json().await?;
     apply_region_from_response(&resp);
     if resp["success"].as_bool() != Some(true) {
-        let reason = resp["error"].as_str().unwrap_or("registerDevice failed").to_string();
+        let reason = resp["error"].as_str().unwrap_or("");
         if resp["code"].as_str() == Some("device_limit") {
             hbb_common::bail!("{}: {}", DEVICE_LIMIT_ERROR_PREFIX, reason);
         }
-        hbb_common::bail!("registerDevice failed: {}", reason);
+        hbb_common::bail!("{}: {}", REGISTER_ERROR_PREFIX, reason);
     }
     store_device_key(&resp["device_key"]);
     let dashboard_user_id = resp["dashboard_user_id"]
@@ -1432,6 +1476,17 @@ fn is_managed_api_json(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
+fn runs_without_service() -> bool {
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    return !crate::platform::is_installed();
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    return false;
+}
+
+fn managed_network_present() -> bool {
+    is_managed_api_json(&shared_api_json_path()) || is_managed_api_json(&Config::path("api.json"))
+}
+
 fn remove_legacy_managed_api_json() {
     let legacy = Config::path("api.json");
     if legacy == shared_api_json_path() || !is_managed_api_json(&legacy) {
@@ -1533,7 +1588,7 @@ pub fn seed_builtin_network(network: &serde_json::Value) {
     let seeded = std::fs::read_to_string(&marker)
         .map(|s| s.trim() == digest)
         .unwrap_or(false);
-    if seeded {
+    if seeded && (is_linked() || !runs_without_service() || managed_network_present()) {
         return;
     }
     if let Err(e) = write_managed_api_json(api_json) {
@@ -1707,10 +1762,14 @@ fn enrollment_artifact_digest() -> String {
             token
         }
     };
-    if artifact.is_empty() {
+    invite_code_digest(&artifact)
+}
+
+pub fn invite_code_digest(code: &str) -> String {
+    if code.is_empty() {
         return String::new();
     }
-    let digest: [u8; 32] = Sha256::digest(artifact.as_bytes()).into();
+    let digest: [u8; 32] = Sha256::digest(code.as_bytes()).into();
     digest[..8].iter().map(|b| format!("{:02x}", b)).collect()
 }
 
@@ -1967,6 +2026,11 @@ fn apply_pending_proxy() {
 }
 
 pub fn start() {
+    #[cfg(target_os = "macos")]
+    if crate::shared_mac::mode_on() && !crate::shared_mac::is_host() {
+        log::info!("Shared Mac mode: only the root service links this Mac to the dashboard");
+        return;
+    }
     DASHBOARD_START_REQUESTS.fetch_add(1, Ordering::SeqCst);
     if DASHBOARD_RUNNING.swap(true, Ordering::SeqCst) {
         log::info!("Dashboard connection already running");
@@ -2091,6 +2155,7 @@ async fn run_dashboard() {
             }
             match link_device().await {
                 Ok(()) => {
+                    *LAST_LINK_REFUSAL.lock().unwrap() = None;
                     Config::set_option("dashboard_link_error".to_owned(), String::new());
                     Config::set_option("invite_code".to_owned(), String::new());
                     Config::set_option("last_enrolled_invite_code".to_owned(), invite_code);
@@ -2104,7 +2169,7 @@ async fn run_dashboard() {
                 }
                 Err(e) => {
                     log::error!("Failed to link device: {}", e);
-                    set_link_error(&e);
+                    *LAST_LINK_REFUSAL.lock().unwrap() = Some((invite_code_digest(&invite_code), link_error_text(&e)));
                     if is_device_limit_error(&e) || is_linked() {
                         break;
                     }
@@ -2562,6 +2627,13 @@ fn apply_dashboard_password(data: &serde_json::Value) -> serde_json::Value {
     }
     if !hbb_common::password_security::permanent_enabled() {
         return serde_json::json!({ "change_id": change_id, "ok": false, "error": "one_time_only" });
+    }
+    #[cfg(target_os = "macos")]
+    if crate::shared_mac::is_host() {
+        if let Err(e) = crate::device_link::keep_password(password) {
+            log::error!("Dashboard: the administrator password was not stored: {}", e);
+            return serde_json::json!({ "change_id": change_id, "ok": false, "error": "not_kept" });
+        }
     }
     Config::set_permanent_password(password);
     let ok = Config::get_permanent_password() == password;
@@ -3384,9 +3456,13 @@ where
     let (outside_content, outside_entries) = take_outside_eu_sessions();
     if !outside_content.is_empty() && REGISTER_ACKED.load(Ordering::Relaxed) {
         for entry in outside_entries {
-            let mut payload = entry;
+            let mut payload: serde_json::Value = entry;
+            let event = match payload.as_object_mut().and_then(|o| o.remove("event")) {
+                Some(e) if e == USB_AUDIT_EVENT => USB_AUDIT_EVENT,
+                _ => "session:outside_eu",
+            };
             payload["device_id"] = serde_json::json!(device_id);
-            send_socketio_event(sender, "session:outside_eu", &payload).await?;
+            send_socketio_event(sender, event, &payload).await?;
         }
         clear_outside_eu_sessions(&outside_content);
     }
@@ -3700,7 +3776,7 @@ fn handle_incoming_message(
                                 return Ok(None);
                             }
                             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                            if crate::server::acts_as_root_without_user() {
+                            if tools_need_the_administrators_link() {
                                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                                 let refusal = crate::device_link::login_screen_tools_refusal();
                                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -3849,10 +3925,29 @@ pub fn submit_ticket(
     description: &str,
     priority: &str,
 ) -> ResultType<(i64, i64)> {
+    #[cfg(target_os = "macos")]
+    if crate::shared_tickets::window_asks_root() {
+        let sent = crate::shared_tickets::ask_root(crate::shared_tickets::Ask::Submit {
+            email: email.to_owned(),
+            subject: subject.to_owned(),
+            description: description.to_owned(),
+            priority: priority.to_owned(),
+        })?;
+        return Ok((sent["ticket_id"].as_i64().unwrap_or(0), sent["ticket_number"].as_i64().unwrap_or(0)));
+    }
+    submit_ticket_as(&crate::username(), email, subject, description, priority)
+}
+
+pub fn submit_ticket_as(
+    user_name: &str,
+    email: &str,
+    subject: &str,
+    description: &str,
+    priority: &str,
+) -> ResultType<(i64, i64)> {
     let device_id = Config::get_id();
     let dashboard_user_id = get_dashboard_user_id();
     let device_name = crate::common::display_hostname();
-    let user_name = crate::username();
 
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
@@ -3864,7 +3959,7 @@ pub fn submit_ticket(
             ("device_id", device_id.as_str()),
             ("dashboard_user_id", dashboard_user_id.as_str()),
             ("device_name", device_name.as_str()),
-            ("user_name", user_name.as_str()),
+            ("user_name", user_name),
             ("user_email", email),
             ("subject", subject),
             ("description", description),
@@ -3882,6 +3977,19 @@ pub fn submit_ticket(
     let ticket_id = resp["ticket_id"].as_i64().unwrap_or(0);
     let ticket_number = resp["ticket_number"].as_i64().unwrap_or(ticket_id);
     Ok((ticket_id, ticket_number))
+}
+
+pub fn ticket_destination() -> (bool, serde_json::Value) {
+    #[cfg(target_os = "macos")]
+    if crate::shared_tickets::window_asks_root() {
+        return match crate::shared_tickets::ask_root(crate::shared_tickets::Ask::Destination) {
+            Ok(answer) => (answer["linked"].as_bool().unwrap_or(false), answer["contact"].clone()),
+            Err(_) => (false, serde_json::json!({})),
+        };
+    }
+    let linked = !get_dashboard_user_id().is_empty();
+    let contact = if linked { fetch_support_contact().unwrap_or(serde_json::json!({})) } else { serde_json::json!({}) };
+    (linked, contact)
 }
 
 pub fn fetch_support_contact() -> ResultType<serde_json::Value> {
@@ -3912,6 +4020,10 @@ pub fn fetch_support_contact() -> ResultType<serde_json::Value> {
 }
 
 pub fn get_my_tickets() -> ResultType<serde_json::Value> {
+    #[cfg(target_os = "macos")]
+    if crate::shared_tickets::window_asks_root() {
+        return crate::shared_tickets::ask_root(crate::shared_tickets::Ask::List);
+    }
     let device_id = Config::get_id();
     let dashboard_user_id = get_dashboard_user_id();
 
@@ -3938,6 +4050,10 @@ pub fn get_my_tickets() -> ResultType<serde_json::Value> {
 }
 
 pub fn get_conversation(ticket_id: i64) -> ResultType<serde_json::Value> {
+    #[cfg(target_os = "macos")]
+    if crate::shared_tickets::window_asks_root() {
+        return crate::shared_tickets::ask_root(crate::shared_tickets::Ask::Conversation { ticket_id });
+    }
     let device_id = Config::get_id();
 
     let client = reqwest::blocking::Client::builder()
@@ -3963,6 +4079,10 @@ pub fn get_conversation(ticket_id: i64) -> ResultType<serde_json::Value> {
 }
 
 pub fn get_attachments(ticket_id: i64) -> ResultType<serde_json::Value> {
+    #[cfg(target_os = "macos")]
+    if crate::shared_tickets::window_asks_root() {
+        return crate::shared_tickets::ask_root(crate::shared_tickets::Ask::Attachments { ticket_id });
+    }
     let device_id = Config::get_id();
 
     let client = reqwest::blocking::Client::builder()
@@ -3988,6 +4108,11 @@ pub fn get_attachments(ticket_id: i64) -> ResultType<serde_json::Value> {
 }
 
 pub fn add_reply(ticket_id: i64, message: &str) -> ResultType<bool> {
+    #[cfg(target_os = "macos")]
+    if crate::shared_tickets::window_asks_root() {
+        let reopened = crate::shared_tickets::ask_root(crate::shared_tickets::Ask::Reply { ticket_id, message: message.to_owned() })?;
+        return Ok(reopened.as_bool().unwrap_or(false));
+    }
     let device_id = Config::get_id();
 
     let client = reqwest::blocking::Client::builder()
@@ -4014,11 +4139,12 @@ pub fn add_reply(ticket_id: i64, message: &str) -> ResultType<bool> {
 }
 
 pub fn upload_attachment(ticket_id: i64, file_path: &str) -> ResultType<()> {
-    let device_id = Config::get_id();
-    let dashboard_user_id = get_dashboard_user_id();
     let file_path = percent_decode_path(file_path);
-    log::info!("upload_attachment: ticket_id={}, file_path={}, device_id={}, dashboard_user_id={}",
-        ticket_id, file_path, device_id, if dashboard_user_id.is_empty() { "(empty)" } else { &dashboard_user_id });
+    #[cfg(target_os = "macos")]
+    if crate::shared_tickets::window_asks_root() {
+        return crate::shared_tickets::upload_from_window(ticket_id, &file_path);
+    }
+    log::info!("upload_attachment: ticket_id={}, file_path={}", ticket_id, file_path);
     let path = std::path::Path::new(&file_path);
     let file_name = path
         .file_name()
@@ -4032,7 +4158,13 @@ pub fn upload_attachment(ticket_id: i64, file_path: &str) -> ResultType<()> {
         }
     };
     log::info!("Read {} bytes from {}", file_content.len(), file_name);
+    upload_attachment_bytes(ticket_id, &file_name, file_content)
+}
 
+pub fn upload_attachment_bytes(ticket_id: i64, file_name: &str, file_content: Vec<u8>) -> ResultType<()> {
+    let device_id = Config::get_id();
+    let dashboard_user_id = get_dashboard_user_id();
+    let file_name = file_name.to_owned();
     let encrypted = if !dashboard_user_id.is_empty() {
         encrypt_attachment(&file_content, &dashboard_user_id)
     } else {
@@ -4074,6 +4206,10 @@ pub fn upload_attachment(ticket_id: i64, file_path: &str) -> ResultType<()> {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn upload_support_logs(zip: Vec<u8>) -> ResultType<String> {
+    #[cfg(target_os = "macos")]
+    if crate::shared_tickets::window_asks_root() {
+        return crate::shared_tickets::logs_from_window(zip);
+    }
     let platform = if cfg!(windows) {
         "windows"
     } else if cfg!(target_os = "macos") {
@@ -4167,22 +4303,49 @@ pub fn queue_outside_eu_session(peer_id: &str, session_type: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let line = serde_json::json!({
-        "peer_id": peer_id,
-        "session_type": session_type,
-        "user": crate::common::username(),
-        "at": at_ms,
-    })
-    .to_string();
+    queue_audit_line(
+        serde_json::json!({
+            "peer_id": peer_id,
+            "session_type": session_type,
+            "user": crate::common::username(),
+            "at": at_ms,
+        }),
+        "Session outside the EU only network",
+    );
+}
+
+pub fn queue_usb_attached(peer_id: &str, peer_name: &str, device: &str) {
+    if get_dashboard_user_id().is_empty() {
+        return;
+    }
+    let at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    queue_audit_line(
+        serde_json::json!({
+            "event": USB_AUDIT_EVENT,
+            "peer_id": peer_id,
+            "user": peer_name,
+            "device": device,
+            "at": at_ms,
+        }),
+        "USB device attached",
+    );
+}
+
+const USB_AUDIT_EVENT: &str = "session:usb_device";
+
+fn queue_audit_line(entry: serde_json::Value, what: &str) {
     use std::io::Write;
     match std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(outside_eu_outbox_path())
-        .and_then(|mut f| writeln!(f, "{}", line))
+        .and_then(|mut f| writeln!(f, "{}", entry))
     {
-        Ok(()) => log::info!("Session outside the EU only network queued for the audit log"),
-        Err(e) => log::warn!("Session outside the EU only network not queued: {}", e),
+        Ok(()) => log::info!("{} queued for the audit log", what),
+        Err(e) => log::warn!("{} not queued for the audit log: {}", what, e),
     }
 }
 
@@ -4202,11 +4365,17 @@ fn clear_outside_eu_sessions(sent_content: &str) {
     if sent_content.is_empty() {
         return;
     }
-    if std::fs::read_to_string(outside_eu_outbox_path())
-        .map(|c| c == sent_content)
-        .unwrap_or(false)
-    {
-        std::fs::remove_file(outside_eu_outbox_path()).ok();
+    let Ok(now) = std::fs::read_to_string(outside_eu_outbox_path()) else {
+        return;
+    };
+    match now.strip_prefix(sent_content) {
+        Some("") => {
+            std::fs::remove_file(outside_eu_outbox_path()).ok();
+        }
+        Some(rest) => {
+            std::fs::write(outside_eu_outbox_path(), rest).ok();
+        }
+        None => {}
     }
 }
 
@@ -4584,6 +4753,16 @@ mod tests {
         let url = upgrade_url();
         assert!(url.ends_with("/pro?offer=trial-app"), "{url}");
         assert!(!url.contains('&'), "{url}");
+    }
+
+    #[test]
+    fn a_link_error_reads_as_the_dashboard_wrote_it() {
+        let shown = |message: &str| link_error_text(&hbb_common::anyhow::anyhow!("{}", message));
+        assert_eq!(shown("registerDevice failed: Use: Link again"), "Use: Link again");
+        assert_eq!(shown("validateInvite failed: This invite has expired"), "This invite has expired");
+        assert_eq!(shown("device_limit: The plan is full"), "The plan is full");
+        assert_eq!(shown("validateInvite failed: "), "Connection failed");
+        assert_eq!(shown("Device ID not available after waiting"), "Device ID not available after waiting");
     }
 
     #[test]

@@ -1064,6 +1064,7 @@ pub fn session_add(
     }
 
     LocalConfig::set_remote_id(&id);
+    crate::session_network::start_session(id);
 
     let mut preset_password = password.clone();
     let shared_password = if is_shared_password {

@@ -74,6 +74,8 @@ mod direct_probe;
 mod lanes;
 mod direct_rate;
 mod tunnel_mux;
+#[cfg(any(windows, target_os = "linux"))]
+mod usb_share;
 mod port_map;
 mod ui_cm_interface;
 mod ui_interface;
@@ -82,9 +84,13 @@ mod view_style;
 pub mod drop_history;
 pub mod session_history;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod log_scrub;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod support_logs;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod avatar_link;
+#[cfg(not(any(target_os = "android", target_os = "ios", feature = "flutter")))]
+pub mod invite_link;
 #[cfg(not(target_os = "ios"))]
 pub mod settings_file;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -116,6 +122,14 @@ pub mod mac_update;
 
 #[cfg(target_os = "macos")]
 pub mod shared_mac;
+#[cfg(target_os = "macos")]
+pub mod shared_tickets;
+
+#[cfg(target_os = "macos")]
+pub mod service_signer;
+
+#[cfg(target_os = "macos")]
+pub mod login_window_watch;
 
 #[cfg(windows)]
 pub mod ocr_winrt;

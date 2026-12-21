@@ -28,6 +28,7 @@ const ALLOWED: &[(&str, Kind)] = &[
     ("enable-remote-restart", Kind::Switch),
     ("enable-tunnel", Kind::Switch),
     ("enable-terminal", Kind::Switch),
+    ("enable-usb-devices", Kind::Switch),
     ("enable-audio", Kind::Switch),
     ("direct-server", Kind::Switch),
     ("relay-443-only", Kind::Switch),

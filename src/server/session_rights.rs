@@ -17,6 +17,7 @@ pub struct SessionRights {
     pub recording: bool,
     pub switch_sides: bool,
     pub kvm: bool,
+    pub usb: bool,
     pub ask_first: bool,
     pub connect_when_nobody: bool,
 }
@@ -43,6 +44,7 @@ impl SessionRights {
             recording: on("recording"),
             switch_sides: on("switch_sides"),
             kvm: on("kvm"),
+            usb: on("usb"),
             ask_first,
             connect_when_nobody: ask_first && value["when_no_user"].as_str() == Some("connect"),
         })
@@ -75,6 +77,7 @@ impl SessionRights {
             recording: false,
             switch_sides: false,
             kvm: false,
+            usb: false,
             ask_first: true,
             connect_when_nobody: false,
         }
@@ -95,6 +98,7 @@ impl SessionRights {
             recording: self.recording && other.recording,
             switch_sides: self.switch_sides && other.switch_sides,
             kvm: self.kvm && other.kvm,
+            usb: self.usb && other.usb,
             ask_first: self.ask_first || other.ask_first,
             connect_when_nobody: self.connect_when_nobody && other.connect_when_nobody,
         }
@@ -122,6 +126,7 @@ impl SessionRights {
             "printing" => self.printing,
             "switch_sides" => self.switch_sides,
             "kvm" => self.kvm,
+            "usb" => self.usb,
             _ => true,
         }
     }
@@ -129,7 +134,7 @@ impl SessionRights {
     pub fn taken_away(&self) -> Vec<String> {
         [
             "keyboard", "clipboard", "audio", "file", "restart", "recording", "block_input", "camera",
-            "terminal", "tunnel", "printing", "switch_sides", "kvm",
+            "terminal", "tunnel", "printing", "switch_sides", "kvm", "usb",
         ]
         .iter()
         .filter(|name| !self.allows_permission(name))
@@ -151,7 +156,7 @@ mod tests {
         json!({ "rights": {
             "keyboard": true, "clipboard": true, "file_transfer": true, "terminal": true, "commands": true,
             "audio": true, "printing": true, "tunnel": true, "camera": true, "restart": true,
-            "block_input": true, "recording": true, "switch_sides": true, "kvm": true, "sensor_reads": true,
+            "block_input": true, "recording": true, "switch_sides": true, "kvm": true, "usb": true, "sensor_reads": true,
         }, "ask_first": false, "when_no_user": "refuse" })
     }
 

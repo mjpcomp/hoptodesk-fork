@@ -12,7 +12,6 @@ use std::{
 use anyhow::Result;
 use bytes::Bytes;
 use rand::Rng;
-use regex::Regex;
 use serde as de;
 use serde_derive::{Deserialize, Serialize};
 use serde_json;
@@ -46,6 +45,7 @@ pub const CONFIG_OPTION_ALLOW_LINUX_HEADLESS: &str = "allow-linux-headless";
 #[cfg(target_os = "macos")]
 lazy_static::lazy_static! {
     pub static ref ORG: Arc<RwLock<String>> = Arc::new(RwLock::new("com.hoptodesk".to_owned()));
+    static ref SETTINGS_DIR: RwLock<Option<PathBuf>> = Default::default();
 }
 
 type Size = (i32, i32, i32, i32);
@@ -881,6 +881,38 @@ impl Config {
         store_path(path, config).is_ok()
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn use_settings_dir(dir: PathBuf) {
+        *SETTINGS_DIR.write().unwrap() = Some(dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn file_in_dir(dir: &Path) -> PathBuf {
+        dir.join(format!("{}.toml", *APP_NAME.read().unwrap()))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn write_new_identity(dir: &Path, id: &str) -> crate::ResultType<()> {
+        let mut config = Config::default();
+        config.enc_id = encrypt_str_or_original(id, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
+        config.salt = Config::get_auto_password(6);
+        #[cfg(not(feature = "fips"))]
+        {
+            let (pk, sk) = sign::gen_keypair();
+            config.key_pair = (sk.0.to_vec(), pk.0.into());
+        }
+        let file = Self::file_in_dir(dir);
+        let second_file = dir.join(format!("{}2.toml", *APP_NAME.read().unwrap()));
+        for old in [&file, &second_file] {
+            match fs::remove_file(old) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+                _ => {}
+            }
+        }
+        store_path(second_file, Config2::default())?;
+        store_path(file, config)
+    }
+
     fn store(&self) {
         let mut config = self.clone();
         if Self::get_option("unattended-access") == "true" {
@@ -933,6 +965,10 @@ impl Config {
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
+            #[cfg(target_os = "macos")]
+            if let Some(dir) = SETTINGS_DIR.read().unwrap().as_ref() {
+                return dir.join(p);
+            }
             #[cfg(not(target_os = "macos"))]
             let org = "".to_owned();
             #[cfg(target_os = "macos")]
@@ -1799,21 +1835,12 @@ impl PeerConfig {
     }
 
     fn path(id: &str) -> PathBuf {
-        //If the id contains invalid chars, encode it
-        let forbidden_paths = Regex::new(r".*[<>:/\\|\?\*].*");
-        let path: PathBuf;
-        if let Ok(forbidden_paths) = forbidden_paths {
-            let id_encoded = if forbidden_paths.is_match(id) {
-                "base64_".to_string() + base64::encode(id, base64::Variant::Original).as_str()
-            } else {
-                id.to_string()
-            };
-            path = [PEERS, id_encoded.as_str()].iter().collect();
+        let id_encoded = if id.contains(['<', '>', ':', '/', '\\', '|', '?', '*']) {
+            "base64_".to_string() + base64::encode(id, base64::Variant::Original).as_str()
         } else {
-            log::warn!("Regex create failed: {:?}", forbidden_paths.err());
-            // fallback for failing to create this regex.
-            path = [PEERS, id.replace(":", "_").as_str()].iter().collect();
-        }
+            id.to_string()
+        };
+        let path: PathBuf = [PEERS, id_encoded.as_str()].iter().collect();
         Config::with_extension(Config::path(path))
     }
 
@@ -2857,6 +2884,7 @@ pub fn is_disable_installation() -> bool {
 // flutter: flutter/lib/common.dart -> option2bool()
 pub fn option2bool(option: &str, value: &str) -> bool {
     if option == "enable-terminal"
+        || option == "enable-usb-devices"
         || option == "enable-drm-capture"
         || option == "enable-drm-display-wake"
     {
@@ -3164,6 +3192,19 @@ pub fn common_store<T: serde::Serialize>(config: &T, suffix: &str) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn peer_ids_with_path_characters_are_encoded() {
+        for id in ["100000001", "user@example", "DESKTOP-EXAMPLE"] {
+            assert!(PeerConfig::path(id).ends_with(format!("{id}.toml")), "{}", id);
+        }
+        for id in ["host:21116", "a/b", "a\\b", "a<b", "a>b", "a|b", "a?b", "a*b"] {
+            assert!(PeerConfig::path(id)
+                .file_name()
+                .map_or(false, |f| f.to_string_lossy().starts_with("base64_")), "{}", id);
+        }
+    }
+
     use super::*;
 
     fn scratch_dir(name: &str) -> PathBuf {
@@ -3503,6 +3544,25 @@ mod tests {
         assert!(!Config::text_holds_identity(""));
         assert!(!Config::text_holds_identity("[registry]\ntoken = 'example'\n"));
         assert!(!Config::text_holds_identity("id = '100000001'\nkey_pair = [[1, 2], [3, 4]\n"));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_new_identity_keeps_the_id_and_takes_nothing_else_over() {
+        let dir = scratch_dir("new-identity");
+        Config::write_new_identity(&dir, "100000001").unwrap();
+        let first = Config::load_from_dir(&dir).unwrap();
+        assert_eq!(first.id, "100000001");
+        assert!(first.permanent_password.is_empty() && first.guest_password.is_empty());
+        assert_eq!(Config2::load_from_dir(&dir).unwrap(), Config2::default());
+
+        Config::write_new_identity(&dir, "100000001").unwrap();
+        let second = Config::load_from_dir(&dir).unwrap();
+        assert_eq!(second.id, "100000001");
+        assert_ne!(first.key_pair, second.key_pair);
+        assert_ne!(first.salt, second.salt);
+        assert!(!fs::read_to_string(Config::file_in_dir(&dir)).unwrap().contains("100000001"));
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

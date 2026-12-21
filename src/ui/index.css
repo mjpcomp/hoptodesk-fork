@@ -727,6 +727,31 @@ menu#remote-context li.check-option.selected span {
     vertical-align: middle;
 }
 
+.sessions-area.list-fills {
+    min-height: 280px;
+}
+
+.sessions-area.list-fills > center {
+    display: none;
+}
+
+div.sessions-panel {
+    size: *;
+}
+
+div.sessions-panel.list-fills {
+    min-height: 0;
+}
+
+div.sessions-panel.list-fills div.recent-sessions-content {
+    height: *;
+}
+
+div.sessions-panel.list-fills div.recent-sessions-content,
+div.sessions-panel.list-fills div.dashboard-groups {
+    padding-right: 12px;
+}
+
 .title {
     font-size: 0.8em;
     font-family: 'opensans-semb';
@@ -1916,7 +1941,8 @@ li:disabled, li:disabled:hover {
 
 .setting-row {
     flow: horizontal;
-    padding: 8px 16px;
+    min-height: 36px;
+    padding: 6px 16px;
     vertical-align: middle;
     cursor: pointer;
     border-radius: 6px;
@@ -1939,6 +1965,7 @@ li:disabled, li:disabled:hover {
 
 .setting-arrow {
     font-size: 1.4em;
+    line-height: 1;
     color: #94A3B8;
 }
 

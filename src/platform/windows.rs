@@ -1954,6 +1954,7 @@ fn installed_file_names() -> Vec<String> {
         "privacyhelper.exe".to_owned(),
         "send-menu.dll".to_owned(),
         "send-menu.txt".to_owned(),
+        "usb-helper.exe".to_owned(),
         rbexe(),
         format!("{}.lnk", app_name),
         format!("Uninstall {}.lnk", app_name),

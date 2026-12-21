@@ -1,4 +1,5 @@
 use crate::ipc::{self, new_listener, Connection, Data, DataKeyboard, DataMouse};
+use crate::server::xkb_layout::LayoutNames;
 use enigo::{Key, KeyboardControllable, MouseButton, MouseControllable};
 use evdev::{
     uinput::{VirtualDevice, VirtualDeviceBuilder},
@@ -22,17 +23,35 @@ pub mod client {
     pub struct UInputKeyboard {
         conn: Connection,
         rt: Runtime,
+        sent_layout: Option<LayoutNames>,
     }
 
     impl UInputKeyboard {
         pub async fn new() -> ResultType<Self> {
             let conn = ipc::connect(IPC_CONN_TIMEOUT, IPC_POSTFIX_KEYBOARD).await?;
             let rt = Runtime::new()?;
-            Ok(Self { conn, rt })
+            Ok(Self {
+                conn,
+                rt,
+                sent_layout: None,
+            })
         }
 
         fn send(&mut self, data: Data) -> ResultType<()> {
             self.rt.block_on(self.conn.send(&data))
+        }
+
+        fn sync_layout(&mut self) {
+            let Some(names) = crate::server::xkb_layout::session_layout() else {
+                return;
+            };
+            if self.sent_layout.as_ref() == Some(&names) {
+                return;
+            }
+            let data = DataKeyboard::SetLayout(names.layout.clone(), names.variant.clone());
+            if self.send(Data::Keyboard(data)).is_ok() {
+                self.sent_layout = Some(names);
+            }
         }
 
         fn send_get_key_state(&mut self, data: Data) -> ResultType<bool> {
@@ -89,11 +108,15 @@ pub mod client {
         }
 
         fn key_sequence(&mut self, sequence: &str) {
+            self.sync_layout();
             allow_err!(self.send(Data::Keyboard(DataKeyboard::Sequence(sequence.to_string()))));
         }
 
         // TODO: handle error???
         fn key_down(&mut self, key: Key) -> enigo::ResultType {
+            if matches!(key, Key::Layout(_)) {
+                self.sync_layout();
+            }
             allow_err!(self.send(Data::Keyboard(DataKeyboard::KeyDown(key))));
             Ok(())
         }
@@ -101,6 +124,9 @@ pub mod client {
             allow_err!(self.send(Data::Keyboard(DataKeyboard::KeyUp(key))));
         }
         fn key_click(&mut self, key: Key) {
+            if matches!(key, Key::Layout(_)) {
+                self.sync_layout();
+            }
             allow_err!(self.send(Data::Keyboard(DataKeyboard::KeyClick(key))));
         }
     }
@@ -187,11 +213,12 @@ pub mod service {
     use scrap::wayland::{
         pipewire::RDP_SESSION_INFO, remote_desktop_portal::OrgFreedesktopPortalRemoteDesktop,
     };
+    use crate::server::xkb_layout::LayoutKey;
     use std::{
         collections::HashMap,
         sync::{
             atomic::{AtomicI64, Ordering},
-            Mutex,
+            Arc, Mutex,
         },
     };
 
@@ -400,6 +427,118 @@ pub mod service {
         static ref RESOLUTION: Mutex<((i32, i32), (i32, i32))> = Mutex::new(((0, 0), (0, 0)));
     }
 
+    const LOCK_LEDS: [evdev::LedType; 4] = [
+        evdev::LedType::LED_NUML,
+        evdev::LedType::LED_CAPSL,
+        evdev::LedType::LED_SCROLLL,
+        evdev::LedType::LED_KANA,
+    ];
+    const OWN_DEVICE_PREFIX: &str = "HopToDesk";
+    const LOCK_LED_RESTORE_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+
+    struct KeyboardLockLeds {
+        path: std::path::PathBuf,
+        name: String,
+        supported: Vec<evdev::LedType>,
+        lit: Vec<evdev::LedType>,
+    }
+
+    fn lit_lock_leds(supported: &[evdev::LedType], state: &evdev::AttributeSetRef<evdev::LedType>) -> Vec<evdev::LedType> {
+        supported.iter().copied().filter(|led| state.contains(*led)).collect()
+    }
+
+    fn lock_led_corrections(
+        supported: &[evdev::LedType],
+        wanted_lit: &[evdev::LedType],
+        now_lit: &[evdev::LedType],
+    ) -> Vec<InputEvent> {
+        let mut events: Vec<InputEvent> = supported
+            .iter()
+            .filter(|led| wanted_lit.contains(led) != now_lit.contains(led))
+            .map(|led| InputEvent::new(EventType::LED, led.0, wanted_lit.contains(led) as i32))
+            .collect();
+        if !events.is_empty() {
+            events.push(InputEvent::new(EventType::SYNCHRONIZATION, 0, 0));
+        }
+        events
+    }
+
+    fn keyboard_lock_leds() -> Vec<KeyboardLockLeds> {
+        evdev::enumerate()
+            .filter_map(|(path, device)| {
+                let name = device.name().unwrap_or_default().to_owned();
+                if name.starts_with(OWN_DEVICE_PREFIX) {
+                    return None;
+                }
+                let available = device.supported_leds()?;
+                let supported: Vec<_> = LOCK_LEDS
+                    .iter()
+                    .copied()
+                    .filter(|led| available.contains(*led))
+                    .collect();
+                if supported.is_empty() {
+                    return None;
+                }
+                let state = device.get_led_state().ok()?;
+                let lit = lit_lock_leds(&supported, &state);
+                Some(KeyboardLockLeds { path, name, supported, lit })
+            })
+            .collect()
+    }
+
+    fn restore_keyboard_lock_leds(saved: Vec<KeyboardLockLeds>) {
+        for keyboard in saved {
+            let Ok(mut device) = evdev::Device::open(&keyboard.path) else {
+                continue;
+            };
+            if device.name().unwrap_or_default() != keyboard.name {
+                continue;
+            }
+            let Ok(state) = device.get_led_state() else {
+                continue;
+            };
+            let now_lit = lit_lock_leds(&keyboard.supported, &state);
+            let events = lock_led_corrections(&keyboard.supported, &keyboard.lit, &now_lit);
+            if events.is_empty() {
+                continue;
+            }
+            match device.send_events(&events) {
+                Ok(()) => log::info!("uinput: put back the lock lights of {}", keyboard.name),
+                Err(err) => log::warn!("uinput: could not put back the lock lights of {}: {}", keyboard.name, err),
+            }
+        }
+    }
+
+    lazy_static::lazy_static! {
+        static ref PENDING_LOCK_LEDS: Mutex<(u64, Option<Vec<KeyboardLockLeds>>)> = Mutex::new((0, None));
+    }
+
+    fn keeping_keyboard_lock_leds<T>(create: impl FnOnce() -> T) -> T {
+        let generation = {
+            let mut pending = PENDING_LOCK_LEDS.lock().unwrap_or_else(|p| p.into_inner());
+            if pending.1.is_none() {
+                pending.1 = Some(keyboard_lock_leds());
+            }
+            pending.0 += 1;
+            pending.0
+        };
+        let created = create();
+        std::thread::spawn(move || {
+            std::thread::sleep(LOCK_LED_RESTORE_DELAY);
+            let saved = {
+                let mut pending = PENDING_LOCK_LEDS.lock().unwrap_or_else(|p| p.into_inner());
+                if pending.0 != generation {
+                    return;
+                }
+                pending.1.take()
+            };
+            if let Some(saved) = saved {
+                restore_keyboard_lock_leds(saved);
+            }
+        });
+        created
+    }
+
     fn create_uinput_keyboard() -> ResultType<VirtualDevice> {
         // TODO: ensure keys here
         let mut keys = AttributeSet::<evdev::Key>::new();
@@ -424,17 +563,70 @@ pub mod service {
         Ok(keyboard)
     }
 
-    pub fn map_key(key: &enigo::Key) -> ResultType<(evdev::Key, bool, bool)> {
+    #[derive(Default)]
+    struct KeyboardState {
+        layout: Option<Arc<HashMap<char, LayoutKey>>>,
+        pressed: HashMap<char, (evdev::Key, bool, bool)>,
+    }
+
+    impl KeyboardState {
+        fn set_layout(&mut self, layout: &str, variant: &str) {
+            let Some(names) = LayoutNames::new(layout, variant) else {
+                log::warn!("uinput: ignoring a keyboard layout name that is not a plain xkb name");
+                return;
+            };
+            match crate::server::xkb_layout::layout_map(&names) {
+                Some(map) => {
+                    log::info!("uinput: typing with layout {:?} variant {:?}", names.layout, names.variant);
+                    self.layout = Some(map);
+                }
+                None => log::warn!("uinput: no keymap for layout {:?} variant {:?}", names.layout, names.variant),
+            }
+        }
+
+        fn char_key(&self, c: char) -> Option<(evdev::Key, bool, bool)> {
+            state_char_key(&self.layout, c)
+        }
+    }
+
+    fn state_char_key(
+        layout: &Option<Arc<HashMap<char, LayoutKey>>>,
+        c: char,
+    ) -> Option<(evdev::Key, bool, bool)> {
+        let layout = layout
+            .clone()
+            .or_else(crate::server::xkb_layout::system_layout_map);
+        map_key(&Key::Layout(c), layout.as_deref()).ok()
+    }
+
+    fn event_key<K: Copy>(
+        pressed: &mut HashMap<char, K>,
+        c: char,
+        down: bool,
+        lookup: impl FnOnce() -> Option<K>,
+    ) -> Option<K> {
+        if !down {
+            return pressed.remove(&c);
+        }
+        if let Some(key) = pressed.get(&c) {
+            return Some(*key);
+        }
+        let key = lookup()?;
+        pressed.insert(c, key);
+        Some(key)
+    }
+
+    pub fn map_key(
+        key: &enigo::Key,
+        layout: Option<&HashMap<char, LayoutKey>>,
+    ) -> ResultType<(evdev::Key, bool, bool)> {
         if let Some(k) = KEY_MAP.get(&key) {
             log::trace!("mapkey {:?}, get {:?}", &key, &k);
             return Ok((k.clone(), false, false));
         } else {
             match key {
                 enigo::Key::Layout(c) => {
-                    if let Some(lk) = crate::server::xkb_layout::LAYOUT_MAP
-                        .as_ref()
-                        .and_then(|layout_map| layout_map.get(&c))
-                    {
+                    if let Some(lk) = layout.and_then(|layout_map| layout_map.get(&c)) {
                         return Ok((lk.key, lk.shift, lk.altgr));
                     }
                     if let Some((k, is_shift)) = KEY_MAP_LAYOUT.get(&c) {
@@ -452,7 +644,7 @@ pub mod service {
         allow_err!(stream.send(data).await);
     }
 
-    fn input_text_wayland(text: &str, keyboard: &mut VirtualDevice) {
+    fn input_text_wayland(text: &str, keyboard: &mut VirtualDevice, state: &KeyboardState) {
         let portal_info = {
             let session_info = RDP_SESSION_INFO.lock().unwrap();
             session_info
@@ -462,122 +654,127 @@ pub mod service {
 
         for c in text.chars() {
             let keysym = char_to_keysym(c);
-            if can_input_via_keysym(c, keysym) {
-                if let Some((ref conn, ref session)) = portal_info {
-                    let portal = scrap::wayland::pipewire::get_portal(conn);
-                    if portal
-                        .notify_keyboard_keysym(session, HashMap::new(), keysym, 1)
-                        .is_ok()
-                    {
-                        if let Err(e) =
-                            portal.notify_keyboard_keysym(session, HashMap::new(), keysym, 0)
-                        {
-                            log::warn!(
-                                "input_text_wayland: portal key-up failed for keysym {:#x}: {:?}",
-                                keysym,
-                                e
-                            );
-                        }
-                        continue;
-                    }
-                }
-                let key = enigo::Key::Layout(c);
-                if let Ok((evdev_key, is_shift, is_altgr)) = map_key(&key) {
-                    let mut pressed_modifiers = Vec::new();
-                    let wanted_modifiers = [
-                        (is_shift, evdev::Key::KEY_LEFTSHIFT),
-                        (is_altgr, evdev::Key::KEY_RIGHTALT),
-                    ];
-                    for (wanted, modifier) in wanted_modifiers {
-                        if wanted {
-                            let modifier_down =
-                                InputEvent::new(EventType::KEY, modifier.code(), 1);
-                            if keyboard.emit(&[modifier_down]).is_ok() {
-                                pressed_modifiers.push(modifier);
-                            } else {
-                                log::warn!(
-                                    "input_text_wayland: failed to press {:?} for '{}'",
-                                    modifier,
-                                    c
-                                );
-                            }
-                        }
-                    }
-                    if !pressed_modifiers.is_empty() {
-                        std::thread::sleep(MODIFIER_SETTLE);
-                    }
-                    let key_down = InputEvent::new(EventType::KEY, evdev_key.code(), 1);
-                    let key_up = InputEvent::new(EventType::KEY, evdev_key.code(), 0);
-                    allow_err!(keyboard.emit(&[key_down, key_up]));
-                    for modifier in pressed_modifiers.into_iter().rev() {
-                        let modifier_up = InputEvent::new(EventType::KEY, modifier.code(), 0);
-                        allow_err!(keyboard.emit(&[modifier_up]));
-                    }
-                }
-            } else {
-                log::debug!("Skipping non-ASCII character in uinput service (no clipboard access)");
-            }
-        }
-    }
-
-    fn input_char_wayland_key_event(chr: char, down: bool, keyboard: &mut VirtualDevice) {
-        let keysym = char_to_keysym(chr);
-        let portal_state: u32 = if down { 1 } else { 0 };
-
-        if can_input_via_keysym(chr, keysym) {
-            let portal_info = {
-                let session_info = RDP_SESSION_INFO.lock().unwrap();
-                session_info
-                    .as_ref()
-                    .map(|info| (info.conn.clone(), info.session.clone()))
-            };
-            if let Some((ref conn, ref session)) = portal_info {
+            if let Some((conn, session)) =
+                portal_info.as_ref().filter(|_| can_input_via_keysym(c, keysym))
+            {
                 let portal = scrap::wayland::pipewire::get_portal(conn);
                 if portal
-                    .notify_keyboard_keysym(session, HashMap::new(), keysym, portal_state)
+                    .notify_keyboard_keysym(session, HashMap::new(), keysym, 1)
                     .is_ok()
                 {
-                    return;
+                    if let Err(e) =
+                        portal.notify_keyboard_keysym(session, HashMap::new(), keysym, 0)
+                    {
+                        log::warn!(
+                            "input_text_wayland: portal key-up failed for keysym {:#x}: {:?}",
+                            keysym,
+                            e
+                        );
+                    }
+                    continue;
                 }
             }
-            let key = enigo::Key::Layout(chr);
-            if let Ok((evdev_key, is_shift, is_altgr)) = map_key(&key) {
+            if let Some((evdev_key, is_shift, is_altgr)) = state.char_key(c) {
+                let mut pressed_modifiers = Vec::new();
                 let wanted_modifiers = [
                     (is_shift, evdev::Key::KEY_LEFTSHIFT),
                     (is_altgr, evdev::Key::KEY_RIGHTALT),
                 ];
-                if down {
-                    for (wanted, modifier) in wanted_modifiers {
-                        if wanted {
-                            let modifier_down =
-                                InputEvent::new(EventType::KEY, modifier.code(), 1);
-                            if let Err(e) = keyboard.emit(&[modifier_down]) {
-                                log::warn!("input_char_wayland_key_event: failed to press {:?} for '{}': {:?}", modifier, chr, e);
-                            }
+                for (wanted, modifier) in wanted_modifiers {
+                    if wanted {
+                        let modifier_down =
+                            InputEvent::new(EventType::KEY, modifier.code(), 1);
+                        if keyboard.emit(&[modifier_down]).is_ok() {
+                            pressed_modifiers.push(modifier);
+                        } else {
+                            log::warn!(
+                                "input_text_wayland: failed to press {:?} for '{}'",
+                                modifier,
+                                c
+                            );
                         }
                     }
-                    if is_shift || is_altgr {
-                        std::thread::sleep(MODIFIER_SETTLE);
+                }
+                if !pressed_modifiers.is_empty() {
+                    std::thread::sleep(MODIFIER_SETTLE);
+                }
+                let key_down = InputEvent::new(EventType::KEY, evdev_key.code(), 1);
+                let key_up = InputEvent::new(EventType::KEY, evdev_key.code(), 0);
+                allow_err!(keyboard.emit(&[key_down, key_up]));
+                for modifier in pressed_modifiers.into_iter().rev() {
+                    let modifier_up = InputEvent::new(EventType::KEY, modifier.code(), 0);
+                    allow_err!(keyboard.emit(&[modifier_up]));
+                }
+            } else {
+                log::debug!("Skipping a character the keyboard layout cannot type in uinput service");
+            }
+        }
+    }
+
+    fn input_char_wayland_key_event(
+        chr: char,
+        down: bool,
+        keyboard: &mut VirtualDevice,
+        state: &mut KeyboardState,
+    ) {
+        let keysym = char_to_keysym(chr);
+        let portal_state: u32 = if down { 1 } else { 0 };
+
+        let portal_info = {
+            let session_info = RDP_SESSION_INFO.lock().unwrap();
+            session_info
+                .as_ref()
+                .map(|info| (info.conn.clone(), info.session.clone()))
+        };
+        if let Some((conn, session)) =
+            portal_info.as_ref().filter(|_| can_input_via_keysym(chr, keysym))
+        {
+            let portal = scrap::wayland::pipewire::get_portal(conn);
+            if portal
+                .notify_keyboard_keysym(session, HashMap::new(), keysym, portal_state)
+                .is_ok()
+            {
+                return;
+            }
+        }
+        let layout = &state.layout;
+        let mapped = event_key(&mut state.pressed, chr, down, || state_char_key(layout, chr));
+        if let Some((evdev_key, is_shift, is_altgr)) = mapped {
+            let wanted_modifiers = [
+                (is_shift, evdev::Key::KEY_LEFTSHIFT),
+                (is_altgr, evdev::Key::KEY_RIGHTALT),
+            ];
+            if down {
+                for (wanted, modifier) in wanted_modifiers {
+                    if wanted {
+                        let modifier_down =
+                            InputEvent::new(EventType::KEY, modifier.code(), 1);
+                        if let Err(e) = keyboard.emit(&[modifier_down]) {
+                            log::warn!("input_char_wayland_key_event: failed to press {:?} for '{}': {:?}", modifier, chr, e);
+                        }
                     }
-                    let key_down = InputEvent::new(EventType::KEY, evdev_key.code(), 1);
-                    allow_err!(keyboard.emit(&[key_down]));
-                } else {
-                    let key_up = InputEvent::new(EventType::KEY, evdev_key.code(), 0);
-                    allow_err!(keyboard.emit(&[key_up]));
-                    for (wanted, modifier) in wanted_modifiers.into_iter().rev() {
-                        if wanted {
-                            let modifier_up =
-                                InputEvent::new(EventType::KEY, modifier.code(), 0);
-                            if let Err(e) = keyboard.emit(&[modifier_up]) {
-                                log::warn!("input_char_wayland_key_event: failed to release {:?} for '{}': {:?}", modifier, chr, e);
-                            }
+                }
+                if is_shift || is_altgr {
+                    std::thread::sleep(MODIFIER_SETTLE);
+                }
+                let key_down = InputEvent::new(EventType::KEY, evdev_key.code(), 1);
+                allow_err!(keyboard.emit(&[key_down]));
+            } else {
+                let key_up = InputEvent::new(EventType::KEY, evdev_key.code(), 0);
+                allow_err!(keyboard.emit(&[key_up]));
+                for (wanted, modifier) in wanted_modifiers.into_iter().rev() {
+                    if wanted {
+                        let modifier_up =
+                            InputEvent::new(EventType::KEY, modifier.code(), 0);
+                        if let Err(e) = keyboard.emit(&[modifier_up]) {
+                            log::warn!("input_char_wayland_key_event: failed to release {:?} for '{}': {:?}", modifier, chr, e);
                         }
                     }
                 }
             }
         } else {
             log::debug!(
-                "Skipping non-ASCII character key {} in uinput service",
+                "Skipping a character key {} the keyboard layout cannot type in uinput service",
                 if down { "down" } else { "up" }
             );
         }
@@ -604,6 +801,7 @@ pub mod service {
     async fn handle_keyboard(
         stream: &mut Connection,
         keyboard: &mut VirtualDevice,
+        state: &mut KeyboardState,
         data: &DataKeyboard,
     ) {
         let data_desc = match data {
@@ -617,9 +815,10 @@ pub mod service {
         match data {
             DataKeyboard::Sequence(seq) => {
                 if !seq.is_empty() {
-                    input_text_wayland(seq, keyboard);
+                    input_text_wayland(seq, keyboard, state);
                 }
             }
+            DataKeyboard::SetLayout(layout, variant) => state.set_layout(layout, variant),
             DataKeyboard::KeyDown(enigo::Key::Raw(code)) => {
                 if *code < 8 {
                     log::error!(
@@ -644,9 +843,9 @@ pub mod service {
             }
             DataKeyboard::KeyDown(key) => {
                 if let Key::Layout(chr) = key {
-                    input_char_wayland_key_event(*chr, true, keyboard);
+                    input_char_wayland_key_event(*chr, true, keyboard, state);
                 } else {
-                    if let Ok((k, _, _)) = map_key(key) {
+                    if let Ok((k, _, _)) = map_key(key, None) {
                         let down_event = InputEvent::new(EventType::KEY, k.code(), 1);
                         allow_err!(keyboard.emit(&[down_event]));
                     }
@@ -654,9 +853,9 @@ pub mod service {
             }
             DataKeyboard::KeyUp(key) => {
                 if let Key::Layout(chr) = key {
-                    input_char_wayland_key_event(*chr, false, keyboard);
+                    input_char_wayland_key_event(*chr, false, keyboard, state);
                 } else {
-                    if let Ok((k, _, _)) = map_key(key) {
+                    if let Ok((k, _, _)) = map_key(key, None) {
                         let up_event = InputEvent::new(EventType::KEY, k.code(), 0);
                         allow_err!(keyboard.emit(&[up_event]));
                     }
@@ -664,9 +863,9 @@ pub mod service {
             }
             DataKeyboard::KeyClick(key) => {
                 if let Key::Layout(chr) = key {
-                    input_text_wayland(&chr.to_string(), keyboard);
+                    input_text_wayland(&chr.to_string(), keyboard, state);
                 } else {
-                    if let Ok((k, _, _)) = map_key(key) {
+                    if let Ok((k, _, _)) = map_key(key, None) {
                         let down_event = InputEvent::new(EventType::KEY, k.code(), 1);
                         let up_event = InputEvent::new(EventType::KEY, k.code(), 0);
                         allow_err!(keyboard.emit(&[down_event, up_event]));
@@ -801,13 +1000,14 @@ pub mod service {
     fn spawn_keyboard_handler(mut stream: Connection) {
         let peer_uid = stream.peer_uid();
         tokio::spawn(async move {
-            let mut keyboard = match create_uinput_keyboard() {
+            let mut keyboard = match keeping_keyboard_lock_leds(create_uinput_keyboard) {
                 Ok(keyboard) => keyboard,
                 Err(e) => {
                     log::error!("Failed to create keyboard {}", e);
                     return;
                 }
             };
+            let mut state = KeyboardState::default();
             loop {
                 tokio::select! {
                     res = stream.next() => {
@@ -822,7 +1022,7 @@ pub mod service {
                                 }
                                 match data {
                                     Data::Keyboard(data) => {
-                                        handle_keyboard(&mut stream, &mut keyboard, &data).await;
+                                        handle_keyboard(&mut stream, &mut keyboard, &mut state, &data).await;
                                     }
                                     _ => {
                                     }
@@ -852,7 +1052,7 @@ pub mod service {
                 rng_y.0,
                 rng_y.1
             );
-            let mut mouse = match mouce::UInputMouseManager::new(rng_x, rng_y) {
+            let mut mouse = match keeping_keyboard_lock_leds(|| mouce::UInputMouseManager::new(rng_x, rng_y)) {
                 Ok(mouse) => mouse,
                 Err(e) => {
                     log::error!("Failed to create mouse, {}", e);
@@ -989,6 +1189,47 @@ pub mod service {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_key_is_released_with_the_key_it_was_pressed_with() {
+            let mut pressed = HashMap::new();
+            assert_eq!(event_key(&mut pressed, 'ç', true, || Some(39)), Some(39));
+            assert_eq!(event_key(&mut pressed, 'ç', true, || Some(40)), Some(39));
+            assert_eq!(event_key(&mut pressed, 'ç', false, || Some(40)), Some(39));
+            assert!(pressed.is_empty());
+        }
+
+        #[test]
+        fn only_lock_lights_that_changed_are_put_back() {
+            use evdev::LedType;
+            let supported = [LedType::LED_NUML, LedType::LED_CAPSL, LedType::LED_SCROLLL];
+            let events = lock_led_corrections(&supported, &[LedType::LED_NUML], &[LedType::LED_SCROLLL]);
+            let sent: Vec<_> = events.iter().map(|e| (e.event_type(), e.code(), e.value())).collect();
+            assert_eq!(
+                sent,
+                vec![
+                    (EventType::LED, LedType::LED_NUML.0, 1),
+                    (EventType::LED, LedType::LED_SCROLLL.0, 0),
+                    (EventType::SYNCHRONIZATION, 0, 0),
+                ]
+            );
+        }
+
+        #[test]
+        fn unchanged_lock_lights_send_nothing() {
+            use evdev::LedType;
+            let supported = [LedType::LED_NUML, LedType::LED_CAPSL];
+            assert!(lock_led_corrections(&supported, &[LedType::LED_NUML], &[LedType::LED_NUML]).is_empty());
+            assert!(lock_led_corrections(&supported, &[], &[]).is_empty());
+        }
+
+        #[test]
+        fn a_release_without_a_press_does_nothing() {
+            let mut pressed: HashMap<char, u16> = HashMap::new();
+            assert_eq!(event_key(&mut pressed, 'a', false, || Some(30)), None);
+            assert_eq!(event_key(&mut pressed, '~', true, || None), None);
+            assert!(pressed.is_empty());
+        }
 
         #[test]
         fn only_root_and_the_seat_user_may_inject() {

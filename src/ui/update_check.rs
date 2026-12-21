@@ -148,8 +148,18 @@ fn refresh_if_stale(max_age_secs: u64) {
     });
 }
 
+#[cfg(target_os = "macos")]
+fn managed_updates_off() -> bool {
+    !crate::mac_update::updates_allowed()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn managed_updates_off() -> bool {
+    false
+}
+
 pub(super) fn notice_version(at_open: bool) -> String {
-    if !is_standard_app() || LocalConfig::get_option(NOTICES_OFF_KEY) == "1" {
+    if !is_standard_app() || LocalConfig::get_option(NOTICES_OFF_KEY) == "1" || managed_updates_off() {
         return String::new();
     }
     refresh_if_stale(if at_open {
@@ -166,7 +176,7 @@ pub(super) fn notice_version(at_open: bool) -> String {
 }
 
 pub(super) fn check_now() -> &'static str {
-    if !is_standard_app() {
+    if !is_standard_app() || managed_updates_off() {
         return "latest";
     }
     match fetch_latest() {

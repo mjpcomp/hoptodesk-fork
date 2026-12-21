@@ -541,6 +541,42 @@ pub const TOOLS_LIST: &str = r#"{
     }
    },
    {
+    "name": "session_usb_devices",
+    "description": "List, share or stop sharing the USB devices plugged into this PC, in an open session with a Windows PC. Without action, or with action list, it returns the USB devices on this PC: instance, name, vendor, product, refusal (why a device cannot be shared), id and shared. With action share and device, the device leaves this PC and appears on the remote PC until it is stopped or the session ends. With action stop and id, it comes back to this PC. This PC must run Windows or Linux, and the remote PC must run Windows and allow USB devices. A keyboard, mouse or other input device also needs keyboard control in the session, a storage device needs File Transfer, and a network adapter needs TCP Tunneling.",
+    "inputSchema": {
+     "type": "object",
+     "properties": {
+      "peer_id": {
+       "type": "string",
+       "description": "Peer ID of the open session"
+      },
+      "action": {
+       "type": "string",
+       "enum": [
+        "list",
+        "share",
+        "stop"
+       ],
+       "description": "list (the default), share or stop"
+      },
+      "device": {
+       "type": "string",
+       "description": "For share: the instance value of a device from list"
+      },
+      "id": {
+       "type": "integer",
+       "description": "For stop: the id value of a shared device from list"
+      }
+     },
+     "required": [
+      "peer_id"
+     ]
+    },
+    "annotations": {
+     "readOnlyHint": false
+    }
+   },
+   {
     "name": "transfer_file",
     "description": "Transfer one file or folder over an open file-transfer window. Open the window first with connect_to_peer using connection_type 'file-transfer'. Use direction 'download' to pull from the remote machine, 'upload' to push from this machine. Returns once the transfer window has started the job, or an error when it did not, in which case nothing was sent. Poll get_ui_state or the transfer window for progress.",
     "inputSchema": {

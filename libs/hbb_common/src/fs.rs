@@ -330,7 +330,7 @@ pub fn read_dir(path: &Path, include_hidden: bool) -> ResultType<FileDirectory> 
         }
         let mut is_hidden = false;
         let meta;
-        if let Ok(tmp) = std::fs::symlink_metadata(&p) {
+        if let Ok(tmp) = entry.metadata() {
             meta = tmp;
         } else {
             continue;
@@ -347,14 +347,16 @@ pub fn read_dir(path: &Path, include_hidden: bool) -> ResultType<FileDirectory> 
         if is_hidden && !include_hidden {
             continue;
         }
+        let is_link = meta.file_type().is_symlink();
+        let is_dir = if is_link { p.is_dir() } else { meta.is_dir() };
         let (entry_type, size) = {
-            if p.is_dir() {
-                if meta.file_type().is_symlink() {
+            if is_dir {
+                if is_link {
                     (FileType::DirLink.into(), 0)
                 } else {
                     (FileType::Dir.into(), 0)
                 }
-            } else if meta.file_type().is_symlink() {
+            } else if is_link {
                 (FileType::FileLink.into(), 0)
             } else {
                 (FileType::File.into(), meta.len())
@@ -1960,6 +1962,46 @@ mod search_tests {
 #[cfg(test)]
 mod home_tests {
     use super::*;
+
+    #[test]
+    fn read_dir_reports_each_entry_kind() {
+        let root = std::env::temp_dir().join(format!("htd-read-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("folder")).unwrap();
+        std::fs::write(root.join("photo.jpg"), b"12345").unwrap();
+        std::fs::write(root.join(".hidden"), b"x").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("folder"), root.join("folder-link")).unwrap();
+            std::os::unix::fs::symlink(root.join("photo.jpg"), root.join("photo-link")).unwrap();
+        }
+        let kinds = |include_hidden: bool| -> Vec<(String, FileType, u64)> {
+            let mut v: Vec<(String, FileType, u64)> = read_dir(&root, include_hidden)
+                .unwrap()
+                .entries
+                .iter()
+                .map(|e| (e.name.clone(), e.entry_type.enum_value().unwrap(), e.size))
+                .collect();
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            v
+        };
+        let shown = kinds(false);
+        let all = kinds(true);
+        let _ = std::fs::remove_dir_all(&root);
+        let mut expected = vec![
+            ("folder".to_string(), FileType::Dir, 0),
+            ("photo.jpg".to_string(), FileType::File, 5),
+        ];
+        #[cfg(unix)]
+        {
+            expected.push(("folder-link".to_string(), FileType::DirLink, 0));
+            expected.push(("photo-link".to_string(), FileType::FileLink, 0));
+        }
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(shown, expected);
+        assert_eq!(all.len(), expected.len() + 1);
+        assert!(all.iter().any(|e| e.0 == ".hidden" && e.1 == FileType::File));
+    }
 
     #[test]
     fn read_dir_expands_a_leading_tilde() {

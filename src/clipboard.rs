@@ -40,6 +40,25 @@ lazy_static::lazy_static! {
 #[cfg(not(target_os = "android"))]
 const MAX_RELAYS: u32 = 1;
 
+pub const OPTION_COPY_BETWEEN_SESSIONS: &str = "allow-copy-between-sessions";
+
+#[cfg(not(target_os = "android"))]
+fn copy_between_sessions_on() -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    static CHECKED_AT: AtomicU64 = AtomicU64::new(0);
+    static ON: AtomicBool = AtomicBool::new(false);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    if now.saturating_sub(CHECKED_AT.load(Ordering::Relaxed)) >= 2 {
+        let on = hbb_common::config::LocalConfig::get_option_from_file(OPTION_COPY_BETWEEN_SESSIONS) == "Y";
+        ON.store(on, Ordering::Relaxed);
+        CHECKED_AT.store(now, Ordering::Relaxed);
+    }
+    ON.load(Ordering::Relaxed)
+}
+
 #[cfg(not(target_os = "android"))]
 type PeerTag = [u8; 8];
 
@@ -107,9 +126,13 @@ fn may_pass_on(
     side: ClipboardSide,
     owner: &[u8],
     has_files: bool,
+    between_sessions: bool,
     targets: Option<&[PeerTag]>,
 ) -> bool {
-    if side.wrote(owner) || has_files {
+    if has_files {
+        return false;
+    }
+    if side.wrote(owner) && !(between_sessions && matches!(side, ClipboardSide::Client)) {
         return false;
     }
     let Some((relays, origin)) = owner_origin(owner) else {
@@ -433,7 +456,11 @@ fn do_update_clipboard_(
     origin: &str,
     relays: u32,
 ) -> bool {
-    set_clipboard_data(&append_owner_marker(to_update_data, side, origin, relays))
+    let data = append_owner_marker(to_update_data, side, origin, relays);
+    #[cfg(target_os = "linux")]
+    return crate::server::input_service::after_typed_paste_settles(|| set_clipboard_data(&data));
+    #[cfg(not(target_os = "linux"))]
+    set_clipboard_data(&data)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -643,7 +670,9 @@ impl ClipboardContext {
         }
         if let Some(owner) = owner {
             let targets = pass_on_targets(side);
-            if !may_pass_on(side, &owner, has_file_urls(&data), targets.as_deref()) {
+            let between_sessions =
+                matches!(side, ClipboardSide::Client) && copy_between_sessions_on();
+            if !may_pass_on(side, &owner, has_file_urls(&data), between_sessions, targets.as_deref()) {
                 return Ok(vec![]);
             }
         }
@@ -1253,7 +1282,11 @@ mod tests {
     }
 
     fn passes(side: ClipboardSide, owner: &[u8], targets: &Option<Vec<PeerTag>>) -> bool {
-        may_pass_on(side, owner, false, targets.as_deref())
+        may_pass_on(side, owner, false, false, targets.as_deref())
+    }
+
+    fn passes_between_sessions(owner: &[u8], targets: &Option<Vec<PeerTag>>) -> bool {
+        may_pass_on(ClipboardSide::Client, owner, false, true, targets.as_deref())
     }
 
     #[test]
@@ -1271,6 +1304,19 @@ mod tests {
         let from_device = owner(ClipboardSide::Client, "100000003", 0);
         assert!(passes(ClipboardSide::Host, &from_device, &tags(&["100000001", "100000004"])));
         assert_eq!(relays_to_send(None), 0);
+    }
+
+    #[test]
+    fn with_the_switch_on_a_copy_goes_from_one_session_to_another() {
+        let second_session = tags(&["100000002"]);
+        let from_first_session = owner(ClipboardSide::Client, "100000001", 0);
+        assert!(!passes(ClipboardSide::Client, &from_first_session, &second_session));
+        assert!(passes_between_sessions(&from_first_session, &second_session));
+        assert!(!passes_between_sessions(&from_first_session, &tags(&["100000001"])));
+        assert!(!passes_between_sessions(&owner(ClipboardSide::Client, "100000001", 1), &second_session));
+        assert!(!passes_between_sessions(&owner(ClipboardSide::Client, "", 0), &second_session));
+        assert!(!may_pass_on(ClipboardSide::Client, &from_first_session, true, true, second_session.as_deref()));
+        assert!(!may_pass_on(ClipboardSide::Host, &owner(ClipboardSide::Host, "100000001", 0), false, true, second_session.as_deref()));
     }
 
     #[test]
@@ -1327,7 +1373,7 @@ mod tests {
         assert!(!passes(ClipboardSide::Client, &owner(ClipboardSide::Host, "", 0), &device));
         assert!(!passes(ClipboardSide::Client, &[0b01], &device));
         let from_laptop = owner(ClipboardSide::Host, "100000001", 0);
-        assert!(!may_pass_on(ClipboardSide::Client, &from_laptop, true, device.as_deref()));
+        assert!(!may_pass_on(ClipboardSide::Client, &from_laptop, true, false, device.as_deref()));
         assert!(!passes(ClipboardSide::Client, &from_laptop, &Some(vec![])));
         assert!(!passes(ClipboardSide::Host, &owner(ClipboardSide::Client, "100000003", 0), &Some(vec![])));
     }

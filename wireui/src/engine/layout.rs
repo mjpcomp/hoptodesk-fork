@@ -7,7 +7,7 @@ use taffy::prelude::*;
 pub struct ColorBrush(pub [f32; 4]);
 
 pub struct TextRun {
-    pub layout: parley::Layout<ColorBrush>,
+    pub layout: std::rc::Rc<parley::Layout<ColorBrush>>,
 }
 
 pub struct LayoutResult {
@@ -48,11 +48,31 @@ struct MeasureKey {
 
 const MEASURE_CACHE_LIMIT: usize = 65536;
 
+const TEXT_LAYOUT_KEEP: usize = 4096;
+
+#[derive(PartialEq, Eq, Hash)]
+struct TextLayoutKey {
+    text: String,
+    font_size: u32,
+    font_weight: u16,
+    families: String,
+    color: [u32; 4],
+    max_width: Option<u32>,
+    line_height: Option<u32>,
+    letter_spacing: u32,
+    nowrap: bool,
+}
+
+type SharedLayout = std::rc::Rc<parley::Layout<ColorBrush>>;
+
 pub struct TextSystem {
     pub font_cx: parley::FontContext,
     pub layout_cx: parley::LayoutContext<ColorBrush>,
     pub aliases: HashMap<String, String>,
     measure_cache: HashMap<MeasureKey, (f32, f32)>,
+    text_layouts: HashMap<TextLayoutKey, SharedLayout>,
+    text_layouts_prev: HashMap<TextLayoutKey, SharedLayout>,
+    shaped_layouts: u64,
 }
 
 impl TextSystem {
@@ -81,11 +101,16 @@ impl TextSystem {
             layout_cx: parley::LayoutContext::new(),
             aliases: HashMap::new(),
             measure_cache: HashMap::new(),
+            text_layouts: HashMap::new(),
+            text_layouts_prev: HashMap::new(),
+            shaped_layouts: 0,
         }
     }
 
     pub fn register_font(&mut self, css_family: &str, data: Vec<u8>) {
         self.measure_cache.clear();
+        self.text_layouts.clear();
+        self.text_layouts_prev.clear();
         let registered = self.font_cx.collection.register_fonts(data);
         for (family_id, _) in registered {
             if let Some(name) = self.font_cx.collection.family_name(family_id) {
@@ -211,9 +236,69 @@ impl TextSystem {
         if letter_spacing != 0.0 {
             builder.push_default(parley::style::StyleProperty::LetterSpacing(letter_spacing));
         }
+        self.shaped_layouts += 1;
         let mut layout = builder.build(text);
         layout.break_all_lines(if nowrap { None } else { max_width });
         layout.align(max_width, align);
+        layout
+    }
+
+    pub fn shaped_layouts(&self) -> u64 {
+        self.shaped_layouts
+    }
+
+    fn begin_text_layout_pass(&mut self) {
+        if self.text_layouts.len() > TEXT_LAYOUT_KEEP {
+            self.text_layouts_prev = std::mem::take(&mut self.text_layouts);
+        } else {
+            self.text_layouts_prev.clear();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shared_text_layout(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        font_weight: u16,
+        families: &[String],
+        color: [f32; 4],
+        max_width: Option<f32>,
+        line_height: Option<f32>,
+        letter_spacing: f32,
+        nowrap: bool,
+    ) -> SharedLayout {
+        let key = TextLayoutKey {
+            text: text.to_string(),
+            font_size: font_size.to_bits(),
+            font_weight,
+            families: families.join(","),
+            color: color.map(f32::to_bits),
+            max_width: max_width.map(f32::to_bits),
+            line_height: line_height.map(f32::to_bits),
+            letter_spacing: letter_spacing.to_bits(),
+            nowrap,
+        };
+        if let Some(hit) = self.text_layouts.get(&key) {
+            return hit.clone();
+        }
+        let layout = match self.text_layouts_prev.remove(&key) {
+            Some(prev) => prev,
+            None => std::rc::Rc::new(self.build_text_layout(
+                text,
+                font_size,
+                font_weight,
+                families,
+                color,
+                max_width,
+                parley::layout::Alignment::Start,
+                1.0,
+                line_height,
+                letter_spacing,
+                nowrap,
+            )),
+        };
+        self.text_layouts.insert(key, layout.clone());
         layout
     }
 
@@ -420,6 +505,8 @@ pub fn layout_document(
         tree.set_style(root_taffy, pinned).ok();
     }
 
+    text_system.begin_text_layout_pass();
+    let measure_dbg = std::env::var("WIREUI_MEASURE_DBG").is_ok();
     let ts = std::cell::RefCell::new(text_system);
     tree.compute_layout_with_measure(
         root_taffy,
@@ -456,7 +543,7 @@ pub fn layout_document(
                 ctx.letter_spacing,
                 ctx.nowrap,
             );
-            if std::env::var("WIREUI_MEASURE_DBG").is_ok() && text.starts_with("Open your") {
+            if measure_dbg && text.starts_with("Open your") {
                 eprintln!(
                     "MEASURE known={:?} avail=({:?},{:?}) -> w={} h={}",
                     known, available.width, available.height, measured.0, measured.1
@@ -490,15 +577,13 @@ pub fn layout_document(
             let style = styles.get(&dom_key).cloned().unwrap_or_default();
             let transformed = style.text_transform.apply(text);
             let mut ts = ts.borrow_mut();
-            let layout = ts.build_text_layout(
+            let layout = ts.shared_text_layout(
                 &transformed,
                 style.font_size,
                 style.font_weight,
                 &style.font_family,
                 [style.color.r, style.color.g, style.color.b, style.color.a],
                 Some(rect.2),
-                parley::layout::Alignment::Start,
-                1.0,
                 style.line_height,
                 style.letter_spacing,
                 style.white_space_nowrap,
@@ -533,7 +618,7 @@ pub fn layout_document(
                     false,
                 );
                 result.textarea_content_h.insert(dom_key, layout.height());
-                result.text_layouts.insert(dom_key, TextRun { layout });
+                result.text_layouts.insert(dom_key, TextRun { layout: std::rc::Rc::new(layout) });
             }
         } else if node.tag == "input" || node.tag == "select" {
             let (text, color) = if node.tag == "select" {
@@ -567,7 +652,7 @@ pub fn layout_document(
                     style.letter_spacing,
                     true,
                 );
-                result.text_layouts.insert(dom_key, TextRun { layout });
+                result.text_layouts.insert(dom_key, TextRun { layout: std::rc::Rc::new(layout) });
             }
         }
     }
@@ -689,7 +774,14 @@ fn build_node(
     absolute_set: &mut std::collections::HashSet<NodeKey>,
 ) -> Option<(taffy::NodeId, Vec<(taffy::NodeId, bool)>)> {
     let node = doc.arena.get(key)?;
-    let style = styles.get(&key).cloned().unwrap_or_default();
+    let fallback;
+    let style = match styles.get(&key) {
+        Some(s) => s,
+        None => {
+            fallback = Computed::default();
+            &fallback
+        }
+    };
 
     if style.display == DisplayKind::None || !style.visible {
         return None;
@@ -762,6 +854,9 @@ fn build_node(
         },
         ..Style::default()
     };
+    if style.flow == Flow::HorizontalWrap {
+        ts.align_content = Some(AlignContent::FlexStart);
+    }
 
     // Sciter's `padding: *` (flexible star padding on every side) centres the
     // content HORIZONTALLY but leaves it TOP-anchored vertically -- measured

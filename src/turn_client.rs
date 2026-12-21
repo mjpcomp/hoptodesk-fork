@@ -327,12 +327,13 @@ pub async fn connect_over_turn_servers(
 
             let candidate_count = candidates.len();
             let (tx, mut rx) = mpsc::channel(candidate_count);
-            let mut handles = Vec::new();
+            let winner = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
             for config in candidates {
                 let tx = tx.clone();
                 let extra_peers = extra_peers.clone();
-                let handle = tokio::spawn(async move {
+                let winner = winner.clone();
+                tokio::spawn(async move {
                     let server_addr = config.addr.clone();
                     let truncated_ip = server_addr
                         .split('.')
@@ -347,39 +348,68 @@ pub async fn connect_over_turn_servers(
                             return;
                         }
                     }
-                    let result = match timeout(alloc_timeout, async {
-                        let tc = match TurnClient::new(config).await {
-                            Ok(tc) => tc,
-                            Err(e) => {
-                                log::warn!("[turn] init failed for {}: {}", truncated_ip, e);
-                                return None;
-                            }
-                        };
-                        match tc.create_relay_connection(peer_addr, &extra_peers).await {
-                            Ok((conn, relay_addr)) => {
-                                Some((tc, conn, relay_addr, truncated_ip.clone(), server_addr.clone()))
-                            }
-                            Err(e) => {
-                                log::warn!("[turn] allocate failed for {}: {}", truncated_ip, e);
-                                None
-                            }
+                    let deadline = tokio::time::Instant::now() + alloc_timeout;
+                    let timed_out = || {
+                        log::warn!(
+                            "[turn] allocate timed out for {} after {} s",
+                            truncated_ip,
+                            alloc_timeout.as_secs()
+                        )
+                    };
+                    let tc = match tokio::time::timeout_at(deadline, TurnClient::new(config)).await {
+                        Ok(Ok(tc)) => tc,
+                        Ok(Err(e)) => {
+                            log::warn!("[turn] init failed for {}: {}", truncated_ip, e);
+                            let _ = tx.send(None).await;
+                            return;
                         }
-                    })
+                        Err(_) => {
+                            timed_out();
+                            let _ = tx.send(None).await;
+                            return;
+                        }
+                    };
+                    if winner.load(Ordering::SeqCst) {
+                        let _ = tx.send(None).await;
+                        tc.link.shutdown().await;
+                        return;
+                    }
+                    let allocated = match tokio::time::timeout_at(
+                        deadline,
+                        tc.create_relay_connection(peer_addr, &extra_peers),
+                    )
                     .await
                     {
-                        Ok(result) => result,
+                        Ok(Ok(allocated)) => Some(allocated),
+                        Ok(Err(e)) => {
+                            log::warn!("[turn] allocate failed for {}: {}", truncated_ip, e);
+                            None
+                        }
                         Err(_) => {
-                            log::warn!(
-                                "[turn] allocate timed out for {} after {} s",
-                                truncated_ip,
-                                alloc_timeout.as_secs()
-                            );
+                            timed_out();
                             None
                         }
                     };
-                    let _ = tx.send(result).await;
+                    let Some((conn, relay_addr)) = allocated else {
+                        let _ = tx.send(None).await;
+                        tc.link.shutdown().await;
+                        return;
+                    };
+                    if winner
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_err()
+                    {
+                        let _ = tx.send(None).await;
+                        close_allocation(&tc, &conn).await;
+                        return;
+                    }
+                    if let Err(mpsc::error::SendError(Some((tc, conn, ..)))) = tx
+                        .send(Some((tc, conn, relay_addr, truncated_ip, server_addr)))
+                        .await
+                    {
+                        close_allocation(&tc, &conn).await;
+                    }
                 });
-                handles.push(handle);
             }
             drop(tx);
 
@@ -389,9 +419,6 @@ pub async fn connect_over_turn_servers(
                     chosen = Some(alloc);
                     break;
                 }
-            }
-            for handle in handles {
-                handle.abort();
             }
 
             let (turn_client, conn, relay_addr, truncated_ip, server_addr) = match chosen {
@@ -405,11 +432,11 @@ pub async fn connect_over_turn_servers(
                 }
             };
 
-            match timeout(
+            let established = timeout(
                 phase2_timeout,
                 establish_over_relay(
                     peer_id,
-                    turn_client,
+                    &turn_client,
                     conn.clone(),
                     relay_addr,
                     sender.clone(),
@@ -417,8 +444,12 @@ pub async fn connect_over_turn_servers(
                     !relay_443_only,
                 ),
             )
-            .await
-            {
+            .await;
+            if !matches!(established, Ok(Ok(_))) {
+                let conn = conn.clone();
+                tokio::spawn(async move { close_allocation(&turn_client, &conn).await });
+            }
+            match established {
                 Ok(Ok(stream)) => {
                     log::info!("[turn] established over TURN server: {}", truncated_ip);
                     log::info!("[turn] successfully established connection over a TURN server");
@@ -462,9 +493,14 @@ pub async fn connect_over_turn_servers(
 }
 
 
+async fn close_allocation(turn_client: &TurnClient, conn: &Arc<impl Conn>) {
+    let _ = conn.close().await;
+    turn_client.link.shutdown().await;
+}
+
 async fn establish_over_relay(
     peer_id: &str,
-    turn_client: TurnClient,
+    turn_client: &TurnClient,
     conn: Arc<impl Conn>,
     relay_addr: SocketAddr,
     sender: Arc<tokio::sync::Mutex<crate::client::WsSender>>,
@@ -525,13 +561,15 @@ pub async fn get_public_ip() -> Option<SocketAddr> {
         for config in turn_servers {
             let tx = tx.clone();
             tokio::spawn(async move {
-                if let Ok(turn_client) = TurnClient::new(config).await {
-                    if let Ok(addr) = turn_client.get_public_ip().await {
-                        let _ = tx.send(Some(addr)).await;
+                let turn_client = match TurnClient::new(config).await {
+                    Ok(turn_client) => turn_client,
+                    Err(_) => {
+                        let _ = tx.send(None).await;
                         return;
                     }
-                }
-                let _ = tx.send(None).await;
+                };
+                let _ = tx.send(turn_client.get_public_ip().await.ok()).await;
+                turn_client.link.shutdown().await;
             });
         }
         for _ in 0..len {
@@ -552,6 +590,7 @@ pub async fn get_public_ip() -> Option<SocketAddr> {
 pub struct TurnClient {
     client: turn::client::Client,
     local_addr: SocketAddr,
+    link: Arc<TcpTurn>,
 }
 
 impl TurnClient {
@@ -579,6 +618,7 @@ impl TurnClient {
         } else {
             TcpTurn::from(stream)
         };
+        let link = Arc::new(tcp_turn);
         let socks5_proxy = Config::get_socks().map(|conf| {
             let resolved_type = match conf.proxy_type {
                 hbb_common::config::ProxyType::Http => turn::client::ProxyType::Http,
@@ -606,13 +646,13 @@ impl TurnClient {
             tls_config: config.tls_config,
             software: String::new(),
             rto_in_ms: 0,
-            conn: Arc::new(tcp_turn),
+            conn: link.clone(),
             vnet: None,
             socks5_proxy,
         })
         .await?;
         client.listen().await?;
-        Ok(Self { client, local_addr })
+        Ok(Self { client, local_addr, link })
     }
 
 	pub async fn get_public_ip(&self) -> ResultType<SocketAddr> {
@@ -763,4 +803,33 @@ pub async fn release_relay(relay: Arc<impl Conn>) {
 
 pub fn host_plain_ms() -> u64 {
     HOST_PLAIN_MS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hbb_common::tokio::{io::AsyncReadExt, net::TcpListener};
+
+    #[tokio::test]
+    async fn shutdown_lets_the_relay_close_a_link_a_reader_still_holds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut relay, _) = listener.accept().await.unwrap();
+        let link = Arc::new(TcpTurn::from(client));
+        let reader_link = Arc::clone(&link);
+        let reader = tokio::spawn(async move {
+            let mut buf = vec![0u8; 1500];
+            reader_link.recv(&mut buf).await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        link.shutdown().await;
+        let mut byte = [0u8; 1];
+        let read = timeout(Duration::from_secs(2), relay.read(&mut byte)).await;
+        assert_eq!(read.unwrap().unwrap(), 0);
+
+        drop(relay);
+        let ended = timeout(Duration::from_secs(2), reader).await;
+        assert!(ended.unwrap().unwrap().is_err());
+    }
 }

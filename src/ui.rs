@@ -146,9 +146,7 @@ pub fn start(args: &mut [String]) {
 	if args.is_empty()
 		|| args_string.is_empty()
 		|| args[0] == "--qs"
-		|| (!args[0].starts_with("--") && std::env::current_exe().ok()
-			.and_then(|p| p.file_name().map(|n| n.to_string_lossy().contains("-qs")))
-			.unwrap_or(false)) {
+		|| (!args[0].starts_with("--") && crate::common::exe_named_quick_support()) {
         std::thread::spawn(move || check_zombie());
         std::thread::spawn(set_version);
         start_system_checks();
@@ -397,6 +395,7 @@ pub fn start(args: &mut [String]) {
                 crate::platform::delegate::keep_dock_hidden();
             }
         }
+        crate::session_network::apply_remembered(&id);
         tokenexp = crate::client::with_link_token(&id, tokenexp);
         let window_title = get_peer_option(id.clone(), "alias".to_owned());
         frame.set_title(if window_title.is_empty() { &id } else { &window_title });
@@ -740,14 +739,6 @@ impl UI {
         set_option(key, value);
     }
 
-    fn get_config_option(&self, key: String) -> String {
-        Config::get_option(&key)
-    }
-
-    fn set_config_option(&self, key: String, value: String) {
-        Config::set_option(key, value);
-    }
-
     fn update_notice(&self, at_open: bool) -> String {
         update_check::notice_version(at_open)
     }
@@ -769,10 +760,7 @@ impl UI {
     }
 
 	fn running_qs(&self) -> bool {
-		env::args().any(|arg| arg == "--qs") ||
-		env::current_exe().ok()
-			.and_then(|p| p.file_name().map(|n| n.to_string_lossy().contains("-qs")))
-			.unwrap_or(false)
+		env::args().any(|arg| arg == "--qs") || crate::common::exe_named_quick_support()
 	}
 
 	fn is_incoming_only(&self) -> bool {
@@ -879,10 +867,6 @@ impl UI {
     fn install_path(&mut self) -> String {
         install_path()
     }
-
-    fn install_options(&self) -> String {
-        install_options()
-    }
     
     fn get_socks(&self) -> Value {
         Value::from_iter(get_socks())
@@ -952,6 +936,17 @@ impl UI {
         }
     }
 
+    fn is_usb_sharing_available(&self) -> bool {
+        #[cfg(windows)]
+        {
+            crate::usb_share::host_supported()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     fn is_remote_printing_available(&self) -> bool {
         #[cfg(target_os = "windows")]
         {
@@ -961,28 +956,6 @@ impl UI {
         {
             true
         }
-    }
-
-    fn is_root(&self) -> bool {
-        is_root()
-    }
-
-    fn is_release(&self) -> bool {
-        #[cfg(not(debug_assertions))]
-        return true;
-        #[cfg(debug_assertions)]
-        return false;
-    }
-
-    fn is_share_rdp(&self) -> bool {
-        is_share_rdp()
-    }
-
-    fn set_share_rdp(&self, _enable: bool) {
-        if refused_while_locked() {
-            return;
-        }
-        set_share_rdp(_enable);
     }
 
     fn offers_multi_session(&self) -> bool {
@@ -1005,6 +978,42 @@ impl UI {
         set_multi_session(enable);
     }
 
+    fn offers_shared_mac(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return crate::shared_mac::offered() || crate::shared_mac::mode_on();
+        #[cfg(not(target_os = "macos"))]
+        return false;
+    }
+
+    fn is_shared_mac(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return crate::shared_mac::mode_on();
+        #[cfg(not(target_os = "macos"))]
+        return false;
+    }
+
+    fn shared_mac_managed(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return crate::shared_mac::managed_choice().is_some();
+        #[cfg(not(target_os = "macos"))]
+        return false;
+    }
+
+    fn switch_shared_mac(&self, action: String, password: String, code: String, prompt: String) -> String {
+        #[cfg(target_os = "macos")]
+        return crate::shared_mac::switch_from_window(&action, &password, &code, &prompt);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (action, password, code, prompt);
+            return String::new();
+        }
+    }
+
+    fn open_window_again(&self) {
+        #[cfg(target_os = "macos")]
+        crate::shared_mac::open_window_again();
+    }
+
     fn offers_settings_admin_only(&self) -> bool {
         offers_settings_admin_only()
     }
@@ -1019,10 +1028,6 @@ impl UI {
 
     fn set_settings_admin_only(&self, enable: bool) {
         set_settings_admin_only(enable);
-    }
-
-    fn is_installed_lower_version(&self) -> bool {
-        is_installed_lower_version()
     }
 
     fn closing(&mut self, x: i32, y: i32, w: i32, h: i32) {
@@ -1148,53 +1153,12 @@ impl UI {
         get_error()
     }
 
-    fn is_login_wayland(&mut self) -> bool {
-        is_login_wayland()
-    }
-
-    fn current_is_wayland(&mut self) -> bool {
-        current_is_wayland()
-    }
-
-    fn get_new_version(&self) -> String {
-        get_new_version()
-    }
-
     fn get_version(&self) -> String {
         get_version()
     }
 
-    fn get_fingerprint(&self) -> String {
-        get_fingerprint()
-    }
-
     fn get_app_name(&self) -> String {
         get_app_name()
-    }
-
-    fn get_software_ext(&self) -> String {
-        #[cfg(windows)]
-        let p = "exe";
-        #[cfg(target_os = "macos")]
-        let p = "dmg";
-        #[cfg(target_os = "linux")]
-        let p = "deb";
-        #[cfg(target_os = "freebsd")]
-        let p = "pkg";
-        p.to_owned()
-    }
-
-    fn get_software_store_path(&self) -> String {
-        let mut p = std::env::temp_dir();
-        let name = crate::SOFTWARE_UPDATE_URL
-            .lock()
-            .unwrap()
-            .split("/")
-            .last()
-            .map(|x| x.to_owned())
-            .unwrap_or(crate::get_app_name());
-        p.push(name);
-        format!("{}", p.to_string_lossy())
     }
 	
 
@@ -1211,10 +1175,6 @@ impl UI {
 
     fn get_lan_peers(&self) -> String {
         serde_json::to_string(&get_lan_peers()).unwrap_or_default()
-    }
-
-    fn get_uuid(&self) -> String {
-        get_uuid()
     }
 
     fn open_url(&self, url: String) {
@@ -1393,10 +1353,6 @@ impl UI {
 		change_id_shared(id, old_id);
     }
 
-    fn post_request(&self, url: String, body: String, header: String) {
-        post_request(url, body, header)
-    }
-
     fn get_request(&self, url: String, header: String) {
         get_request(url, header)
     }
@@ -1412,21 +1368,9 @@ impl UI {
     fn is_xfce(&self) -> bool {
         crate::platform::is_xfce()
     }
-
-     fn has_hwcodec(&self) -> bool {
-         has_hwcodec()
-     }
-
-    fn has_vram(&self) -> bool {
-        has_vram()
-    }
     
     fn get_langs(&self) -> String {
         get_langs()
-    }
-
-    fn video_save_directory(&self, root: bool) -> String {
-        video_save_directory(root)
     }
 
     fn recordings_directory(&self) -> String {
@@ -1529,18 +1473,6 @@ impl UI {
         self.open_url(dir);
     }
 
-    fn handle_relay_id(&self, id: String) -> String {
-        handle_relay_id(&id).to_owned()
-    }
-
-    fn get_login_device_info(&self) -> String {
-        get_login_device_info_json()
-    }
-
-    fn support_remove_wallpaper(&self) -> bool {
-        support_remove_wallpaper()
-    }
-
     fn has_valid_2fa(&self) -> bool {
         has_valid_2fa()
     }
@@ -1572,10 +1504,6 @@ impl UI {
             hbb_common::sodiumoxide::base64::Variant::Original,
         );
         format!("data:image/png;base64,{s}")
-    }
-
-    pub fn check_hwcodec(&self) {
-        check_hwcodec()
     }
                     
     fn get_custom_api_url(&self) -> String {
@@ -1663,18 +1591,20 @@ impl UI {
         }
     }
 
-    fn pick_file(&self) -> String {
-        "".to_string()
+    fn start_invite_link(&self, code: String) -> bool {
+        if refused_while_locked() {
+            return false;
+        }
+        crate::invite_link::start(code);
+        true
     }
 
-    fn check_invite_code(&self, code: String) -> String {
-        match crate::dashboard::check_invite_code(&code) {
-            Ok(()) => String::new(),
-            Err(e) => {
-                let msg = e.to_string();
-                if msg.is_empty() { "Connection failed".to_owned() } else { msg }
-            }
-        }
+    fn invite_link_status(&self) -> String {
+        crate::invite_link::status()
+    }
+
+    fn last_link_refusal(&self) -> String {
+        crate::invite_link::last_refusal()
     }
 
     fn start_invite_file_lookup(&self) {
@@ -1689,17 +1619,8 @@ impl UI {
         String::new()
     }
 
-    fn take_dashboard_link_error(&self) -> String {
-        crate::dashboard::take_link_error()
-    }
-
     fn get_ticket_destination(&self) -> String {
-        let linked = !crate::dashboard::get_dashboard_user_id().is_empty();
-        let contact = if linked {
-            crate::dashboard::fetch_support_contact().unwrap_or(serde_json::json!({}))
-        } else {
-            serde_json::json!({})
-        };
+        let (linked, contact) = crate::dashboard::ticket_destination();
         serde_json::json!({
             "linked": linked,
             "name": contact["name"].as_str().unwrap_or(""),
@@ -1777,36 +1698,34 @@ impl wireui::EventHandler for UI {
         fn install_me(String, String);
         fn is_installed();
         fn is_remote_printing_available();
+        fn is_usb_sharing_available();
         fn is_drm_capture_supported();
         fn unattended_wayland_tip();
         fn is_start_on_boot();
         fn set_start_on_boot(bool);
-        fn is_root();
-        fn is_release();
         fn set_socks(String, String, String, String);
         fn get_socks();
         fn direct_connections_blocker();
-        fn is_share_rdp();
-        fn set_share_rdp(bool);
         fn offers_multi_session();
         fn is_multi_session();
         fn server_settings_locked();
         fn take_server_setting_refused();
         fn set_multi_session(bool);
+        fn offers_shared_mac();
+        fn is_shared_mac();
+        fn shared_mac_managed();
+        fn switch_shared_mac(String, String, String, String);
+        fn open_window_again();
         fn offers_settings_admin_only();
         fn settings_admin_only();
         fn settings_admin_only_by_policy();
         fn set_settings_admin_only(bool);
-        fn is_installed_lower_version();
         fn install_path();
-        fn install_options();
         fn goto_install();
         fn is_process_trusted(bool);
         fn is_can_screen_recording(bool);
         fn is_installed_daemon(bool);
         fn get_error();
-        fn is_login_wayland();
-        fn current_is_wayland();
         fn get_options();
         fn get_option(String);
         fn get_local_option(String);
@@ -1824,14 +1743,10 @@ impl wireui::EventHandler for UI {
         fn request_mac_permission(String);
         fn set_options(Value);
         fn set_option(String, String);
-        fn get_new_version();
         fn get_version();
-        fn get_fingerprint();
         fn show_run_without_install();
         fn run_without_install();
         fn get_app_name();
-        fn get_software_store_path();
-        fn get_software_ext();
         fn open_url(String);
         fn dashboard_devices_available();
         fn dashboard_devices_tab_shown();
@@ -1857,28 +1772,19 @@ impl wireui::EventHandler for UI {
         fn show_in_folder(String);
 		fn run_temp_update();
         fn get_async_job_status();
-        fn post_request(String, String, String);
 		fn get_request(String, String);
         fn create_shortcut(String);
         fn discover();
         fn get_lan_peers();
-        fn get_uuid();
-        fn has_hwcodec();
-        fn has_vram();
         fn get_langs();
-        fn video_save_directory(bool);
         fn recordings_directory();
         fn open_recordings_directory();
-        fn handle_relay_id(String);
-        fn get_login_device_info();
-        fn support_remove_wallpaper();
         fn has_valid_2fa();
         fn generate2fa();
         fn generate_2fa_img_src(String);
         fn get_share_link();
         fn share_link_qr_src();
         fn verify2fa(String);
-        fn check_hwcodec();        
         fn update_notice(bool);
         fn check_for_update_now();
         fn update_latest_version();
@@ -1903,8 +1809,6 @@ impl wireui::EventHandler for UI {
         fn get_dashboard_url();
 		fn set_version_sync();
 		fn copy_text(String);
-        fn get_config_option(String);
-        fn set_config_option(String, String);
         fn get_custom_api_url();
         fn set_custom_api_url(String);
         fn send_peer_invite(String, String, String);
@@ -1914,11 +1818,11 @@ impl wireui::EventHandler for UI {
         fn get_attachments(String);
         fn add_reply(String, String);
         fn upload_attachment(String, String);
-        fn pick_file();
-        fn check_invite_code(String);
+        fn start_invite_link(String);
+        fn invite_link_status();
+        fn last_link_refusal();
         fn start_invite_file_lookup();
         fn take_invite_file_offer();
-        fn take_dashboard_link_error();
         fn get_ticket_reply_counter();
         fn get_ticket_status_counter();
         fn get_ticket_destination();

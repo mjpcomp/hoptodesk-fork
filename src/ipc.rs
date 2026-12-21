@@ -97,7 +97,7 @@ pub fn pin_signed_build(path: &std::path::Path) -> ResultType<std::fs::File> {
 mod ipc_drm;
 
 #[cfg(all(target_os = "linux", feature = "drm"))]
-pub use ipc_drm::{start_drm, DmabufDesc, DrmDisplayInfo};
+pub use ipc_drm::{start_drm, DmabufDesc, DrmDisplayInfo, DrmPlacement};
 
 #[cfg(all(target_os = "linux", feature = "drm"))]
 pub(crate) use ipc_drm::connect_drm;
@@ -220,6 +220,7 @@ pub enum DataKeyboard {
     KeyUp(enigo::Key),
     KeyClick(enigo::Key),
     GetKeyState(enigo::Key),
+    SetLayout(String, String),
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -287,11 +288,33 @@ pub enum DataSessionAgent {
         #[serde(default)]
         record: bool,
     },
+    FilesHello { sid: u32 },
+    Files { conn_id: i32, peer_version: String },
+    FilesReady,
+    TerminalHello { sid: u32 },
+    Terminal { conn_id: i32, service_id: String },
+    TerminalReady,
+    TunnelHello { sid: u32 },
+    Dial { conn_id: i32, address: String },
+    WindowHello { sid: u32 },
+    WindowFor { conn_id: i32, hide: bool },
+    WindowReady,
+    WindowAccepted { uid: u32 },
+    ToolsHello { sid: u32 },
+    Tool { name: String, arguments: String },
+    ToolAnswer { content: Option<String>, error: Option<String> },
+    ToolStarted,
+    TicketHello { sid: u32 },
+    TicketCall { call: String },
+    TicketAnswer { answer: Option<String>, error: Option<String> },
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "t", content = "c")]
 pub enum Data {
+    UsbTake(String),
+    UsbGiveBack(String),
+    UsbDone(String),
     Login {
         id: i32,
         is_file_transfer: bool,
@@ -332,6 +355,10 @@ pub enum Data {
         size: u64,
     },
     FileOfferReceived,
+    UsbDevices {
+        id: i32,
+        names: Vec<String>,
+    },
     TechIdentity {
         id: i32,
         verified: bool,
@@ -412,6 +439,10 @@ pub enum Data {
     LinkDashboardResponse(bool),
     LinkDashboardTimeout,
     DashboardRelinked,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    AllowDashboardLinkAttempt,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    DashboardLinkState(Option<crate::dashboard::LinkState>),
     #[cfg(windows)]
     SyncWinCpuUsage(Option<f64>),
     FileTransferLog((String, String)),
@@ -461,7 +492,7 @@ pub enum Data {
     },
     #[cfg(target_os = "linux")]
     RestartService { name: String, output: Option<String>, error: Option<String> },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     InstallUpdate { request: String, output: Option<String>, error: Option<String> },
     #[cfg(all(target_os = "linux", feature = "drm"))]
     DrmHello { wake: bool },
@@ -472,7 +503,12 @@ pub enum Data {
     #[cfg(all(target_os = "linux", feature = "drm"))]
     DrmDisplaysChanged(Vec<DrmDisplayInfo>),
     #[cfg(all(target_os = "linux", feature = "drm"))]
-    DrmFrame { width: u32, height: u32 },
+    DrmFrame {
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        placement: Option<ipc_drm::DrmPlacement>,
+    },
     #[cfg(all(target_os = "linux", feature = "drm"))]
     DrmFrameDmabuf(DmabufDesc),
     #[cfg(all(target_os = "linux", feature = "drm"))]
@@ -596,6 +632,10 @@ pub(crate) async fn new_secure_main_listener() -> ResultType<Incoming> {
 
 #[cfg(not(target_os = "ios"))]
 pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
+    #[cfg(any(target_os = "linux", all(windows, any(target_arch = "x86_64", target_arch = "x86"))))]
+    if postfix == crate::usb_share::SERVICE_IPC {
+        crate::usb_share::serve::give_back_left_over();
+    }
     loop {
         if let Some(result) = incoming.next().await {
             match result {
@@ -623,14 +663,20 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
                         target_os = "macos"
                     )))]
                     let trusted = true;
+                    #[cfg(any(target_os = "linux", all(windows, any(target_arch = "x86_64", target_arch = "x86"))))]
+                    let peer_uid = stream.peer_uid();
                     let postfix = postfix.to_owned();
                     tokio::spawn(async move {
                         #[cfg(target_os = "linux")]
                         let mut owns_backlight_blank = false;
+                        #[cfg(any(target_os = "linux", all(windows, any(target_arch = "x86_64", target_arch = "x86"))))]
+                        let mut usb_taken: Vec<String> = Vec::new();
                         loop {
                             match stream.next().await {
                                 Err(err) => {
                                     log::trace!("ipc '{}' connection closed: {}", postfix, err);
+                                    #[cfg(any(target_os = "linux", all(windows, any(target_arch = "x86_64", target_arch = "x86"))))]
+                                    crate::usb_share::serve::give_back_taken(std::mem::take(&mut usb_taken));
                                     #[cfg(target_os = "linux")]
                                     if owns_backlight_blank
                                         && crate::privacy_mode::linux_backlight::is_active()
@@ -654,6 +700,11 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
                                         && (standing.trusted_now()
                                             || (standing.shares_session
                                                 && matches!(data, Data::ControlledSessionCount(_))));
+                                    #[cfg(any(target_os = "linux", all(windows, any(target_arch = "x86_64", target_arch = "x86"))))]
+                                    if let Some(reply) = crate::usb_share::serve::answer(&data, trusted, peer_uid, &postfix, &mut usb_taken).await {
+                                        allow_err!(stream.send(&reply).await);
+                                        continue;
+                                    }
                                     #[cfg(windows)]
                                     if trusted
                                         && matches!(data, Data::SyncConfig(None))
@@ -793,6 +844,17 @@ pub async fn notify_dashboard_relinked() -> ResultType<()> {
     let mut conn = connect(1000, "").await?;
     conn.send(&Data::DashboardRelinked).await?;
     Ok(())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tokio::main(flavor = "current_thread")]
+pub async fn dashboard_link_state() -> ResultType<crate::dashboard::LinkState> {
+    let mut conn = connect(1000, "").await?;
+    conn.send(&Data::DashboardLinkState(None)).await?;
+    match conn.next_timeout(1000).await? {
+        Some(Data::DashboardLinkState(Some(state))) => Ok(state),
+        _ => bail!("The service did not answer"),
+    }
 }
 
 #[cfg(windows)]
@@ -994,6 +1056,12 @@ async fn handle(data: Data, stream: &mut Connection, trusted: bool) {
                 log::info!("IPC: DashboardRelinked received, starting dashboard");
                 std::thread::spawn(|| crate::dashboard::start());
             }
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        Data::AllowDashboardLinkAttempt => crate::dashboard::allow_link_attempt_now(),
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        Data::DashboardLinkState(None) => {
+            allow_err!(stream.send(&Data::DashboardLinkState(Some(crate::dashboard::link_state()))).await);
         }
         #[cfg(windows)]
         Data::DashboardRelinkInvite(code) => {
@@ -1633,7 +1701,7 @@ const SOCKET_PATH_LIMIT: usize = 103;
 
 #[cfg(target_os = "macos")]
 fn capture_host_path() -> std::path::PathBuf {
-    crate::device_link::path().with_file_name(CAPTURE_HOST_SOCKET)
+    crate::device_link::folder().join(CAPTURE_HOST_SOCKET)
 }
 
 #[cfg(target_os = "macos")]
@@ -1672,7 +1740,13 @@ pub fn remove_capture_host_socket() {
 }
 
 #[cfg(target_os = "macos")]
-pub async fn connect_capture_host(ms_timeout: u64) -> ResultType<ConnectionTmpl<ConnClient>> {
+pub type CaptureHost = ConnectionTmpl<ConnClient>;
+
+#[cfg(target_os = "macos")]
+pub type ClientLink = ConnectionTmpl<ConnClient>;
+
+#[cfg(target_os = "macos")]
+pub async fn connect_capture_host(ms_timeout: u64) -> ResultType<CaptureHost> {
     use std::os::unix::io::AsRawFd;
     let client = timeout(ms_timeout, Endpoint::connect(capture_host_path())).await??;
     let fd = client.as_raw_fd();
@@ -1957,6 +2031,13 @@ impl Connection {
     }
 }
 
+#[cfg(target_os = "macos")]
+impl<T: std::os::unix::io::AsRawFd> ConnectionTmpl<T> {
+    pub(crate) fn raw_fd(&self) -> std::os::unix::io::RawFd {
+        self.inner.get_ref().as_raw_fd()
+    }
+}
+
 #[cfg(not(target_os = "ios"))]
 impl<T> ConnectionTmpl<T>
 where
@@ -2147,11 +2228,20 @@ pub async fn set_config(name: &str, value: String) -> ResultType<()> {
 
 #[cfg(not(target_os = "ios"))]
 pub fn update_temporary_password() -> ResultType<()> {
+    #[cfg(target_os = "macos")]
+    if crate::shared_mac::mode_on() {
+        crate::ui_interface::ask_shared_host_for_a_new_password();
+        return Ok(());
+    }
     set_config("temporary-password", "".to_owned())
 }
 
 #[cfg(not(target_os = "ios"))]
 pub fn get_permanent_password() -> String {
+    #[cfg(target_os = "macos")]
+    if crate::shared_mac::mode_on() {
+        return String::new();
+    }
     if let Ok(Some(v)) = get_config("permanent-password") {
         Config::set_permanent_password(&v);
         v
@@ -2169,12 +2259,20 @@ pub fn get_fingerprint() -> String {
 
 #[cfg(not(target_os = "ios"))]
 pub fn set_permanent_password(v: String) -> ResultType<()> {
+    #[cfg(target_os = "macos")]
+    if crate::shared_mac::mode_on() {
+        bail!("An administrator sets the password of a shared Mac");
+    }
     Config::set_permanent_password(&v);
     set_config("permanent-password", v)
 }
 
 #[cfg(not(target_os = "ios"))]
 pub fn get_guest_password() -> String {
+    #[cfg(target_os = "macos")]
+    if crate::shared_mac::mode_on() {
+        return String::new();
+    }
     if let Ok(Some(v)) = get_config("guest-password") {
         Config::set_guest_password(&v);
         v
@@ -2185,6 +2283,10 @@ pub fn get_guest_password() -> String {
 
 #[cfg(not(target_os = "ios"))]
 pub fn set_guest_password(v: String) -> ResultType<()> {
+    #[cfg(target_os = "macos")]
+    if crate::shared_mac::mode_on() {
+        bail!("A shared Mac has no guest password");
+    }
     Config::set_guest_password(&v);
     set_config("guest-password", v)
 }
@@ -2252,6 +2354,10 @@ pub fn clear_trusted_devices() {
 
 #[cfg(not(target_os = "ios"))]
 pub fn get_id() -> String {
+    #[cfg(target_os = "macos")]
+    if crate::shared_mac::mode_on() {
+        return crate::shared_mac::shared_id().unwrap_or_default();
+    }
     if let Ok(Some(v)) = get_config("id") {
         // update salt also, so that next time reinstallation not causing first-time auto-login failure
         if let Ok(Some(v2)) = get_config("salt") {

@@ -73,13 +73,15 @@ pub struct Engine {
     // handler). Each raw event of a subscribed class is delivered twice --
     // sinking (type | 0x8000) then bubbling -- like Sciter.
     pub subscriptions: Vec<(NodeKey, i64, SV)>,
-    // Computed styles memoized per (layout epoch, node-states fingerprint) for
+    // Computed styles memoized per (style epoch, node-states fingerprint) for
     // both script reads AND paint. The fingerprint folds :hover/:active/:focus
     // etc. into the key, so state flips invalidate without bumping the layout
     // epoch and an unchanged frame skips selector matching entirely.
     pub computed_cache: Option<((u64, u64), std::rc::Rc<HashMap<NodeKey, crate::engine::style::Computed>>)>,
     pub computed_states: HashMap<NodeKey, u8>,
-    // ::before/::after boxes memoized under the same key (second full selector
+    pub computed_layout_epoch: u64,
+    pub computed_inline: HashMap<NodeKey, u64>,
+    // ::before/::after boxes memoized per layout epoch (second full selector
     // pass otherwise re-ran every paint).
     pub pseudo_cache: Option<((u64, u64), std::rc::Rc<HashMap<NodeKey, Vec<crate::engine::style::PseudoBox>>>)>,
     // Ancestor chain of the currently hovered node; lets mousemove diff the
@@ -156,6 +158,8 @@ impl Engine {
             subscriptions: Vec::new(),
             computed_cache: None,
             computed_states: HashMap::new(),
+            computed_layout_epoch: 0,
+            computed_inline: HashMap::new(),
             pseudo_cache: None,
             hover_chain: Vec::new(),
             fg_overlays: Vec::new(),
@@ -596,7 +600,7 @@ impl NativeObj for StyleNative {
             if matches!(value, SV::Undefined | SV::Null) {
                 if node.inline_style.iter().any(|(p, _)| *p == prop) {
                     node.inline_style.retain(|(p, _)| *p != prop);
-                    super::dom::bump_layout_epoch();
+                    super::dom::bump_inline_style_epoch();
                 }
                 return true;
             }
@@ -605,11 +609,11 @@ impl NativeObj for StyleNative {
                 Some(slot) if slot.1 == val => {}
                 Some(slot) => {
                     slot.1 = val;
-                    super::dom::bump_layout_epoch();
+                    super::dom::bump_inline_style_epoch();
                 }
                 None => {
                     node.inline_style.push((prop, val));
-                    super::dom::bump_layout_epoch();
+                    super::dom::bump_inline_style_epoch();
                 }
             }
         }
@@ -1121,16 +1125,7 @@ impl NativeObj for ElementNative {
             "text" => {
                 let text = to_display(&value);
                 let mut engine = self.engine.borrow_mut();
-                let unchanged = engine.doc.arena.get(self.key).map_or(false, |n| {
-                    n.children.len() == 1
-                        && engine
-                            .doc
-                            .arena
-                            .get(n.children[0])
-                            .and_then(|c| c.text_content())
-                            == Some(text.as_str())
-                });
-                if unchanged {
+                if engine.doc.replace_sole_text(self.key, &text) {
                     return true;
                 }
                 engine.doc.clear_children(self.key);
@@ -2903,12 +2898,15 @@ pub fn request_quit() {
 }
 
 pub fn take_view_close() -> bool {
-    let tl = VIEW_CLOSE_REQUESTED.with(|c| c.replace(false));
+    VIEW_CLOSE_REQUESTED.with(|c| c.replace(false))
+}
+
+pub fn take_quit_request() -> bool {
     if QUIT_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
         CLOSE_BUTTON_PRESSED.with(|c| c.set(false));
         return true;
     }
-    tl
+    false
 }
 
 thread_local! {
@@ -3929,6 +3927,29 @@ pub fn edit_menu_hover(engine: &EngineRef, hit: Option<NodeKey>) -> bool {
 }
 
 // Apply a click while the edit menu is open. Returns true when handled.
+pub fn edit_menu_click_notify(interp: &mut Interp, engine: &EngineRef, hit: Option<NodeKey>) -> bool {
+    let before = {
+        let e = engine.borrow();
+        e.edit_menu.and_then(|(input, _)| {
+            e.doc.arena.get(input).map(|n| (input, Zeroizing::new(n.attr("value").unwrap_or("").to_string())))
+        })
+    };
+    let handled = edit_menu_click(engine, hit);
+    if let Some((input, value)) = before {
+        let edited = engine
+            .borrow()
+            .doc
+            .arena
+            .get(input)
+            .map_or(false, |n| n.attr("value").unwrap_or("") != value.as_str());
+        if edited {
+            dispatch_dom_event(interp, engine, "change", input).ok();
+            drain_events(interp, engine);
+        }
+    }
+    handled
+}
+
 pub fn edit_menu_click(engine: &EngineRef, hit: Option<NodeKey>) -> bool {
     let input = match engine.borrow().edit_menu {
         Some((i, _)) => i,
@@ -4860,22 +4881,22 @@ pub fn cached_computed_styles(
     engine: &EngineRef,
 ) -> std::rc::Rc<HashMap<NodeKey, crate::engine::style::Computed>> {
     let (fingerprint, states) = stateful_nodes(&engine.borrow().doc);
-    let key = (super::dom::layout_epoch(), fingerprint);
+    let key = (super::dom::style_epoch(), fingerprint);
+    let layout_epoch = super::dom::layout_epoch();
     {
         let e = engine.borrow();
         if let Some((k, m)) = &e.computed_cache {
-            if *k == key {
+            if *k == key && e.computed_layout_epoch == layout_epoch {
                 return m.clone();
             }
         }
     }
+    let inline = style_input_hashes(&engine.borrow().doc);
     let previous = engine.borrow_mut().computed_cache.take();
     if let Some((prev_key, prev)) = previous {
         if prev_key.0 == key.0 {
-            if let Some(m) = restyle_state_change(engine, prev, &states) {
-                let mut e = engine.borrow_mut();
-                e.computed_cache = Some((key, m.clone()));
-                e.computed_states = states;
+            if let Some(m) = restyle_changed_nodes(engine, prev, &states, &inline) {
+                store_computed(engine, key, m.clone(), states, inline, layout_epoch);
                 return m;
             }
         }
@@ -4884,17 +4905,54 @@ pub fn cached_computed_styles(
         let e = engine.borrow();
         std::rc::Rc::new(super::style::compute_styles(&e.doc, &e.sheets))
     };
-    engine.borrow_mut().computed_cache = Some((key, m.clone()));
-    engine.borrow_mut().computed_states = states;
+    store_computed(engine, key, m.clone(), states, inline, layout_epoch);
     m
+}
+
+fn store_computed(
+    engine: &EngineRef,
+    key: (u64, u64),
+    m: std::rc::Rc<HashMap<NodeKey, crate::engine::style::Computed>>,
+    states: HashMap<NodeKey, u8>,
+    inline: HashMap<NodeKey, u64>,
+    layout_epoch: u64,
+) {
+    let mut e = engine.borrow_mut();
+    e.computed_cache = Some((key, m));
+    e.computed_states = states;
+    e.computed_inline = inline;
+    e.computed_layout_epoch = layout_epoch;
+}
+
+fn style_input_hashes(doc: &super::dom::Document) -> HashMap<NodeKey, u64> {
+    use std::hash::{Hash, Hasher};
+    doc.arena
+        .iter()
+        .filter(|(_, n)| !n.inline_style.is_empty() || !n.attrs.is_empty())
+        .map(|(k, n)| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            n.inline_style.hash(&mut h);
+            let secret = n.attr("type").map_or(false, |t| t.eq_ignore_ascii_case("password"));
+            for (name, value) in &n.attrs {
+                name.hash(&mut h);
+                if secret && name.eq_ignore_ascii_case("value") {
+                    value.is_empty().hash(&mut h);
+                } else {
+                    value.hash(&mut h);
+                }
+            }
+            (k, h.finish())
+        })
+        .collect()
 }
 
 const MAX_INCREMENTAL_RESTYLE_NODES: usize = 64;
 
-fn restyle_state_change(
+fn restyle_changed_nodes(
     engine: &EngineRef,
     prev: std::rc::Rc<HashMap<NodeKey, crate::engine::style::Computed>>,
     states: &HashMap<NodeKey, u8>,
+    inline: &HashMap<NodeKey, u64>,
 ) -> Option<std::rc::Rc<HashMap<NodeKey, crate::engine::style::Computed>>> {
     let e = engine.borrow();
     let mut changed: Vec<NodeKey> = Vec::new();
@@ -4908,7 +4966,20 @@ fn restyle_state_change(
             changed.push(*k);
         }
     }
-    if changed.is_empty() || changed.len() > MAX_INCREMENTAL_RESTYLE_NODES {
+    for (k, h) in inline {
+        if e.computed_inline.get(k) != Some(h) {
+            changed.push(*k);
+        }
+    }
+    for k in e.computed_inline.keys() {
+        if !inline.contains_key(k) {
+            changed.push(*k);
+        }
+    }
+    if changed.is_empty() {
+        return Some(prev);
+    }
+    if changed.len() > MAX_INCREMENTAL_RESTYLE_NODES {
         return None;
     }
     let mut roots: Vec<NodeKey> = Vec::new();
@@ -4936,9 +5007,7 @@ fn restyle_state_change(
     });
     let mut rc = prev;
     let out = std::rc::Rc::make_mut(&mut rc);
-    for root in roots {
-        super::style::recompute_subtree(&e.doc, &e.sheets, root, out);
-    }
+    super::style::recompute_subtrees(&e.doc, &e.sheets, &roots, out);
     super::style::apply_table_columns_public(&e.doc, out);
     Some(rc)
 }
@@ -7188,7 +7257,41 @@ pub(crate) fn max_scroll_of(
     if let Some(h) = e.textarea_content_h.get(&k) {
         content_bottom = content_bottom.max(cy + h + TEXTAREA_PAD * 2.0);
     }
-    (content_bottom - (cy + ch).min(viewport_h)).max(0.0)
+    let (offset, clip_bottom) = ancestor_scroll_view(e, styles, rects, k, viewport_h);
+    (content_bottom - offset - (cy + ch - offset).min(clip_bottom)).max(0.0)
+}
+
+fn ancestor_scroll_view(
+    e: &Engine,
+    styles: &HashMap<NodeKey, crate::engine::style::Computed>,
+    rects: &std::collections::HashMap<NodeKey, (f32, f32, f32, f32)>,
+    k: NodeKey,
+    viewport_h: f32,
+) -> (f32, f32) {
+    let mut carriers: Vec<(NodeKey, f32, bool)> = Vec::new();
+    let mut cur = e.doc.arena.get(k).and_then(|n| n.parent);
+    while let Some(p) = cur {
+        let node = match e.doc.arena.get(p) {
+            Some(n) => n,
+            None => break,
+        };
+        let style = styles.get(&p);
+        if style.map_or(false, |s| s.scroll_y || s.overflow_hidden) {
+            carriers.push((p, node.scroll_top, style.map_or(false, |s| s.scroll_y)));
+        }
+        cur = node.parent;
+    }
+    let mut clip_bottom = viewport_h;
+    let mut offset_above = 0.0;
+    for &(p, scroll_top, clips) in carriers.iter().rev() {
+        if clips {
+            if let Some(&(_, py, _, ph)) = rects.get(&p) {
+                clip_bottom = clip_bottom.min(py + ph - offset_above);
+            }
+        }
+        offset_above += scroll_top;
+    }
+    (offset_above, clip_bottom)
 }
 
 pub const SCROLLBAR_W: f32 = 10.0;

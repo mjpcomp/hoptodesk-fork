@@ -881,7 +881,8 @@ fn setup_encoder(
         &c,
         name.to_string(),
         quality,
-        client_record || record_incoming,
+        client_record || record_incoming || crate::server::connection::stream_must_be_recordable(),
+        crate::server::connection::stream_must_be_recordable(),
         last_portable_service_running,
         source,
     );
@@ -898,16 +899,19 @@ fn get_encoder_config(
     _name: String,
     quality: f32,
     record: bool,
+    vpx_only: bool,
     _portable_service: bool,
     _source: VideoSource,
 ) -> EncoderCfg {
+    #[cfg(not(feature = "nativecodec"))]
+    let _ = vpx_only;
     // https://www.wowza.com/community/t/the-correct-keyframe-interval-in-obs-studio/95162
     let keyframe_interval = if record { Some(240) } else { None };
     let negotiated_codec = Encoder::negotiated_codec();
     match negotiated_codec {
         CodecFormat::H264 | CodecFormat::H265 => {
             #[cfg(feature = "nativecodec")]
-            if let Some(hw) = HwRamEncoder::try_get(negotiated_codec) {
+            if let Some(hw) = HwRamEncoder::try_get(negotiated_codec).filter(|_| !vpx_only) {
                 return EncoderCfg::HWRAM(HwRamEncoderConfig {
                     name: hw.name,
                     mc_name: hw.mc_name,
@@ -1328,7 +1332,7 @@ fn try_broadcast_display_changed(
         cap.current,
         (cap.origin.0, cap.origin.1, cap.width, cap.height),
     ) {
-        log::info!("Display {} changed", display);
+        log::info!("Display {:?} changed", display);
         if broadcast_switch_display(sp, display_idx, display)? {
             bail!("SWITCH");
         }

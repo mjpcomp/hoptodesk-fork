@@ -1,4 +1,4 @@
-use crate::ipc::{connect_drm, Data, DrmDisplayInfo};
+use crate::ipc::{connect_drm, Data, DrmDisplayInfo, DrmPlacement};
 use hbb_common::{anyhow::anyhow, bail, log, message_proto::DisplayInfo, tokio, ResultType};
 use scrap::drm_render::RenderConverter;
 use scrap::drmtap_dl::drmtap_dmabuf_desc;
@@ -19,20 +19,29 @@ const HANDSHAKE_WAIT_MS: u64 = DRM_CONNECT_TIMEOUT_MS + DISPLAY_LIST_TIMEOUT_MS 
 
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
+type SlotFrame = (usize, usize, Pixfmt, Vec<u8>, Option<DrmPlacement>);
+
 struct FrameSlot {
 
-    latest: Option<(usize, usize, Pixfmt, Vec<u8>)>,
+    latest: Option<SlotFrame>,
 
     free: [Option<Vec<u8>>; 2],
     ended: Option<String>,
 }
 
 impl FrameSlot {
-    fn publish(&mut self, w: usize, h: usize, fmt: Pixfmt, buf: Vec<u8>) {
-        if let Some((.., old)) = self.latest.take() {
+    fn publish(
+        &mut self,
+        w: usize,
+        h: usize,
+        fmt: Pixfmt,
+        buf: Vec<u8>,
+        placement: Option<DrmPlacement>,
+    ) {
+        if let Some((_, _, _, old, _)) = self.latest.take() {
             self.recycle(old);
         }
-        self.latest = Some((w, h, fmt, buf));
+        self.latest = Some((w, h, fmt, buf, placement));
     }
 
     fn recycle(&mut self, buf: Vec<u8>) {
@@ -64,6 +73,59 @@ pub struct IpcDrmCapturer {
     cur_fmt: Pixfmt,
     got_frame: bool,
     saved_raw_data: Vec<u8>,
+}
+
+fn compose_partial(
+    canvas: &mut Vec<u8>,
+    session: (usize, usize),
+    placement: Option<&DrmPlacement>,
+    fmt: Pixfmt,
+    base: Option<&[u8]>,
+    part: &[u8],
+    part_size: (usize, usize),
+) -> bool {
+    let Some(placement) = placement else {
+        return false;
+    };
+    let Some((x, y)) = placement.origin else {
+        return false;
+    };
+    if (placement.canvas_w as usize, placement.canvas_h as usize) != session
+        || !matches!(fmt, Pixfmt::BGRA | Pixfmt::RGBA)
+    {
+        return false;
+    }
+    let (sw, sh) = session;
+    let (pw, ph) = part_size;
+    let (Some(canvas_len), Some(part_len)) = (
+        sw.checked_mul(sh).and_then(|n| n.checked_mul(4)),
+        pw.checked_mul(ph).and_then(|n| n.checked_mul(4)),
+    ) else {
+        return false;
+    };
+    if part.len() < part_len {
+        return false;
+    }
+    canvas.clear();
+    match base {
+        Some(base) if base.len() == canvas_len => canvas.extend_from_slice(base),
+        _ => canvas.resize(canvas_len, 0),
+    }
+    let (x, y) = (x as i64, y as i64);
+    let left = x.max(0);
+    let top = y.max(0);
+    let right = (x + pw as i64).min(sw as i64);
+    let bottom = (y + ph as i64).min(sh as i64);
+    if left >= right || top >= bottom {
+        return true;
+    }
+    let row_bytes = (right - left) as usize * 4;
+    for row in top..bottom {
+        let src = ((row - y) as usize * pw + (left - x) as usize) * 4;
+        let dst = (row as usize * sw + left as usize) * 4;
+        canvas[dst..dst + row_bytes].copy_from_slice(&part[src..src + row_bytes]);
+    }
+    true
 }
 
 fn connector_key(d: &DrmDisplayInfo) -> String {
@@ -227,6 +289,32 @@ impl IpcDrmCapturer {
         ))
     }
 
+    fn fill_to_session(
+        &self,
+        w: usize,
+        h: usize,
+        fmt: Pixfmt,
+        buf: Vec<u8>,
+        placement: Option<DrmPlacement>,
+    ) -> (usize, usize, Vec<u8>) {
+        let Some(session) = self.session_size else {
+            return (w, h, buf);
+        };
+        if (w, h) == session || placement.is_none() {
+            return (w, h, buf);
+        }
+        let base = (self.got_frame && (self.cur_w, self.cur_h) == session && self.cur_fmt == fmt)
+            .then_some(self.cur.as_slice());
+        let mut canvas = self.shared.slot.lock().unwrap().take_free().unwrap_or_default();
+        if compose_partial(&mut canvas, session, placement.as_ref(), fmt, base, &buf, (w, h)) {
+            self.shared.slot.lock().unwrap().recycle(buf);
+            (session.0, session.1, canvas)
+        } else {
+            self.shared.slot.lock().unwrap().recycle(canvas);
+            (w, h, buf)
+        }
+    }
+
     fn note_session_without_frame(&self) {
         let Some(key) = self.connector.clone() else {
             log::debug!(
@@ -277,8 +365,9 @@ impl TraitCapturer for IpcDrmCapturer {
                     self.shared.cv.wait_timeout(slot, deadline - now).unwrap();
                 slot = guard;
             }
-            if let Some((w, h, fmt, buf)) = slot.latest.take() {
+            if let Some((w, h, fmt, buf, placement)) = slot.latest.take() {
                 drop(slot);
+                let (w, h, buf) = self.fill_to_session(w, h, fmt, buf, placement);
 
                 if self.session_size.is_some_and(|(sw, sh)| (w, h) != (sw, sh)) {
                     self.shared.slot.lock().unwrap().recycle(buf);
@@ -491,7 +580,7 @@ async fn recv_thread(
                         buf.clear();
                         buf.extend_from_slice(data);
                         let mut slot = shared.slot.lock().unwrap();
-                        slot.publish(w as usize, h as usize, fmt, buf);
+                        slot.publish(w as usize, h as usize, fmt, buf, desc.placement);
                         shared.cv.notify_one();
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
@@ -505,7 +594,11 @@ async fn recv_thread(
                     break format!("frame ack: {err}");
                 }
             }
-            Data::DrmFrame { width, height } => {
+            Data::DrmFrame {
+                width,
+                height,
+                placement,
+            } => {
 
                 if width == 0 || height == 0 {
                     break format!("cpu frame: degenerate geometry {width}x{height}");
@@ -524,7 +617,7 @@ async fn recv_thread(
                             );
                         }
                         let mut slot = shared.slot.lock().unwrap();
-                        slot.publish(width as usize, height as usize, Pixfmt::BGRA, buf);
+                        slot.publish(width as usize, height as usize, Pixfmt::BGRA, buf, placement);
                         shared.cv.notify_one();
                     }
                     Ok(Err(err)) => break format!("frame body: {err}"),
@@ -1426,7 +1519,121 @@ mod drm_capturer_tests {
         buf.resize(w * h * 4, 0);
         buf[..head.len()].copy_from_slice(head);
         let mut slot = c.shared.slot.lock().unwrap();
-        slot.publish(w, h, Pixfmt::BGRA, buf);
+        slot.publish(w, h, Pixfmt::BGRA, buf, None);
+    }
+
+    fn put_placed_frame(c: &IpcDrmCapturer, w: usize, h: usize, fill: u8, placement: DrmPlacement) {
+        let mut slot = c.shared.slot.lock().unwrap();
+        slot.publish(w, h, Pixfmt::BGRA, vec![fill; w * h * 4], Some(placement));
+    }
+
+    fn frame_bytes(c: &mut IpcDrmCapturer) -> io::Result<(usize, usize, Vec<u8>)> {
+        use scrap::TraitPixelBuffer;
+        match c.frame(Duration::from_millis(50))? {
+            Frame::PixelBuffer(pb) => Ok((pb.width(), pb.height(), pb.data().to_vec())),
+            _ => panic!("drm frames are pixel buffers"),
+        }
+    }
+
+    fn pixel(frame: &[u8], width: usize, x: usize, y: usize) -> u8 {
+        frame[(y * width + x) * 4]
+    }
+
+    #[test]
+    fn a_window_layer_is_drawn_over_the_last_full_frame() {
+        let mut c = capturer_named(Some((8, 6)), Some("test:partial-over-last"));
+        c.shared
+            .slot
+            .lock()
+            .unwrap()
+            .publish(8, 6, Pixfmt::BGRA, vec![1; 8 * 6 * 4], None);
+        assert!(frame_bytes(&mut c).is_ok());
+        put_placed_frame(&c, 8, 4, 9, DrmPlacement { canvas_w: 8, canvas_h: 6, origin: Some((0, 2)) });
+        let (w, h, data) = frame_bytes(&mut c).expect("a placed layer is a frame, not a rebuild");
+        assert_eq!((w, h), (8, 6));
+        assert_eq!(pixel(&data, 8, 0, 0), 1, "the strip the layer does not cover keeps the last frame");
+        assert_eq!(pixel(&data, 8, 7, 1), 1);
+        assert_eq!(pixel(&data, 8, 0, 2), 9, "the layer lands at its origin");
+        assert_eq!(pixel(&data, 8, 7, 5), 9);
+        assert!(c.got_frame);
+        assert_eq!(zero_frame_streak_of(&c), 0);
+    }
+
+    #[test]
+    fn a_first_frame_that_is_a_placed_layer_starts_on_black() {
+        let mut c = capturer_named(Some((8, 6)), Some("test:partial-first"));
+        put_placed_frame(&c, 8, 4, 9, DrmPlacement { canvas_w: 8, canvas_h: 6, origin: Some((0, 0)) });
+        let (w, h, data) = frame_bytes(&mut c).expect("a placed first layer must not count as no frame");
+        assert_eq!((w, h), (8, 6));
+        assert_eq!(pixel(&data, 8, 3, 3), 9);
+        assert_eq!(pixel(&data, 8, 3, 5), 0, "nothing is known about the rest yet, so it is black");
+        assert!(c.got_frame);
+        assert_eq!(zero_frame_streak_of(&c), 0);
+    }
+
+    #[test]
+    fn a_layer_with_no_known_origin_rebuilds() {
+        let mut c = capturer_named(Some((8, 6)), Some("test:partial-no-origin"));
+        put_frame_bytes(&c, 8, 6, &[5]);
+        assert!(frame_bytes(&mut c).is_ok());
+        put_placed_frame(&c, 8, 4, 9, DrmPlacement { canvas_w: 8, canvas_h: 6, origin: None });
+        let err = match c.frame(Duration::from_millis(50)) {
+            Err(e) => e,
+            Ok(_) => panic!("a scaled or cropped layer cannot be placed, so it rebuilds"),
+        };
+        assert!(err.to_string().contains("changed geometry mid-session"));
+    }
+
+    #[test]
+    fn a_first_frame_with_no_known_origin_is_not_black() {
+        let mut c = capturer_named(Some((8, 6)), Some("test:partial-no-origin-first"));
+        put_placed_frame(&c, 8, 4, 9, DrmPlacement { canvas_w: 8, canvas_h: 6, origin: None });
+        let err = match c.frame(Duration::from_millis(50)) {
+            Err(e) => e,
+            Ok(_) => panic!("a black first frame hides the screen instead of falling back"),
+        };
+        assert!(err.to_string().contains("never matched its advertised geometry"));
+    }
+
+    #[test]
+    fn a_layer_for_another_screen_size_still_rebuilds() {
+        let mut c = capturer_named(Some((8, 6)), Some("test:partial-mode-change"));
+        put_frame(&c, 8, 6);
+        assert!(frame_bytes(&mut c).is_ok());
+        put_placed_frame(&c, 4, 3, 9, DrmPlacement { canvas_w: 4, canvas_h: 4, origin: Some((0, 0)) });
+        let err = match c.frame(Duration::from_millis(50)) {
+            Err(e) => e,
+            Ok(_) => panic!("a different screen size is a real geometry change"),
+        };
+        assert!(err.to_string().contains("changed geometry mid-session"));
+    }
+
+    #[test]
+    fn a_layer_partly_off_screen_is_clipped() {
+        let placement = DrmPlacement { canvas_w: 4, canvas_h: 3, origin: Some((-2, 2)) };
+        let mut canvas = Vec::new();
+        let part = [7u8; 4 * 3 * 4];
+        assert!(compose_partial(&mut canvas, (4, 3), Some(&placement), Pixfmt::BGRA, None, &part, (4, 3)));
+        assert_eq!(canvas.len(), 4 * 3 * 4);
+        assert_eq!(pixel(&canvas, 4, 0, 2), 7);
+        assert_eq!(pixel(&canvas, 4, 1, 2), 7);
+        assert_eq!(pixel(&canvas, 4, 2, 2), 0);
+        assert_eq!(pixel(&canvas, 4, 0, 1), 0);
+
+        let far = DrmPlacement { canvas_w: 4, canvas_h: 3, origin: Some((i32::MAX, i32::MIN)) };
+        assert!(compose_partial(&mut canvas, (4, 3), Some(&far), Pixfmt::BGRA, None, &part, (4, 3)));
+        assert!(canvas.iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn compose_refuses_what_it_cannot_place() {
+        let mut canvas = Vec::new();
+        let part = [7u8; 4 * 2 * 4];
+        let fits = DrmPlacement { canvas_w: 4, canvas_h: 3, origin: Some((0, 0)) };
+        assert!(!compose_partial(&mut canvas, (4, 3), None, Pixfmt::BGRA, None, &part, (4, 2)));
+        assert!(!compose_partial(&mut canvas, (8, 3), Some(&fits), Pixfmt::BGRA, None, &part, (4, 2)));
+        assert!(!compose_partial(&mut canvas, (4, 3), Some(&fits), Pixfmt::I420, None, &part, (4, 2)));
+        assert!(!compose_partial(&mut canvas, (4, 3), Some(&fits), Pixfmt::BGRA, None, &part[..8], (4, 2)));
     }
 
     #[test]
@@ -1620,7 +1827,7 @@ mod drm_capturer_tests {
                 .unwrap()
                 .latest
                 .as_ref()
-                .map(|(.., b)| b.as_ptr()),
+                .map(|(_, _, _, b, _)| b.as_ptr()),
             recycled,
             "the receive path must refill the recycled buffer rather than allocate"
         );

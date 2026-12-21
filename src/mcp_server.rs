@@ -675,12 +675,76 @@ fn handle_tools_call(request: &Value) -> Value {
         crate::local_activity::remote_input();
     }
 
-    let result = match tool_name {
+    let result = tool_gate(tool_name).and_then(|()| run_tool_where_it_belongs(tool_name, arguments));
+    if injects_input {
+        crate::local_activity::remote_input();
+    }
+
+    if !matches!(tool_name, "start_recording" | "stop_recording" | "replay_workflow" | "screen_preview") {
+        if let Ok(mut state) = WORKFLOW_STATE.lock() {
+            if state.recording {
+                let elapsed = state.start_time
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(0);
+                state.steps.push(WorkflowStep {
+                    tool_name: tool_name.to_string(),
+                    arguments: arguments.clone(),
+                    timestamp_ms: elapsed,
+                });
+            }
+        }
+    }
+
+    match result {
+        Ok(content) => json!({
+            "jsonrpc": "2.0",
+            "result": { "content": content }
+        }),
+        Err(msg) => json!({
+            "jsonrpc": "2.0",
+            "result": {
+                "content": [{ "type": "text", "text": format!("Error: {}", msg) }],
+                "isError": true
+            }
+        }),
+    }
+}
+
+fn tool_gate(tool_name: &str) -> Result<(), String> {
+    match tool_name {
         "list_local_files" | "read_local_file" | "upload_file_to_url" | "download_file_from_url"
             if !file_transfer_allowed() =>
         {
             Err(FILE_TRANSFER_OFF.to_string())
         }
+        _ => Ok(()),
+    }
+}
+
+fn run_tool_where_it_belongs(tool_name: &str, arguments: &Value) -> Result<Value, String> {
+    #[cfg(target_os = "macos")]
+    if crate::shared_mac::is_host() {
+        return crate::server::shared_tools::run(tool_name, arguments);
+    }
+    run_tool(tool_name, arguments)
+}
+
+fn runs_the_shared_host() -> bool {
+    #[cfg(target_os = "macos")]
+    return crate::shared_mac::is_host();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+fn root_decided_the_gates() -> bool {
+    #[cfg(target_os = "macos")]
+    return crate::shared_mac::mode_on() && crate::common::is_session_agent();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+pub(crate) fn run_tool(tool_name: &str, arguments: &Value) -> Result<Value, String> {
+    match tool_name {
         "screenshot" => tool_screenshot(arguments),
         "screen_preview" => tool_screen_preview(arguments),
         "get_window_list" => tool_get_window_list(),
@@ -703,6 +767,7 @@ fn handle_tools_call(request: &Value) -> Value {
         "session_clipboard" => tool_session_input("clipboard", arguments),
         "session_resolution" => tool_session_input("resolution", arguments),
         "session_virtual_display" => tool_session_input("virtual_display", arguments),
+        "session_usb_devices" => tool_session_input("usb", arguments),
         "transfer_file" => tool_transfer_file(arguments),
         "open_tunnel" => tool_open_tunnel(arguments),
         "set_remote_printer" => tool_set_remote_printer(arguments),
@@ -743,38 +808,6 @@ fn handle_tools_call(request: &Value) -> Value {
         "android_global_action" => tool_android_global_action(arguments),
         "android_tap" => tool_android_tap(arguments),
         _ => Err(format!("Unknown tool: {}", tool_name)),
-    };
-    if injects_input {
-        crate::local_activity::remote_input();
-    }
-
-    if !matches!(tool_name, "start_recording" | "stop_recording" | "replay_workflow" | "screen_preview") {
-        if let Ok(mut state) = WORKFLOW_STATE.lock() {
-            if state.recording {
-                let elapsed = state.start_time
-                    .map(|t| t.elapsed().as_millis() as u64)
-                    .unwrap_or(0);
-                state.steps.push(WorkflowStep {
-                    tool_name: tool_name.to_string(),
-                    arguments: arguments.clone(),
-                    timestamp_ms: elapsed,
-                });
-            }
-        }
-    }
-
-    match result {
-        Ok(content) => json!({
-            "jsonrpc": "2.0",
-            "result": { "content": content }
-        }),
-        Err(msg) => json!({
-            "jsonrpc": "2.0",
-            "result": {
-                "content": [{ "type": "text", "text": format!("Error: {}", msg) }],
-                "isError": true
-            }
-        }),
     }
 }
 
@@ -829,7 +862,7 @@ fn tool_screen_preview(args: &Value) -> Result<Value, String> {
     if !crate::platform::macos::is_can_screen_recording(false) {
         return Err(PREVIEW_NOT_SUPPORTED.to_string());
     }
-    if crate::server::Connection::click_approval_required() {
+    if !root_decided_the_gates() && crate::server::Connection::click_approval_required() {
         return Err(PREVIEW_NEEDS_APPROVAL.to_string());
     }
     let max_width = args["max_width"].as_u64().unwrap_or(PREVIEW_DEFAULT_WIDTH).clamp(160, 1280) as u32;
@@ -1318,7 +1351,7 @@ fn tool_get_window_list() -> Result<Value, String> {
 }
 
 fn tool_mouse_click(args: &Value) -> Result<Value, String> {
-    use enigo::{Enigo, MouseButton, MouseControllable};
+    use enigo::{MouseButton, MouseControllable};
 
     let x = args["x"].as_i64().ok_or("Missing x")? as i32;
     let y = args["y"].as_i64().ok_or("Missing y")? as i32;
@@ -1331,7 +1364,7 @@ fn tool_mouse_click(args: &Value) -> Result<Value, String> {
         _ => MouseButton::Left,
     };
 
-    let mut enigo = Enigo::new();
+    let mut enigo = input_enigo();
     enigo.mouse_move_to(x, y);
     std::thread::sleep(Duration::from_millis(10));
     enigo.mouse_click(button);
@@ -1344,96 +1377,65 @@ fn tool_mouse_click(args: &Value) -> Result<Value, String> {
 }
 
 fn tool_mouse_move(args: &Value) -> Result<Value, String> {
-    use enigo::{Enigo, MouseControllable};
+    use enigo::MouseControllable;
 
     let x = args["x"].as_i64().ok_or("Missing x")? as i32;
     let y = args["y"].as_i64().ok_or("Missing y")? as i32;
 
-    let mut enigo = Enigo::new();
+    let mut enigo = input_enigo();
     enigo.mouse_move_to(x, y);
 
     Ok(json!([{ "type": "text", "text": format!("Moved mouse to ({}, {})", x, y) }]))
 }
 
 fn tool_type_text(args: &Value) -> Result<Value, String> {
-    use enigo::{Enigo, KeyboardControllable};
+    use enigo::KeyboardControllable;
 
     let text = args["text"].as_str().ok_or("Missing text")?;
-    let mut enigo = Enigo::new();
+    let mut enigo = input_enigo();
     enigo.key_sequence(text);
 
     Ok(json!([{ "type": "text", "text": format!("Typed {} characters", text.len()) }]))
 }
 
 fn tool_key_press(args: &Value) -> Result<Value, String> {
-    use enigo::{Enigo, Key, KeyboardControllable};
+    use enigo::KeyboardControllable;
 
     let key_str = args["key"].as_str().ok_or("Missing key")?;
-    let modifiers = args["modifiers"]
+    let modifier_names = args["modifiers"]
         .as_array()
         .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>())
         .unwrap_or_default();
-
-    let key = match key_str.to_lowercase().as_str() {
-        "return" | "enter" => Key::Return,
-        "escape" | "esc" => Key::Escape,
-        "tab" => Key::Tab,
-        "backspace" => Key::Backspace,
-        "delete" => Key::Delete,
-        "up" => Key::UpArrow,
-        "down" => Key::DownArrow,
-        "left" => Key::LeftArrow,
-        "right" => Key::RightArrow,
-        "home" => Key::Home,
-        "end" => Key::End,
-        "pageup" => Key::PageUp,
-        "pagedown" => Key::PageDown,
-        "space" => Key::Space,
-        "f1" => Key::F1,
-        "f2" => Key::F2,
-        "f3" => Key::F3,
-        "f4" => Key::F4,
-        "f5" => Key::F5,
-        "f6" => Key::F6,
-        "f7" => Key::F7,
-        "f8" => Key::F8,
-        "f9" => Key::F9,
-        "f10" => Key::F10,
-        "f11" => Key::F11,
-        "f12" => Key::F12,
-        s if s.len() == 1 => Key::Layout(s.chars().next().unwrap()),
-        _ => return Err(format!("Unknown key: {}", key_str)),
+    let (modifiers, key) = parse_key_combo(key_str, &modifier_names)?;
+    let (to_press, key_is_held) = {
+        let held = HELD_KEYS.lock().unwrap();
+        let to_press: Vec<enigo::Key> = modifiers.iter().copied().filter(|m| !held.contains(m)).collect();
+        (to_press, held.contains(&key))
     };
 
-    let mut enigo = Enigo::new();
-
-    for m in &modifiers {
-        let _ = match m.to_lowercase().as_str() {
-            "ctrl" | "control" => enigo.key_down(Key::Control),
-            "alt" => enigo.key_down(Key::Alt),
-            "shift" => enigo.key_down(Key::Shift),
-            "meta" | "super" | "win" | "cmd" => enigo.key_down(Key::Meta),
-            _ => Ok(()),
-        };
+    let mut enigo = enigo::Enigo::new();
+    for (i, m) in to_press.iter().enumerate() {
+        apply_held_flags(&mut enigo, &to_press[..=i]);
+        let _ = enigo.key_down(*m);
     }
-
-    enigo.key_click(key);
-
-    for m in modifiers.iter().rev() {
-        match m.to_lowercase().as_str() {
-            "ctrl" | "control" => enigo.key_up(Key::Control),
-            "alt" => enigo.key_up(Key::Alt),
-            "shift" => enigo.key_up(Key::Shift),
-            "meta" | "super" | "win" | "cmd" => enigo.key_up(Key::Meta),
-            _ => {}
-        }
+    apply_held_flags(&mut enigo, &to_press);
+    let pressed = enigo.key_down(key);
+    if pressed.is_ok() && !key_is_held {
+        enigo.key_up(key);
     }
+    for i in (0..to_press.len()).rev() {
+        apply_held_flags(&mut enigo, &to_press[..i]);
+        enigo.key_up(to_press[i]);
+    }
+    pressed.map_err(|e| format!("Could not press {}: {}", key_str, e))?;
 
-    Ok(json!([{ "type": "text", "text": format!("Pressed {}{}", if modifiers.is_empty() { String::new() } else { format!("{}+", modifiers.join("+")) }, key_str) }]))
+    let names: Vec<String> = modifiers.iter().map(|m| modifier_name(*m).to_string()).collect();
+    let (_, key_name) = split_key_combo(key_str);
+    Ok(json!([{ "type": "text", "text": format!("Pressed {}{}", if names.is_empty() { String::new() } else { format!("{}+", names.join("+")) }, key_name) }]))
 }
 
 fn device_status_num() -> i32 {
-    if crate::is_server() {
+    if crate::is_server() || runs_the_shared_host() {
         let state = hbb_common::config::get_online_state();
         return if state > 0 { 1 } else { state as i32 };
     }
@@ -2065,6 +2067,9 @@ fn tool_session_input(op: &str, args: &Value) -> Result<Value, String> {
         }
         let mut request = args.clone();
         request["op"] = json!(op);
+        if op == "usb" {
+            request["usb_id"] = args["id"].clone();
+        }
         let timeout = Duration::from_secs(5) + SESSION_TYPE_WAIT_PER_CHAR * typed as u32;
         let (out, _) = session_request(peer_id, request, timeout)?;
         let text = match op {
@@ -2081,6 +2086,12 @@ fn tool_session_input(op: &str, args: &Value) -> Result<Value, String> {
                 "Asked peer {} to turn the virtual display {}. Call session_virtual_display without on to check it.",
                 peer_id, if args["on"].as_bool() == Some(true) { "on" } else { "off" }
             ),
+            "usb" if matches!(args["action"].as_str(), None | Some("list")) => out.to_string(),
+            "usb" if args["action"].as_str() == Some("share") => format!(
+                "Asked to share the USB device with peer {}. Call session_usb_devices to see when it is shared.",
+                peer_id
+            ),
+            "usb" => format!("Asked to stop sharing USB device {} with peer {}", args["id"], peer_id),
             _ => format!("Remote clipboard set on peer {}", peer_id),
         };
         return Ok(json!([{ "type": "text", "text": text }]));
@@ -2632,7 +2643,7 @@ fn tool_exec_operation(args: &Value) -> Result<Value, String> {
     }
 
     let dashboard_user_id = hbb_common::config::Config::get_option("dashboard_user_id");
-    if dashboard_user_id.is_empty() {
+    if dashboard_user_id.is_empty() && !root_decided_the_gates() {
         return Err("Remote execution requires dashboard enrollment".to_string());
     }
 
@@ -2788,11 +2799,37 @@ fn run_with_deadlines(
     })
 }
 
+fn shell_command(line: &str) -> std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut command = std::process::Command::new("cmd");
+        command.raw_arg(format!("/S /C \"{}\"", line));
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = std::process::Command::new("sh");
+        command.args(&["-c", line]);
+        command
+    }
+}
+
+#[cfg(windows)]
+fn run_shell(line: &str, timeout_secs: u64) -> Result<String, String> {
+    run_prepared(shell_command(line), "cmd", timeout_secs)
+}
+
 fn run_command(cmd: &str, args: &[&str], timeout_secs: u64) -> Result<String, String> {
     let mut command = std::process::Command::new(cmd);
-    command.args(args).stdin(std::process::Stdio::null());
+    command.args(args);
+    run_prepared(command, cmd, timeout_secs)
+}
+
+fn run_prepared(mut command: std::process::Command, name: &str, timeout_secs: u64) -> Result<String, String> {
+    command.stdin(std::process::Stdio::null());
     let output = run_with_timeout(command, timeout_secs)
-        .map_err(|e| format!("Failed to execute {}: {}", cmd, e))?;
+        .map_err(|e| format!("Failed to execute {}: {}", name, e))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -3162,20 +3199,13 @@ fn exec_restart_hoptodesk() -> Result<String, String> {
     #[cfg(windows)]
     {
         let service_name = crate::get_app_name();
-        run_command(
-            "cmd",
-            &[
-                "/C",
-                &format!(
-                    "net stop \"{}\" & net start \"{}\"",
-                    service_name, service_name
-                ),
-            ],
-            120,
-        )
+        run_shell(&format!("net stop \"{}\" & net start \"{}\"", service_name, service_name), 120)
     }
     #[cfg(target_os = "macos")]
     {
+        if crate::shared_mac::is_host() {
+            return crate::shared_mac::restart_host_soon();
+        }
         let label = format!("{}_service", crate::get_full_name().replace(' ', ""));
         run_command(
             "sh",
@@ -3305,7 +3335,7 @@ fn exec_clear_temp_files() -> Result<String, String> {
     #[cfg(windows)]
     {
         let temp = std::env::var("TEMP").unwrap_or_else(|_| "C:\\Windows\\Temp".to_string());
-        run_command("cmd", &["/C", &format!("del /q /s \"{}\\*\" 2>nul & echo Temp files cleared", temp)], 60)
+        run_shell(&format!("del /q /s \"{}\\*\" 2>nul & echo Temp files cleared", temp), 60)
     }
     #[cfg(target_os = "macos")]
     { run_command("sh", &["-c", "rm -rf /tmp/com.apple.* ~/Library/Caches/com.apple.* 2>/dev/null; du -sh /tmp/ ~/Library/Caches/ 2>/dev/null || echo 'Temp files cleared'"], 30) }
@@ -3426,6 +3456,10 @@ fn exec_update_client(args: &Value) -> Result<String, String> {
 pub fn runs_in_background(payload: &Value) -> bool {
     if payload["method"] != "tools/call" {
         return false;
+    }
+    #[cfg(target_os = "macos")]
+    if crate::shared_mac::is_host() {
+        return true;
     }
     let operation = &payload["params"]["arguments"]["operation"];
     match payload["params"]["name"].as_str() {
@@ -3807,7 +3841,7 @@ fn tool_run_command(args: &Value) -> Result<Value, String> {
     }
 
     let dashboard_user_id = hbb_common::config::Config::get_option("dashboard_user_id");
-    if dashboard_user_id.is_empty() {
+    if dashboard_user_id.is_empty() && !root_decided_the_gates() {
         return Err("run_command requires dashboard enrollment".to_string());
     }
 
@@ -3815,9 +3849,8 @@ fn tool_run_command(args: &Value) -> Result<Value, String> {
 
     eprintln!("[mcp] run_command: {:?} (timeout: {}s)", command, timeout_secs);
 
-    let (program, flag) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
-    let mut shell = std::process::Command::new(program);
-    shell.args(&[flag, command]);
+    let mut shell = shell_command(command);
+    shell.stdin(std::process::Stdio::null());
 
     match run_with_timeout(shell, timeout_secs) {
         Ok(output) => {
@@ -4196,14 +4229,14 @@ fn tool_get_file_transfer_status(args: &Value) -> Result<Value, String> {
 }
 
 fn tool_scroll(args: &Value) -> Result<Value, String> {
-    use enigo::{Enigo, MouseControllable};
+    use enigo::MouseControllable;
 
     let x = args["x"].as_i64().unwrap_or(-1) as i32;
     let y = args["y"].as_i64().unwrap_or(-1) as i32;
     let direction = args["direction"].as_str().unwrap_or("down");
     let amount = args["amount"].as_i64().unwrap_or(3).clamp(-100, 100) as i32;
 
-    let mut enigo = Enigo::new();
+    let mut enigo = input_enigo();
     if x >= 0 && y >= 0 {
         enigo.mouse_move_to(x, y);
         std::thread::sleep(Duration::from_millis(10));
@@ -4221,7 +4254,7 @@ fn tool_scroll(args: &Value) -> Result<Value, String> {
 }
 
 fn tool_mouse_drag(args: &Value) -> Result<Value, String> {
-    use enigo::{Enigo, MouseButton, MouseControllable};
+    use enigo::{MouseButton, MouseControllable};
 
     let start_x = args["start_x"].as_i64().ok_or("Missing start_x")? as i32;
     let start_y = args["start_y"].as_i64().ok_or("Missing start_y")? as i32;
@@ -4235,7 +4268,7 @@ fn tool_mouse_drag(args: &Value) -> Result<Value, String> {
         _ => MouseButton::Left,
     };
 
-    let mut enigo = Enigo::new();
+    let mut enigo = input_enigo();
     enigo.mouse_move_to(start_x, start_y);
     std::thread::sleep(Duration::from_millis(20));
     enigo.mouse_down(button).map_err(|e| format!("mouse_down failed: {}", e))?;
@@ -4743,13 +4776,36 @@ fn tool_get_screen_size() -> Result<Value, String> {
     }
 }
 
+lazy_static! {
+    static ref HELD_KEYS: Mutex<Vec<enigo::Key>> = Mutex::new(Vec::new());
+}
+
+fn modifier_key(name: &str) -> Option<enigo::Key> {
+    use enigo::Key;
+    match name.to_lowercase().as_str() {
+        "ctrl" | "control" => Some(Key::Control),
+        "alt" | "option" => Some(Key::Alt),
+        "shift" => Some(Key::Shift),
+        "meta" | "super" | "win" | "cmd" | "command" => Some(Key::Meta),
+        _ => None,
+    }
+}
+
+fn modifier_name(key: enigo::Key) -> &'static str {
+    match key {
+        enigo::Key::Control => "ctrl",
+        enigo::Key::Alt => "alt",
+        enigo::Key::Shift => "shift",
+        _ => "meta",
+    }
+}
+
 fn parse_enigo_key(key_str: &str) -> Result<enigo::Key, String> {
     use enigo::Key;
+    if let Some(key) = modifier_key(key_str) {
+        return Ok(key);
+    }
     match key_str.to_lowercase().as_str() {
-        "ctrl" | "control" => Ok(Key::Control),
-        "alt" => Ok(Key::Alt),
-        "shift" => Ok(Key::Shift),
-        "meta" | "super" | "win" | "cmd" => Ok(Key::Meta),
         "return" | "enter" => Ok(Key::Return),
         "escape" | "esc" => Ok(Key::Escape),
         "tab" => Ok(Key::Tab),
@@ -4768,25 +4824,71 @@ fn parse_enigo_key(key_str: &str) -> Result<enigo::Key, String> {
         "f4" => Ok(Key::F4), "f5" => Ok(Key::F5), "f6" => Ok(Key::F6),
         "f7" => Ok(Key::F7), "f8" => Ok(Key::F8), "f9" => Ok(Key::F9),
         "f10" => Ok(Key::F10), "f11" => Ok(Key::F11), "f12" => Ok(Key::F12),
-        s if s.len() == 1 => Ok(Key::Layout(s.chars().next().unwrap())),
+        s if s.chars().count() == 1 => Ok(Key::Layout(s.chars().next().unwrap())),
         _ => Err(format!("Unknown key: {}", key_str)),
     }
 }
 
+fn split_key_combo(key_str: &str) -> (&str, &str) {
+    match key_str.rsplit_once('+') {
+        Some((head, "")) if !head.is_empty() => (head.strip_suffix('+').unwrap_or(head), "+"),
+        Some((head, tail)) if !head.is_empty() => (head, tail),
+        _ => ("", key_str),
+    }
+}
+
+fn parse_key_combo(key_str: &str, modifier_names: &[&str]) -> Result<(Vec<enigo::Key>, enigo::Key), String> {
+    let (combo_mods, key_name) = split_key_combo(key_str);
+    let mut modifiers = Vec::new();
+    let combo_names = combo_mods.split('+').filter(|n| !n.is_empty());
+    for name in modifier_names.iter().copied().chain(combo_names) {
+        let m = modifier_key(name).ok_or_else(|| format!("Unknown modifier: {}", name))?;
+        if !modifiers.contains(&m) {
+            modifiers.push(m);
+        }
+    }
+    let key = parse_enigo_key(key_name)?;
+    Ok((modifiers, key))
+}
+
+fn apply_held_flags(enigo: &mut enigo::Enigo, extra: &[enigo::Key]) {
+    #[cfg(target_os = "macos")]
+    {
+        enigo.reset_flag();
+        for key in HELD_KEYS.lock().unwrap().iter().chain(extra) {
+            enigo.add_flag(key);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (enigo, extra);
+}
+
+fn input_enigo() -> enigo::Enigo {
+    let mut enigo = enigo::Enigo::new();
+    apply_held_flags(&mut enigo, &[]);
+    enigo
+}
+
 fn tool_key_hold(args: &Value) -> Result<Value, String> {
-    use enigo::{Enigo, KeyboardControllable};
+    use enigo::KeyboardControllable;
     let key_str = args["key"].as_str().ok_or("Missing key")?;
     let key = parse_enigo_key(key_str)?;
-    let mut enigo = Enigo::new();
-    let _ = enigo.key_down(key);
+    let mut enigo = enigo::Enigo::new();
+    apply_held_flags(&mut enigo, &[key]);
+    enigo.key_down(key).map_err(|e| format!("Could not hold {}: {}", key_str, e))?;
+    let mut held = HELD_KEYS.lock().unwrap();
+    if !held.contains(&key) {
+        held.push(key);
+    }
     Ok(json!([{ "type": "text", "text": format!("Holding {}", key_str) }]))
 }
 
 fn tool_key_release(args: &Value) -> Result<Value, String> {
-    use enigo::{Enigo, KeyboardControllable};
+    use enigo::KeyboardControllable;
     let key_str = args["key"].as_str().ok_or("Missing key")?;
     let key = parse_enigo_key(key_str)?;
-    let mut enigo = Enigo::new();
+    HELD_KEYS.lock().unwrap().retain(|k| *k != key);
+    let mut enigo = input_enigo();
     enigo.key_up(key);
     Ok(json!([{ "type": "text", "text": format!("Released {}", key_str) }]))
 }
@@ -4829,7 +4931,7 @@ fn tool_find_element(args: &Value) -> Result<Value, String> {
 }
 
 fn tool_click_text(args: &Value) -> Result<Value, String> {
-    use enigo::{Enigo, MouseButton, MouseControllable};
+    use enigo::{MouseButton, MouseControllable};
 
     let text = args["text"].as_str().ok_or("Missing text")?;
     let button_str = args["button"].as_str().unwrap_or("left");
@@ -4854,7 +4956,7 @@ fn tool_click_text(args: &Value) -> Result<Value, String> {
         _ => MouseButton::Left,
     };
 
-    let mut enigo = Enigo::new();
+    let mut enigo = input_enigo();
     enigo.mouse_move_to(cx, cy);
     std::thread::sleep(Duration::from_millis(10));
     enigo.mouse_click(button);
@@ -4923,5 +5025,46 @@ mod screen_preview_tests {
         let black: Vec<u8> = [0u8, 0, 0, 255].repeat(640 * 360);
         assert!(is_blank_capture(&black));
         assert!(preview_jpeg(vec![0u8; 10], 640, 360, 480).is_err());
+    }
+}
+
+#[cfg(test)]
+mod key_combo_tests {
+    use super::*;
+    use enigo::Key;
+
+    #[test]
+    fn modifiers_from_list_and_combo() {
+        assert_eq!(parse_key_combo("a", &["meta"]), Ok((vec![Key::Meta], Key::Layout('a'))));
+        assert_eq!(parse_key_combo("meta+a", &[]), Ok((vec![Key::Meta], Key::Layout('a'))));
+        assert_eq!(parse_key_combo("ctrl+c", &[]), Ok((vec![Key::Control], Key::Layout('c'))));
+        assert_eq!(parse_key_combo("Ctrl+Shift+T", &[]), Ok((vec![Key::Control, Key::Shift], Key::Layout('t'))));
+        assert_eq!(parse_key_combo("alt+F4", &[]), Ok((vec![Key::Alt], Key::F4)));
+        assert_eq!(parse_key_combo("cmd+a", &["meta"]), Ok((vec![Key::Meta], Key::Layout('a'))));
+        assert_eq!(parse_key_combo("Return", &["ctrl", "shift"]), Ok((vec![Key::Control, Key::Shift], Key::Return)));
+    }
+
+    #[test]
+    fn plus_key_and_plain_keys() {
+        assert_eq!(parse_key_combo("+", &[]), Ok((vec![], Key::Layout('+'))));
+        assert_eq!(parse_key_combo("ctrl++", &[]), Ok((vec![Key::Control], Key::Layout('+'))));
+        assert_eq!(parse_key_combo("+", &["shift"]), Ok((vec![Key::Shift], Key::Layout('+'))));
+        assert_eq!(parse_key_combo("shift", &[]), Ok((vec![], Key::Shift)));
+        assert_eq!(parse_key_combo("a", &[]), Ok((vec![], Key::Layout('a'))));
+    }
+
+    #[test]
+    fn unknown_names_are_refused() {
+        assert!(parse_key_combo("a", &["hyper"]).is_err());
+        assert!(parse_key_combo("hyper+a", &[]).is_err());
+        assert!(parse_key_combo("ctrl+banana", &[]).is_err());
+    }
+
+    #[test]
+    fn combo_split_keeps_the_key_name() {
+        assert_eq!(split_key_combo("meta+a"), ("meta", "a"));
+        assert_eq!(split_key_combo("ctrl++"), ("ctrl", "+"));
+        assert_eq!(split_key_combo("+"), ("", "+"));
+        assert_eq!(split_key_combo("Return"), ("", "Return"));
     }
 }

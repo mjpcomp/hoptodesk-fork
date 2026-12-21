@@ -122,6 +122,12 @@ impl TcpTurn {
     pub async fn into_stream(&self) -> MaybeTlsStream {
         self.reader.write().await.take().unwrap().unsplit(self.writer.write().await.take().unwrap())
     }
+
+    pub async fn shutdown(&self) {
+        if let Some(writer) = self.writer.write().await.as_mut() {
+            let _ = writer.shutdown().await;
+        }
+    }
 }
 
 #[async_trait]

@@ -1,6 +1,6 @@
 [package]
 name = "hoptodesk"
-version = "1.46.98"
+version = "1.46.99"
 authors = ["hoptodesk <info@hoptodesk.com>"]
 edition = "2021"
 build= "build.rs"
@@ -17,6 +17,7 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 packui = []
 standalone = []
 send-menu = []
+usb-helper = []
 playstore = []
 flutter = ["flutter_rust_bridge", "hbb_common/flutter"]
 default = []
@@ -223,6 +224,7 @@ pam = { path = "libs/pam" }
 tokio-tungstenite = { version = "^0.21.0", features = ["native-tls-vendored"] }
 native-tls = { version = "0.2.10", features = ["vendored", "alpn"] }
 xkbcommon-dl = "0.4"
+unicode-normalization = "0.1"
 
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.13"
@@ -236,6 +238,7 @@ members = ["libs/scrap", "libs/hbb_common", "libs/fips", "libs/enigo", "libs/cli
 exclude = ["vdi/host", "examples/custom_plugin", "wireui"]
 
 [patch.crates-io]
+wgpu = { path = "libs/wgpu" }
 default-net = { path = "libs/default-net" }
 fontique = { path = "libs/fontique" }
 system_shutdown = { path = "libs/system_shutdown" }
@@ -278,6 +281,7 @@ md-5 = "0.10"
 
 [dev-dependencies]
 hound = "3.5"
+regex = "1.11"
 
 [package.metadata.bundle]
 name = "HopToDesk"

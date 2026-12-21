@@ -29,7 +29,6 @@ var svg_showscreen = <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" 
 var svg_screenshot = <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>;
 var svg_privacymodeoff = <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 12a2 2 0 1 0 4 0a2 2 0 0 0 -4 0" /><path d="M21 12c-2.4 4 -5.4 6 -9 6c-3.6 0 -6.6 -2 -9 -6c2.4 -4 5.4 -6 9 -6c3.6 0 6.6 2 9 6" /></svg>;
 var svg_privacymodeon = <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.585 10.587a2 2 0 0 0 2.829 2.828" /><path d="M16.681 16.673a8.717 8.717 0 0 1 -4.681 1.327c-3.6 0 -6.6 -2 -9 -6c1.272 -2.12 2.712 -3.678 4.32 -4.674m2.86 -1.146a9.055 9.055 0 0 1 1.82 -.18c3.6 0 6.6 2 9 6c-.666 1.11 -1.379 2.067 -2.138 2.87" /><path d="M3 3l18 18" /></svg>;
-var svg_monitor = <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><path d="M8 21h8m-4-4v4"/></svg>;
 var svg_add_to_dashboard = <svg viewBox="0 0 24 24" fill="none" stroke="#28A745" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><path d="M8 21h8m-4-4v4"/><line x1="12" y1="7" x2="12" y2="13"/><line x1="9" y1="10" x2="15" y2="10"/></svg>;
 var svg_annotate = <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>;
 var svg_voice_call = <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/></svg>;
@@ -114,8 +113,10 @@ var voice_call_state = "off";
 var bound_session = false;
 var BOUND_SESSION_HIDDEN = ["voice-call", "annotate", "switch-sides", "privacy-mode", "resolution", "request-elevation", "restart_remote_device", "restart_remote_device_safe_mode", "block-input", "virtual-display"];
 
+var bound_session_tools = [];
+
 function hiddenInBoundSession(id) {
-    return bound_session && BOUND_SESSION_HIDDEN.indexOf(id) >= 0;
+    return bound_session && BOUND_SESSION_HIDDEN.indexOf(id) >= 0 && bound_session_tools.indexOf(id) < 0;
 }
 
 var session_people = [];
@@ -164,21 +165,25 @@ function showSessionPeople() {
         <div .form>
             {rows.length ? <div .row-list>{rows}</div> : <div>{translate("Only you are connected.")}</div>}
             {link ? <div style="margin-top: 1em;">{translate("invite_colleague_tip")}</div> : ""}
-            {link ? <center><div #invite-link-text .custom-event tabindex="0" title={translate("Copy link")} style='font-family: "Courier New"; font-size: 11px; cursor: pointer; margin: 0.5em 0;'>{link}</div></center> : ""}
-            {link ? <center><button .button #invite-link-copy .custom-event>{translate("Copy link")}</button></center> : ""}
+            {link ? copyLinkField("invite-link", link) : ""}
         </div>
         , "", function(res=null) {
             if (!res) return;
-            if (res.id == "invite-link-text" || res.id == "invite-link-copy") {
-                var button = $(#invite-link-copy);
-                if (button) button.text = translate(handler.copy_text(link) ? "Copied" : "Copy failed");
-            }
+            if (res.id == "invite-link-text" || res.id == "invite-link-copy") copyLinkFromField("invite-link", link);
         }, link ? 340 : 240);
 }
 
 handler.setBoundSession = function(on) {
     if (bound_session == on) return;
     bound_session = on;
+    header.update();
+}
+
+handler.setBoundSessionTools = function(list) {
+    var tools = list ? list.split(",") : [];
+    if (tools.join(",") == bound_session_tools.join(",")) return;
+    bound_session_tools = tools;
+    if (draw_mode && hiddenInBoundSession("annotate")) exitDrawMode();
     header.update();
 }
 var kvm_on = false;
@@ -324,10 +329,10 @@ class Header: Reactor.Component {
 			{is_view_camera || !file_enabled ? "" : <button #transfer-file title={translate('Transfer File')}>{svg_filetransfer}</button>}
             {!is_view_camera && handler.is_remote_printing_supported() ? <button #remote-print title={translate('Remote Print')}>{svg_printer}</button> : ""}
             {handler.is_screenshot_supported() ? <button #screenshot title={translate('Screenshot')}>{svg_screenshot}</button> : ""}
-            {!is_view_camera && keyboard_enabled && handler.is_annotation_supported() && !bound_session && (pi.platform == "Windows" || pi.platform == "Mac OS" || pi.platform == "Linux") ? <button #annotate class={draw_mode ? "active" : ""} style={draw_mode ? "color: #" + DRAW_COLORS[draw_color_idx][0] : ""} title={translate('Draw on screen')}>{svg_annotate}</button> : ""}
+            {!is_view_camera && keyboard_enabled && handler.is_annotation_supported() && !hiddenInBoundSession("annotate") && (pi.platform == "Windows" || pi.platform == "Mac OS" || pi.platform == "Linux") ? <button #annotate class={draw_mode ? "active" : ""} style={draw_mode ? "color: #" + DRAW_COLORS[draw_color_idx][0] : ""} title={translate('Draw on screen')}>{svg_annotate}</button> : ""}
 			{can_switch && !bound_session ? <button #switch-sides style="display:block" title={translate('Switch Sides')}>{svg_switchsides}</button> : ""}
 			{can_switch ? <button #show-my-screen style="display:block" title={translate('Show my screen')}>{svg_showscreen}</button> : ""}
-			{!is_view_camera && keyboard_enabled && !bound_session && (pi.platform == "Windows" || pi.platform == "Mac OS" || pi.platform == "Linux" || pi.platform == "FreeBSD") ? <button #privacy-mode title={translate('Privacy Mode')}>{privacyon ? svg_privacymodeon : svg_privacymodeoff}</button> : ""}
+			{!is_view_camera && keyboard_enabled && !hiddenInBoundSession("privacy-mode") && (pi.platform == "Windows" || pi.platform == "Mac OS" || pi.platform == "Linux" || pi.platform == "FreeBSD") ? <button #privacy-mode title={translate('Privacy Mode')}>{privacyon ? svg_privacymodeon : svg_privacymodeoff}</button> : ""}
             {is_view_camera ? "" : this.renderKeyboardPop()}
             {this.renderDisplayPop()}
             {kvm_ok ? this.renderKvmPop() : ""}
@@ -429,6 +434,7 @@ class Header: Reactor.Component {
                 {keyboard_enabled ? <li #os-password>{translate('OS Password')}</li> : ""}
                 {keyboard_enabled ? <li #type-clipboard>{translate('Type clipboard')}</li> : ""}
                 <li #tunnel>{translate('TCP Tunneling')}</li>
+                {handler.is_usb_supported() && !bound_session ? <li #usb-devices>{translate('USB devices')}</li> : ""}
                 <div .separator />
                 {restart_enabled && !bound_session && (pi.platform == "Linux" || pi.platform == "Windows" || pi.platform == "Mac OS" || pi.platform == "FreeBSD") ? <li #restart_remote_device>{translate('Restart Remote Device')}</li> : ""}
                 {restart_enabled && !bound_session && handler.is_safe_mode_restart_supported() ? <li #restart_remote_device_safe_mode>{translate('Restart in Safe Mode')}</li> : ""}
@@ -652,6 +658,10 @@ class Header: Reactor.Component {
         handler.tunnel();
     }
 
+    event click $(#usb-devices) {
+        showUsbDialog();
+    }
+
     event click $(#note) {
         var self = this;
         handler.set_dialog_key_pause(true);
@@ -790,6 +800,47 @@ class Header: Reactor.Component {
         handler.save_keyboard_mode(me.id);
         toggleMenuState();
     }
+}
+
+function usbRow(d) {
+    var label = d.name + " (" + d.vendor + ":" + d.product + ")";
+    var action;
+    if (d.id && d.here) action = <button .button .custom-event usb-stop={d.id}>{translate(d.shared ? "Stop sharing" : "Starting")}</button>;
+    else if (d.id) action = <span .usb-note>{translate("Shared in another session")}</span>;
+    else if (d.refusal) action = <span .usb-note>{translate(d.refusal)}</span>;
+    else action = <button .button .custom-event usb-share={d.instance} usb-input={d.input ? "1" : ""}>{translate("Share")}</button>;
+    var warn = d.input && !d.id && !d.refusal ? <div .usb-note>{translate("While it is shared, this keyboard or mouse does not work on this computer.")}</div> : "";
+    return <div style="flow: horizontal; margin: 6px 0; vertical-align: middle;"><div style="width: *; margin-right: 12px;">{label}{warn}</div>{action}</div>;
+}
+
+function showUsbDialog() {
+    var devices = [];
+    try { devices = JSON.parse(handler.usb_devices()); } catch(e) {}
+    if (devices.length == 0) {
+        msgbox("nook-nocancel-hasclose", translate("USB devices"), translate("No USB devices found on this computer."), "", null);
+        return;
+    }
+    var rows = devices.map(usbRow);
+    msgbox("custom-nocancel-nook-hasclose", translate("USB devices"), <div .form>
+        <div style="margin-bottom: 8px;">{translate("The device leaves this computer while it is shared.")}</div>
+        {rows}
+    </div>, "", function(res=null) {
+        if (!res) return;
+        var share = res.attributes["usb-share"];
+        var stop = res.attributes["usb-stop"];
+        if (share && res.attributes["usb-input"] == "1") {
+            res.attributes["usb-input"] = "";
+            res.text = translate("Share anyway");
+        } else if (share) {
+            handler.usb_share(share);
+            res.state.disabled = true;
+            res.text = translate("Starting");
+        } else if (stop) {
+            handler.usb_stop(stop.toInteger());
+            res.state.disabled = true;
+            res.text = translate("Stopping");
+        }
+    }, 120 + devices.length * 40);
 }
 
 function showPrinterDialog() {
@@ -1262,6 +1313,7 @@ function annotateMenuAction(itemId) {
 handler.updatePi = function(v) {
     pi = v;
     bound_session = false;
+    bound_session_tools = [];
     virtual_display_host_on = pi.virtual_display_on;
     virtual_display_wait += 1;
     forgetWindowsSessions();
@@ -1502,7 +1554,7 @@ function togglePrivacyMode(privacy_id) {
     if (!supported) {
         msgbox("nocancel|info", translate("Privacy mode"), translate("Unsupported"), "", function() { });
     } else {
-        handler.toggle_option(privacy_id);
+        handler.toggle_privacy_mode("", !handler.get_toggle_option("privacy-mode"));
     }
 }
 
