@@ -1,0 +1,225 @@
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3738: "ticket:reply" => {
+                            if let Some(data) = arr.get(1) {
+                                log::info!("Dashboard: ticket reply notification: {}", data);
+                                TICKET_REPLY_COUNTER.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        "ticket:status" => {
+                            if let Some(data) = arr.get(1) {
+                                log::info!("Dashboard: ticket status notification: {}", data);
+                                TICKET_STATUS_COUNTER.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        "wol:send" => {
+                            if let Some(data) = arr.get(1) {
+                                if let Some(target_mac) = data["target_mac"].as_str() {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3744: "ticket:status" => {
+                            if let Some(data) = arr.get(1) {
+                                log::info!("Dashboard: ticket status notification: {}", data);
+                                TICKET_STATUS_COUNTER.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        "wol:send" => {
+                            if let Some(data) = arr.get(1) {
+                                if let Some(target_mac) = data["target_mac"].as_str() {
+                                    log::info!("Dashboard: WoL request for MAC {}", target_mac);
+                                    #[cfg(not(target_os = "ios"))]
+                                    {
+                                        if let Ok(mac_addr) = target_mac.parse() {
+                                            let interfaces = default_net::get_interfaces();
+                                            for iface in &interfaces {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3955: let url = format!("{}?action=submitTicket", dashboard_api_base());
+        let resp: serde_json::Value = client
+            .post(&url)
+            .form(&[
+                ("device_id", device_id.as_str()),
+                ("dashboard_user_id", dashboard_user_id.as_str()),
+                ("device_name", device_name.as_str()),
+                ("user_name", user_name),
+                ("user_email", email),
+                ("subject", subject),
+                ("description", description),
+                ("priority", priority),
+            ])
+            .send()?
+            .json()?;
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3973: "submitTicket failed: {}",
+                resp["error"].as_str().unwrap_or("unknown error")
+            );
+        }
+        let ticket_id = resp["ticket_id"].as_i64().unwrap_or(0);
+        let ticket_number = resp["ticket_number"].as_i64().unwrap_or(ticket_id);
+        Ok((ticket_id, ticket_number))
+    }
+    
+    pub fn ticket_destination() -> (bool, serde_json::Value) {
+        #[cfg(target_os = "macos")]
+        if crate::shared_tickets::window_asks_root() {
+            return match crate::shared_tickets::ask_root(crate::shared_tickets::Ask::Destination) {
+                Ok(answer) => (answer["linked"].as_bool().unwrap_or(false), answer["contact"].clone()),
+                Err(_) => (false, serde_json::json!({})),
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:4003: let url = format!("{}?action=getBranding", dashboard_api_base());
+        let resp: serde_json::Value = client
+            .post(&url)
+            .form(&[
+                ("dashboard_user_id", dashboard_user_id),
+                ("device_id", Config::get_id()),
+                ("device_key", get_device_key()),
+            ])
+            .send()?
+            .json()?;
+        let b = &resp["branding"];
+        Ok(serde_json::json!({
+            "name": b["company_name"].as_str().unwrap_or(""),
+            "support_email": b["support_email"].as_str().unwrap_or(""),
+            "phone": b["phone_number"].as_str().unwrap_or(""),
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:4033: let url = format!("{}?action=getMyTickets", dashboard_api_base());
+        let resp: serde_json::Value = client
+            .post(&url)
+            .form(&[
+                ("device_id", device_id),
+                ("dashboard_user_id", dashboard_user_id),
+                ("device_key", get_device_key()),
+            ])
+            .send()?
+            .json()?;
+        if resp["success"].as_bool() != Some(true) {
+            hbb_common::bail!(
+                "getMyTickets failed: {}",
+                resp["error"].as_str().unwrap_or("unknown error")
+            );
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:4045: "getMyTickets failed: {}",
+                resp["error"].as_str().unwrap_or("unknown error")
+            );
+        }
+        Ok(resp["tickets"].clone())
+    }
+    
+    pub fn get_conversation(ticket_id: i64) -> ResultType<serde_json::Value> {
+        #[cfg(target_os = "macos")]
+        if crate::shared_tickets::window_asks_root() {
+            return crate::shared_tickets::ask_root(crate::shared_tickets::Ask::Conversation { ticket_id });
+        }
+        let device_id = Config::get_id();
+    
+        let client = reqwest::blocking::Client::builder()
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:4062: let url = format!("{}?action=getCustomerConversation", dashboard_api_base());
+        let resp: serde_json::Value = client
+            .post(&url)
+            .form(&[
+                ("ticket_id", ticket_id.to_string()),
+                ("device_id", device_id),
+                ("device_key", get_device_key()),
+            ])
+            .send()?
+            .json()?;
+        if resp["success"].as_bool() != Some(true) {
+            hbb_common::bail!(
+                "getCustomerConversation failed: {}",
+                resp["error"].as_str().unwrap_or("unknown error")
+            );
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:4074: "getCustomerConversation failed: {}",
+                resp["error"].as_str().unwrap_or("unknown error")
+            );
+        }
+        Ok(resp["messages"].clone())
+    }
+    
+    pub fn get_attachments(ticket_id: i64) -> ResultType<serde_json::Value> {
+        #[cfg(target_os = "macos")]
+        if crate::shared_tickets::window_asks_root() {
+            return crate::shared_tickets::ask_root(crate::shared_tickets::Ask::Attachments { ticket_id });
+        }
+        let device_id = Config::get_id();
+    
+        let client = reqwest::blocking::Client::builder()
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:4091: let url = format!("{}?action=getAttachments", dashboard_api_base());
+        let resp: serde_json::Value = client
+            .post(&url)
+            .form(&[
+                ("ticket_id", ticket_id.to_string()),
+                ("device_id", device_id),
+                ("device_key", get_device_key()),
+            ])
+            .send()?
+            .json()?;
+        if resp["success"].as_bool() != Some(true) {
+            hbb_common::bail!(
+                "getAttachments failed: {}",
+                resp["error"].as_str().unwrap_or("unknown error")
+            );
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:4103: "getAttachments failed: {}",
+                resp["error"].as_str().unwrap_or("unknown error")
+            );
+        }
+        Ok(resp["attachments"].clone())
+    }
+    
+    pub fn add_reply(ticket_id: i64, message: &str) -> ResultType<bool> {
+        #[cfg(target_os = "macos")]
+        if crate::shared_tickets::window_asks_root() {
+            let reopened = crate::shared_tickets::ask_root(crate::shared_tickets::Ask::Reply { ticket_id, message: message.to_owned() })?;
+            return Ok(reopened.as_bool().unwrap_or(false));
+        }
+        let device_id = Config::get_id();
+    
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:4121: let url = format!("{}?action=addCustomerReply", dashboard_api_base());
+        let resp: serde_json::Value = client
+            .post(&url)
+            .form(&[
+                ("ticket_id", ticket_id.to_string()),
+                ("device_id", device_id),
+                ("device_key", get_device_key()),
+                ("message", message.to_string()),
+            ])
+            .send()?
+            .json()?;
+        if resp["success"].as_bool() != Some(true) {
+            hbb_common::bail!(
+                "addCustomerReply failed: {}",
+                resp["error"].as_str().unwrap_or("unknown error")
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:4134: "addCustomerReply failed: {}",
+                resp["error"].as_str().unwrap_or("unknown error")
+            );
+        }
+        Ok(resp["reopened"].as_bool().unwrap_or(false))
+    }
+    
+    pub fn upload_attachment(ticket_id: i64, file_path: &str) -> ResultType<()> {
+        let file_path = percent_decode_path(file_path);
+        #[cfg(target_os = "macos")]
+        if crate::shared_tickets::window_asks_root() {
+            return crate::shared_tickets::upload_from_window(ticket_id, &file_path);
+        }
+        log::info!("upload_attachment: ticket_id={}, file_path={}", ticket_id, file_path);
+        let path = std::path::Path::new(&file_path);
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:4177: let url = format!("{}?action=customerUploadAttachment", dashboard_api_base());
+    
+        let part = reqwest::blocking::multipart::Part::bytes(encrypted)
+            .file_name(file_name.clone())
+            .mime_str("application/octet-stream")?;
+    
+        let form = reqwest::blocking::multipart::Form::new()
+            .text("action", "customerUploadAttachment")
+            .text("ticket_id", ticket_id.to_string())
+            .text("device_id", device_id)
+            .text("device_key", get_device_key())
+            .text("customer_name", "Customer")
+            .part("file", part);
+    
+        log::info!("Uploading attachment to {}", url);
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:4184: .text("action", "customerUploadAttachment")
+            .text("ticket_id", ticket_id.to_string())
+            .text("device_id", device_id)
+            .text("device_key", get_device_key())
+            .text("customer_name", "Customer")
+            .part("file", part);
+    
+        log::info!("Uploading attachment to {}", url);
+        let resp = client.post(&url).multipart(form).send()?;
+        let status = resp.status();
+        let body_text = resp.text().unwrap_or_default();
+        log::info!("Upload response: HTTP {} body={}", status, body_text);
+        let body: serde_json::Value = serde_json::from_str(&body_text).unwrap_or_default();
+        if !status.is_success() {
+            hbb_common::bail!("HTTP {}: {}", status, body.get("message").and_then(|m| m.as_str()).unwrap_or(&body_text));
