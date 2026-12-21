@@ -1,0 +1,36 @@
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:38: static BACKGROUND_MCP_TX: Mutex<Option<tokio::sync::mpsc::UnboundedSender<(String, serde_json::Value)>>> =
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:724: fn apply_easy_access(enabled: bool) {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:1064: pub async fn check_easy_access(token: &str) -> Option<(bool, Option<SessionRights>)> {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:1093: pub async fn verify_easy_access(token: &str) -> Option<VerifiedTicket> {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:1359: if settings["enable_easy_access"].as_bool() == Some(true) {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:2411: let (mcp_tx, mut mcp_rx) =
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:2413: *BACKGROUND_MCP_TX.lock().unwrap() = Some(mcp_tx.clone());
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:2428: if let Some((resp_event, resp_data)) = handle_incoming_message(&text, &mcp_tx)? {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:2523: Some((mcp_event, mcp_data)) = mcp_rx.recv() => {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:2524: send_socketio_event(&mut sender, &mcp_event, &mcp_data).await?;
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3586: _mcp_tx: &tokio::sync::mpsc::UnboundedSender<(String, serde_json::Value)>,
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3597: _mcp_tx.send(("app_restarted".to_string(), serde_json::json!({ "exit_code": code }))).ok();
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3619: if !data["easy_access"].is_null() {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3620: apply_easy_access(
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3621: data["easy_access"].as_i64() == Some(1)
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3622: || data["easy_access"].as_bool() == Some(true),
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3698: "settings:easy_access" => {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3700: apply_easy_access(data["enabled"].as_bool() == Some(true));
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3771: "mcp:request" => {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3775: log::info!("Dashboard: MCP request (id={}) left to the service process", request_id);
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3785: log::info!("Dashboard: MCP request (id={}) refused at the login screen: {}", request_id, reason);
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3786: return Ok(Some(("mcp:response".to_string(), serde_json::json!({
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3794: log::info!("Dashboard: MCP request (id={})", request_id);
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3799: return Ok(Some(("mcp:response".to_string(), serde_json::json!({
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3806: if crate::mcp_server::runs_in_background(payload) {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3808: let mcp_resp = crate::mcp_server::handle_mcp_request(&payload_str)
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3810: let resp_val: serde_json::Value = serde_json::from_str(&mcp_resp).unwrap_or_default();
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3811: if let Some(tx) = BACKGROUND_MCP_TX.lock().unwrap().as_ref() {
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3812: let _ = tx.send(("mcp:response".to_string(), serde_json::json!({
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3820: let mcp_resp = crate::mcp_server::handle_mcp_request(&payload_str)
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3822: let resp_val: serde_json::Value = serde_json::from_str(&mcp_resp).unwrap_or_default();
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3823: return Ok(Some(("mcp:response".to_string(), serde_json::json!({
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3830: let tx = _mcp_tx.clone();
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3832: let mcp_resp = crate::mcp_android::handle_mcp_request(&payload_str)
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3834: let resp_val: serde_json::Value = serde_json::from_str(&mcp_resp).unwrap_or_default();
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\dashboard.rs:3835: let _ = tx.send(("mcp:response".to_string(), serde_json::json!({
