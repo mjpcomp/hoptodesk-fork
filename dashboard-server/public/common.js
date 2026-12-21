@@ -9,7 +9,7 @@
 
   // Appearance: saved per browser.
   const PREF_KEY = 'ui_theme_v1';
-  const DEFAULTS = { theme: 'light', accent: '#2563eb', density: 'comfortable', size: '14', brand: 'Device Dashboard' };
+  const DEFAULTS = { theme: 'light', accent: '#2563eb', density: 'comfortable', size: '14', brand: 'Device Dashboard', side: '', logoBg: 'none' };
   const THEMES = {
     light: { '--bg': '#f4f6fa', '--card': '#ffffff', '--ink': '#1b2437', '--muted': '#667085', '--line': '#e4e7ee', '--input': '#ffffff', '--alt': '#ffffff', '--hover': '#f8faff', '--soft': '#eef1f6', '--tab': '#e4e9f2', '--side': '#0f172a', '--side-ink': '#cbd5e1', '--side-hover': '#1e293b', '--side-line': '#1e293b', '--bubble': '#ffffff', '--bubble-support': '#eef4ff', '--ok': '#16a34a', '--warn': '#d97706', '--bad': '#dc2626', '--info': '#2563eb' },
     dark: { '--bg': '#0b1220', '--card': '#131c2e', '--ink': '#e5e9f2', '--muted': '#93a0b8', '--line': '#243049', '--input': '#0f1829', '--alt': '#17223a', '--hover': '#182440', '--soft': '#1c2942', '--tab': '#1c2942', '--side': '#070d19', '--side-ink': '#b6c2d6', '--side-hover': '#14203a', '--side-line': '#14203a', '--bubble': '#17223a', '--bubble-support': '#172a4d', '--ok': '#22c55e', '--warn': '#f59e0b', '--bad': '#f87171', '--info': '#60a5fa' },
@@ -32,11 +32,27 @@
     root.style.setProperty('--brand', p.accent);
     root.style.setProperty('--brand-ink', readable(p.accent));
     root.style.setProperty('--info', p.accent);
-    root.style.setProperty('--pad', p.density === 'compact' ? '4px' : '9px');
+    root.style.setProperty('--pad', p.density === 'compact' ? '4px' : '10px');
     root.style.setProperty('--fs', (Number(p.size) || 14) + 'px');
     root.style.colorScheme = p.theme === 'light' ? 'light' : 'dark';
+    const side = /^#[0-9a-f]{6}$/i.test(p.side || '') ? p.side : '';
+    if (side) {
+      const ink = readable(side) === '#ffffff' ? '#e2e8f0' : '#334155';
+      root.style.setProperty('--side', side);
+      root.style.setProperty('--side-ink', ink);
+      root.style.setProperty('--side-hover', 'color-mix(in srgb, ' + ink + ' 14%, ' + side + ')');
+      root.style.setProperty('--side-line', 'color-mix(in srgb, ' + ink + ' 22%, ' + side + ')');
+    }
+    root.style.setProperty('--side-title', side ? readable(side) : '#ffffff');
   }
   applyPrefs(loadPrefs());
+
+  function applyLogo() {
+    const box = $('.logo');
+    if (!box) return;
+    const bg = loadPrefs().logoBg;
+    box.className = 'logo' + (bg === 'light' ? ' plate-light' : (bg === 'dark' ? ' plate-dark' : ''));
+  }
 
   function openAppearance() {
     if ($('#appearance')) return;
@@ -45,12 +61,16 @@
       Object.assign(p, patch);
       localStorage.setItem(PREF_KEY, JSON.stringify(p));
       applyPrefs(p);
+      applyLogo();
     };
     const close = () => { const m = $('#appearance'); if (m) m.remove(); };
     const theme = el('select');
     for (const [id, label] of [['light', 'Light'], ['dark', 'Dark'], ['graphite', 'Graphite']]) theme.append(el('option', { value: id, textContent: label }));
     theme.value = p.theme;
-    theme.onchange = () => save({ theme: theme.value });
+    theme.onchange = () => {
+      save({ theme: theme.value });
+      if (!p.side) sideIn.value = THEMES[p.theme]['--side'];
+    };
     const custom = el('input', { type: 'color', value: p.accent });
     const sw = el('div');
     const mark = () => { for (const b of sw.querySelectorAll('.swatch')) b.classList.toggle('on', b.dataset.c === p.accent.toLowerCase()); };
@@ -63,6 +83,17 @@
     }
     sw.append(custom);
     custom.oninput = () => { save({ accent: custom.value }); mark(); };
+    const sideIn = el('input', { type: 'color', value: p.side || (THEMES[p.theme] || THEMES.light)['--side'] });
+    sideIn.oninput = () => save({ side: sideIn.value });
+    const sideReset = el('button', { className: 'alt small', textContent: 'Theme default', onclick: () => {
+      save({ side: '' });
+      sideIn.value = (THEMES[p.theme] || THEMES.light)['--side'];
+    } });
+    const sideRow = el('div', { className: 'row2' }, sideIn, sideReset);
+    const logoBg = el('select');
+    for (const [id, label] of [['none', 'Transparent (no background)'], ['light', 'Light plate'], ['dark', 'Dark plate']]) logoBg.append(el('option', { value: id, textContent: label }));
+    logoBg.value = p.logoBg;
+    logoBg.onchange = () => save({ logoBg: logoBg.value });
     const density = el('select');
     for (const [id, label] of [['comfortable', 'Comfortable'], ['compact', 'Compact']]) density.append(el('option', { value: id, textContent: label }));
     density.value = p.density;
@@ -81,7 +112,7 @@
     const box = el('div', { className: 'modal' },
       el('h2', { textContent: 'Appearance' }),
       el('div', { className: 'note', textContent: 'Saved in this browser only.' }),
-      row('Theme', theme), row('Accent color', sw), row('Row spacing', density), row('Text size', size), row('Dashboard name', brand),
+      row('Theme', theme), row('Accent color', sw), row('Sidebar color', sideRow), row('Logo background', logoBg), row('Row spacing', density), row('Text size', size), row('Dashboard name', brand),
       el('div', { className: 'tools' },
         el('button', { textContent: 'Done', onclick: close }),
         el('button', { className: 'alt', textContent: 'Reset to default', onclick: () => { localStorage.removeItem(PREF_KEY); location.reload(); } })));
@@ -140,13 +171,33 @@
   let ME = null;
   const allowed = (perm) => !ME || !ME.success || ME.permissions.includes('*') || ME.permissions.includes(perm);
 
+  // Optional logo: drop logo.svg or logo.png into dashboard-server/public. It is hidden if neither exists.
+  function makeLogo() {
+    const box = el('div', { className: 'logo' });
+    const img = el('img', { alt: '' });
+    const files = ['logo.svg', 'logo.png'];
+    let n = 0;
+    img.onerror = () => {
+      n += 1;
+      if (n < files.length) img.src = files[n]; else box.style.display = 'none';
+    };
+    img.onload = () => {
+      box.style.display = 'block';
+      if (!$('link[rel=icon]')) document.head.append(el('link', { rel: 'icon', href: img.src }));
+    };
+    img.src = files[0];
+    box.append(img);
+    return box;
+  }
+
   async function boot(active, title) {
     const page = $('#page');
     const nav = el('nav');
     const me = el('div', { className: 'me' });
-    const side = el('aside', { className: 'side' }, el('div', { className: 'brand', textContent: loadPrefs().brand || DEFAULTS.brand }), nav, me);
+    const side = el('aside', { className: 'side' }, makeLogo(), el('div', { className: 'brand', textContent: loadPrefs().brand || DEFAULTS.brand }), nav, me);
     const top = el('header', { className: 'top' }, el('h1', { textContent: title }), el('div', { className: 'grow' }), el('div', { id: 'top-actions' }));
     document.body.prepend(el('div', { className: 'shell' }, side, el('div', { className: 'content' }, top, page)));
+    applyLogo();
     try { ME = await api('whoami'); } catch (e) { ME = null; }
     for (const n of NAV) {
       if (n.id === active || allowed(n.perm)) nav.append(el('a', { href: n.href, textContent: n.label, className: n.id === active ? 'on' : '' }));
