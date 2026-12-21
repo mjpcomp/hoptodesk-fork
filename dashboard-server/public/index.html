@@ -43,6 +43,14 @@ function health(hb) {
 }
 
 let clipTimer = null;
+const CLIP_EVENTS = ['focus', 'pointerdown', 'keydown'];
+function armClipboardClear(clear) {
+  const retry = () => {
+    for (const ev of CLIP_EVENTS) window.removeEventListener(ev, retry);
+    setTimeout(clear, 150);
+  };
+  for (const ev of CLIP_EVENTS) window.addEventListener(ev, retry);
+}
 async function copyTemporarily(pw) {
   const SECONDS = 30;
   try {
@@ -59,7 +67,7 @@ async function copyTemporarily(pw) {
       msg('Clipboard cleared.');
     } catch (e) {
       msg('The copied password is still on the clipboard. It will be cleared when you return to this tab.', true);
-      window.addEventListener('focus', clear, { once: true });
+      armClipboardClear(clear);
     }
   }, SECONDS * 1000);
 }
