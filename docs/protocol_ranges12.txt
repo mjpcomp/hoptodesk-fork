@@ -1,0 +1,435 @@
+=== core_main.rs 486-660 ===
+                if let Err(err) = platform::run_before_uninstall() {
+                    log::error!("Failed to before-uninstall: {}", err);
+                }
+                return None;
+            } else if args[0] == "--silent-install" || args[0] == "--silent-install-noshortcuts" {
+                let no_shortcuts = args[0] == "--silent-install-noshortcuts";
+                crate::settings_file::make_settings_path_absolute(&mut args);
+                #[cfg(windows)]
+                if !crate::platform::is_elevated(None).unwrap_or(true) {
+                    std::process::exit(crate::platform::relaunch_install_elevated(&args));
+                }
+                let mut wait_for_enrollment: Option<u64> = None;
+                let mut install_options_override: Option<String> = None;
+                let mut install_path_override: Option<String> = None;
+                let mut no_startup_flag = false;
+                let mut launch_after = false;
+                let mut proxy_url = String::new();
+                let mut proxy_username = String::new();
+                let mut proxy_password = String::new();
+                let mut settings_text: Option<String> = None;
+                let mut enrollment_token: Option<String> = None;
+                let mut invite_code: Option<String> = None;
+                let mut ignored_options: Vec<String> = Vec::new();
+                let mut i = 1;
+                while i < args.len() {
+                    let arg = args[i].as_str();
+                    if arg == "--settings-file" && i + 1 >= args.len() {
+                        println!("Usage: --settings-file <file>");
+                        std::process::exit(1);
+                    } else if arg == "--settings-file" {
+                        let text = crate::settings_file::read_file(std::path::Path::new(&args[i + 1]))
+                            .and_then(|text| crate::settings_file::parse(&text).map(|_| text));
+                        match text {
+                            Ok(text) => settings_text = Some(text),
+                            Err(e) => {
+                                println!("{}", e);
+                                log::error!("Settings file refused: {}", e);
+                                std::process::exit(1);
+                            }
+                        }
+                        i += 2;
+                    } else if arg == "--enrollment-token" && i + 1 < args.len() {
+                        enrollment_token = Some(args[i + 1].clone());
+                        i += 2;
+                    } else if arg == "--invite-code" && i + 1 < args.len() {
+                        let code = args[i + 1].trim().to_string();
+                        if !code.is_empty() {
+                            invite_code = Some(code);
+                        }
+                        i += 2;
+                    } else if arg == "--wait-for-enrollment" {
+                        wait_for_enrollment = Some(60);
+                        i += 1;
+                    } else if let Some(secs_str) = arg.strip_prefix("--wait-for-enrollment=") {
+                        wait_for_enrollment = Some(secs_str.parse().unwrap_or(60));
+                        i += 1;
+                    } else if arg == "--install-options" && i + 1 < args.len() {
+                        install_options_override = Some(args[i + 1].clone());
+                        i += 2;
+                    } else if arg == "--install-path" && i + 1 < args.len() {
+                        install_path_override = Some(args[i + 1].clone());
+                        i += 2;
+                    } else if arg == "--no-startup" || arg == "--nostartup" {
+                        no_startup_flag = true;
+                        i += 1;
+                    } else if arg == "--launch-after" {
+                        launch_after = true;
+                        i += 1;
+                    } else if arg == "--proxy-url" && i + 1 < args.len() {
+                        proxy_url = args[i + 1].trim().to_string();
+                        i += 2;
+                    } else if arg == "--proxy-username" && i + 1 < args.len() {
+                        proxy_username = args[i + 1].to_string();
+                        i += 2;
+                    } else if arg == "--proxy-password" && i + 1 < args.len() {
+                        proxy_password = args[i + 1].to_string();
+                        i += 2;
+                    } else if arg == crate::platform::windows::ELEVATED_CHILD_ARG {
+                        i += 1;
+                    } else if arg == crate::platform::windows::WAITING_PID_ARG && i + 1 < args.len() {
+                        i += 2;
+                    } else {
+                        if arg.starts_with('-') || arg.starts_with('/') {
+                            ignored_options.push(arg.to_owned());
+                        }
+                        i += 1;
+                    }
+                }
+                if !ignored_options.is_empty() {
+                    crate::platform::attach_console_for_stdio();
+                    use std::io::Write;
+                    for option in &ignored_options {
+                        let message = format!("Ignored option {}: unknown, or missing its value", option);
+                        log::warn!("{}", message);
+                        crate::platform::windows::install_log(&message);
+                        writeln!(std::io::stderr(), "{}", message).ok();
+                    }
+                }
+
+                if let Some(token) = &enrollment_token {
+                    crate::dashboard::set_prefilled_enrollment_token(token);
+                }
+                if let Some(code) = invite_code {
+                    let p = Config::shared_path("InviteCode.toml");
+                    if let Some(parent) = p.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::write(&p, &code);
+                    Config::set_option("invite_code".to_owned(), code);
+                }
+
+                if !proxy_url.is_empty() {
+                    let p = Config::shared_path("Proxy.json");
+                    if let Some(parent) = p.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let payload = serde_json::json!({
+                        "url": proxy_url,
+                        "username": proxy_username,
+                        "password": proxy_password,
+                    });
+                    let _ = fs::write(&p, payload.to_string());
+                }
+
+                let install_options = install_options_override
+                    .or_else(|| if no_shortcuts { Some(String::new()) } else { platform::installed_shortcut_options() })
+                    .unwrap_or_else(|| "desktopicon startmenu".to_owned());
+                let install_result = platform::install_me(
+                    &install_options,
+                    install_path_override.unwrap_or_default(),
+                    !launch_after,
+                    args.len() > 1,
+                    no_startup_flag,
+                );
+                if let Err(e) = &install_result {
+                    log::error!("install_me failed: {}", e);
+                    std::process::exit(1);
+                }
+
+                if let Some(text) = settings_text {
+                    if args.iter().any(|a| a == "--enrollment-token" || a == "--invite-code") {
+                        let sentinel = Config::shared_path("Enrolled.toml");
+                        let wait = std::time::Duration::from_secs(wait_for_enrollment.unwrap_or(60));
+                        let start = std::time::Instant::now();
+                        while !sentinel.exists() && start.elapsed() < wait {
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                        }
+                    }
+                    match crate::settings_file::import_after_install(&text) {
+                        Ok(report) => crate::settings_file::print_report(&report),
+                        Err(e) => {
+                            println!("{}", e);
+                            log::error!("Settings file not applied after install: {}", e);
+                            std::process::exit(4);
+                        }
+                    }
+                }
+
+                if let Some(timeout_secs) = wait_for_enrollment {
+                    let sentinel = Config::shared_path("Enrolled.toml");
+                    let start = std::time::Instant::now();
+                    while start.elapsed().as_secs() < timeout_secs {
+                        if sentinel.exists() {
+                            return None;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
+                    std::process::exit(2);
+                }
+                return None;
+            } else if args[0] == "--extract" {
+                return None;
+            } else if args[0] == "--portable-service" {
+                crate::platform::elevate_or_run_as_system(
+                    click_setup,
+=== core_main.rs 978-1062 ===
+                // prevent server exit when encountering errors from tray
+                hbb_common::allow_err!(handler.join());
+            }
+            return None;
+        } else if args[0] == "--password" {
+            #[cfg(target_os = "macos")]
+            if crate::shared_mac::still_on() {
+                println!("This Mac shares one ID between its users. Set the password with: --shared-mac password");
+                std::process::exit(1);
+            }
+            if args.len() == 2 {
+                if crate::platform::is_installed() && is_root() {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    if let Err(reason) = crate::device_link::store_password(&args[1]) {
+                        println!("{reason}");
+                        std::process::exit(1);
+                    }
+                    if let Err(err) = crate::ipc::set_permanent_password(args[1].to_owned()) {
+                        println!("{err}");
+                    } else {
+                        println!("Done!");
+                    }
+                } else {
+                    println!("Installation and administrative privileges required!");
+                }
+            }
+            return None;
+        } else if args[0] == "--shared-mac" {
+            #[cfg(target_os = "macos")]
+            let code = crate::shared_mac::run_command(&args[1..]);
+            #[cfg(not(target_os = "macos"))]
+            let code = {
+                println!("Not available on this system");
+                1
+            };
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return None;
+        } else if args[0] == "--enroll" || args[0] == "--unenroll" {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let code = if args[0] == "--enroll" {
+                crate::device_link::cli_enroll(&args[1..])
+            } else {
+                crate::device_link::cli_unenroll()
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let code = {
+                println!("Not available on this system");
+                1
+            };
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return None;
+        } else if args[0] == "--import-settings" {
+            let code = match args.get(1) {
+                Some(path) if crate::platform::is_installed() && is_root() => {
+                    crate::settings_file::cli_import(path)
+                }
+                Some(_) => {
+                    println!("Installation and administrative privileges required!");
+                    1
+                }
+                None => {
+                    println!("Usage: --import-settings <file>");
+                    1
+                }
+            };
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return None;
+        } else if args[0] == "--export-settings" {
+            let code = match args.get(1) {
+                Some(path) => crate::settings_file::cli_export(path),
+                None => {
+                    println!("Usage: --export-settings <file>");
+                    1
+                }
+            };
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return None;
+=== device_link.rs 1120-1160 ===
+#[cfg(target_os = "macos")]
+fn say_what_the_dashboard_changes(enrolled: &Enrolled) {
+    if enrolled.permanent_password.is_some() {
+        println!("The administrator password is now the default password from the dashboard's deployment settings");
+    }
+    if enrolled.settings.iter().any(|(name, _)| name == "allow-auto-record-incoming") {
+        println!("The dashboard records every session. Shared Mac mode cannot record yet, so it refuses sessions until recording is off");
+    }
+}
+
+fn invite_code_from_stdin() -> String {
+    let mut line = String::new();
+    std::io::stdin().take(256).read_to_string(&mut line).ok();
+    line.lines().next().unwrap_or("").trim().to_owned()
+}
+
+pub fn cli_enroll(args: &[String]) -> i32 {
+    let dashboard = match args {
+        [] => None,
+        [flag, address] if flag == "--dashboard" => Some(address.as_str()),
+        _ => {
+            println!("Usage: --enroll [--dashboard https://host] < file-with-the-code");
+            return 1;
+        }
+    };
+    if !crate::platform::is_installed() || !runs_as_root() {
+        println!("Installation and administrative privileges required!");
+        return 1;
+    }
+    if !may_restart_the_service() {
+        return 1;
+    }
+    #[cfg(target_os = "macos")]
+    let needs_new_key = crate::shared_mac::still_on();
+    #[cfg(not(target_os = "macos"))]
+    let needs_new_key = false;
+    #[cfg(target_os = "macos")]
+    if !needs_new_key {
+        take_login_window_identity();
+    }
+    let device_key = if needs_new_key { String::new() } else { crate::dashboard::get_device_key() };
+=== dashboard url ===
+dashboard.rs:178: let v = Config::get_option("dashboard-ws-url");
+    if v.is_empty() { DASHBOARD_WS_URL.to_string() } else { v }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn builtin_addresses() -> (String, String) {
+    (DASHBOARD_API_URL.to_owned(), DASHBOARD_WS_URL.to_owned())
+}
+
+pub(crate) fn dashboard_api_base() -> String {
+    let v = Config::get_option("dashboard-api-url");
+    if v.is_empty() { DASHBOARD_API_URL.to_string() } else { v }
+}
+dashboard.rs:187: pub(crate) fn dashboard_api_base() -> String {
+    let v = Config::get_option("dashboard-api-url");
+    if v.is_empty() { DASHBOARD_API_URL.to_string() } else { v }
+}
+
+pub fn dashboard_origin() -> String {
+    dashboard_api_base()
+        .trim_end_matches('/')
+        .trim_end_matches("/api")
+        .to_string()
+}
+
+pub fn portal_url(slug: &str) -> String {
+dashboard.rs:188: let v = Config::get_option("dashboard-api-url");
+    if v.is_empty() { DASHBOARD_API_URL.to_string() } else { v }
+}
+
+pub fn dashboard_origin() -> String {
+    dashboard_api_base()
+        .trim_end_matches('/')
+        .trim_end_matches("/api")
+        .to_string()
+}
+
+pub fn portal_url(slug: &str) -> String {
+    if slug.is_empty() {
+dashboard.rs:232: apply_dashboard_endpoint("dashboard-ws-url", &map["dashboardws"], "wss", "/socket.io/");
+    apply_dashboard_endpoint("dashboard-api-url", &map["dashboardapi"], "https", "/api");
+}
+
+fn apply_region_from_response(resp: &serde_json::Value) {
+    let region = &resp["dashboard_region"];
+    if let (Some(api), Some(ws)) = (region["api"].as_str(), region["ws"].as_str()) {
+        if api.starts_with("https://") && ws.starts_with("wss://") {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            crate::device_link::follow_region(api, ws);
+            Config::set_option("dashboard-api-url".to_owned(), api.to_owned());
+            Config::set_option("dashboard-ws-url".to_owned(), ws.to_owned());
+            Config::set_option("dashboard-region-pinned".to_owned(), "Y".to_owned());
+dashboard.rs:233: apply_dashboard_endpoint("dashboard-api-url", &map["dashboardapi"], "https", "/api");
+}
+
+fn apply_region_from_response(resp: &serde_json::Value) {
+    let region = &resp["dashboard_region"];
+    if let (Some(api), Some(ws)) = (region["api"].as_str(), region["ws"].as_str()) {
+        if api.starts_with("https://") && ws.starts_with("wss://") {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            crate::device_link::follow_region(api, ws);
+            Config::set_option("dashboard-api-url".to_owned(), api.to_owned());
+            Config::set_option("dashboard-ws-url".to_owned(), ws.to_owned());
+            Config::set_option("dashboard-region-pinned".to_owned(), "Y".to_owned());
+        }
+dashboard.rs:242: Config::set_option("dashboard-api-url".to_owned(), api.to_owned());
+            Config::set_option("dashboard-ws-url".to_owned(), ws.to_owned());
+            Config::set_option("dashboard-region-pinned".to_owned(), "Y".to_owned());
+        }
+    }
+}
+
+pub async fn validate_invite(invite_code: &str) -> ResultType<(String, String, String, String)> {
+    refresh_dashboard_endpoints().await;
+    let client = crate::common::make_http_client();
+    let url = format!(
+        "{}?action=validateInvite&invite_code={}",
+        dashboard_api_base(), invite_code
+dashboard.rs:243: Config::set_option("dashboard-ws-url".to_owned(), ws.to_owned());
+            Config::set_option("dashboard-region-pinned".to_owned(), "Y".to_owned());
+        }
+    }
+}
+
+pub async fn validate_invite(invite_code: &str) -> ResultType<(String, String, String, String)> {
+    refresh_dashboard_endpoints().await;
+    let client = crate::common::make_http_client();
+    let url = format!(
+        "{}?action=validateInvite&invite_code={}",
+        dashboard_api_base(), invite_code
+    );
+dashboard.rs:357: "dashboard-api-url",
+    "dashboard-ws-url",
+    "dashboard-region-pinned",
+    "last_enrolled_invite_code",
+];
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn leave_link_to_server() {
+    let keys: Vec<&str> = SERVICE_LINK_OPTIONS
+        .iter()
+        .chain(crate::core_main::SERVICE_ONLY_OPTIONS.iter())
+        .copied()
+        .collect();
+dashboard.rs:358: "dashboard-ws-url",
+    "dashboard-region-pinned",
+    "last_enrolled_invite_code",
+];
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn leave_link_to_server() {
+    let keys: Vec<&str> = SERVICE_LINK_OPTIONS
+        .iter()
+        .chain(crate::core_main::SERVICE_ONLY_OPTIONS.iter())
+        .copied()
+        .collect();
+    Config::set_options_owned_elsewhere(&keys);
+dashboard.rs:439: && matches!(key.as_str(), "custom-api-url" | "dashboard-api-url" | "dashboard-ws-url"));
+        if !owned || incoming.get(&key) == current.get(&key) {
+            continue;
+        }
+        log::warn!("IPC: kept the service value of {}", key);
+        match current.get(&key) {
+            Some(value) => incoming.insert(key, value.clone()),
+            None => incoming.remove(&key),
+        };
+    }
+}
+
+#[cfg(windows)]
