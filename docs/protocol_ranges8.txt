@@ -1,0 +1,255 @@
+=== ticket files ===
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\shared_tickets.rs
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\ui\ticket.html
+C:\Users\JasBatra\Downloads\hoptodesk-fork\src\ui\ticket.tis
+=== dashboard.rs 3995-4030 ===
+pub fn fetch_support_contact() -> ResultType<serde_json::Value> {
+    let dashboard_user_id = get_dashboard_user_id();
+    if dashboard_user_id.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()?;
+    let url = format!("{}?action=getBranding", dashboard_api_base());
+    let resp: serde_json::Value = client
+        .post(&url)
+        .form(&[
+            ("dashboard_user_id", dashboard_user_id),
+            ("device_id", Config::get_id()),
+            ("device_key", get_device_key()),
+        ])
+        .send()?
+        .json()?;
+    let b = &resp["branding"];
+    Ok(serde_json::json!({
+        "name": b["company_name"].as_str().unwrap_or(""),
+        "support_email": b["support_email"].as_str().unwrap_or(""),
+        "phone": b["phone_number"].as_str().unwrap_or(""),
+        "portal_slug": b["portal_slug"].as_str().unwrap_or(""),
+    }))
+}
+
+pub fn get_my_tickets() -> ResultType<serde_json::Value> {
+    #[cfg(target_os = "macos")]
+    if crate::shared_tickets::window_asks_root() {
+        return crate::shared_tickets::ask_root(crate::shared_tickets::Ask::List);
+    }
+    let device_id = Config::get_id();
+    let dashboard_user_id = get_dashboard_user_id();
+
+    let client = reqwest::blocking::Client::builder()
+=== dashboard.rs 4140-4240 ===
+
+pub fn upload_attachment(ticket_id: i64, file_path: &str) -> ResultType<()> {
+    let file_path = percent_decode_path(file_path);
+    #[cfg(target_os = "macos")]
+    if crate::shared_tickets::window_asks_root() {
+        return crate::shared_tickets::upload_from_window(ticket_id, &file_path);
+    }
+    log::info!("upload_attachment: ticket_id={}, file_path={}", ticket_id, file_path);
+    let path = std::path::Path::new(&file_path);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let file_content = match std::fs::read(&file_path) {
+        Ok(c) => c,
+        Err(e) => {
+            log::error!("Failed to read file '{}': {}", file_path, e);
+            hbb_common::bail!("Cannot read file '{}': {}", file_path, e);
+        }
+    };
+    log::info!("Read {} bytes from {}", file_content.len(), file_name);
+    upload_attachment_bytes(ticket_id, &file_name, file_content)
+}
+
+pub fn upload_attachment_bytes(ticket_id: i64, file_name: &str, file_content: Vec<u8>) -> ResultType<()> {
+    let device_id = Config::get_id();
+    let dashboard_user_id = get_dashboard_user_id();
+    let file_name = file_name.to_owned();
+    let encrypted = if !dashboard_user_id.is_empty() {
+        encrypt_attachment(&file_content, &dashboard_user_id)
+    } else {
+        file_content
+    };
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()?;
+    let url = format!("{}?action=customerUploadAttachment", dashboard_api_base());
+
+    let part = reqwest::blocking::multipart::Part::bytes(encrypted)
+        .file_name(file_name.clone())
+        .mime_str("application/octet-stream")?;
+
+    let form = reqwest::blocking::multipart::Form::new()
+        .text("action", "customerUploadAttachment")
+        .text("ticket_id", ticket_id.to_string())
+        .text("device_id", device_id)
+        .text("device_key", get_device_key())
+        .text("customer_name", "Customer")
+        .part("file", part);
+
+    log::info!("Uploading attachment to {}", url);
+    let resp = client.post(&url).multipart(form).send()?;
+    let status = resp.status();
+    let body_text = resp.text().unwrap_or_default();
+    log::info!("Upload response: HTTP {} body={}", status, body_text);
+    let body: serde_json::Value = serde_json::from_str(&body_text).unwrap_or_default();
+    if !status.is_success() {
+        hbb_common::bail!("HTTP {}: {}", status, body.get("message").and_then(|m| m.as_str()).unwrap_or(&body_text));
+    }
+    if body["success"].as_bool() == Some(false) {
+        hbb_common::bail!("{}", body["message"].as_str().unwrap_or("upload failed"));
+    }
+    log::info!("Attachment uploaded successfully: {}", file_name);
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn upload_support_logs(zip: Vec<u8>) -> ResultType<String> {
+    #[cfg(target_os = "macos")]
+    if crate::shared_tickets::window_asks_root() {
+        return crate::shared_tickets::logs_from_window(zip);
+    }
+    let platform = if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "mac"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        "other"
+    };
+    let key = hbb_common::tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map(|rt| rt.block_on(device_key(follows_service())))
+        .unwrap_or_else(|_| get_device_key());
+    upload_support_logs_to(
+        &format!("{}?action=uploadSupportLogs", dashboard_api_base()),
+        Config::get_id(),
+        key,
+        platform,
+        zip,
+    )
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn upload_support_logs_to(
+    url: &str,
+    device_id: String,
+    device_key: String,
+=== ticket fields in UI ===
+shared_tickets.rs:19: pub const MAX_ATTACHMENT_BYTES: usize = 30 * 1024 * 1024;
+shared_tickets.rs:20: pub const MAX_LOGS_BYTES: usize = 20 * 1024 * 1024;
+shared_tickets.rs:21: pub const MAX_FRAME_BYTES: usize = 41 * 1024 * 1024;
+shared_tickets.rs:22: const MAX_FILE_NAME_CHARS: usize = 200;
+shared_tickets.rs:41: Reply { ticket_id: i64, message: String },
+shared_tickets.rs:42: Upload { ticket_id: i64, file_name: String, content: String },
+shared_tickets.rs:71: let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+shared_tickets.rs:72: ask_root(Ask::Upload { ticket_id, file_name, content }).map(|_| ())
+shared_tickets.rs:84: conn.limit_frame_size(MAX_FRAME_BYTES);
+shared_tickets.rs:110: let (ticket_id, ticket_number) = dashboard::submit_ticket_as(name, &email, &subject, &description, &priority)?;
+shared_tickets.rs:111: Ok(json!({ "ticket_id": ticket_id, "ticket_number": ticket_number }))
+shared_tickets.rs:126: Ask::Reply { ticket_id, message } => {
+shared_tickets.rs:128: Ok(json!(dashboard::add_reply(ticket_id, &message)?))
+shared_tickets.rs:130: Ask::Upload { ticket_id, file_name, content } => {
+shared_tickets.rs:133: dashboard::upload_attachment_bytes(ticket_id, &plain_file_name(&file_name), content)?;
+shared_tickets.rs:140: fn decoded(text: &str, most: usize) -> ResultType<Vec<u8>> {
+shared_tickets.rs:147: fn plain_file_name(asked: &str) -> String {
+shared_tickets.rs:148: let name: String = asked.rsplit(['/', '\\']).next().unwrap_or_default().chars().take(MAX_FILE_NAME_CHARS).collect();
+shared_tickets.rs:157: match ticket["submitted_by_name"].as_str().filter(|sender| !sender.is_empty()) {
+shared_tickets.rs:158: Some(sender) => sender == name,
+shared_tickets.rs:221: fn a_file_name_keeps_no_folder() {
+shared_tickets.rs:222: assert_eq!(plain_file_name("/Users/example/report.pdf"), "report.pdf");
+shared_tickets.rs:223: assert_eq!(plain_file_name("..\\..\\x.txt"), "x.txt");
+shared_tickets.rs:224: assert_eq!(plain_file_name(".."), "file");
+shared_tickets.rs:225: assert_eq!(plain_file_name(""), "file");
+shared_tickets.rs:226: assert_eq!(plain_file_name(&"a".repeat(500)).len(), MAX_FILE_NAME_CHARS);
+shared_tickets.rs:230: fn oversized_uploads_are_refused_before_decoding() {
+shared_tickets.rs:239: let call = serde_json::to_string(&Ask::Upload { ticket_id: 1, file_name: "f".repeat(MAX_FILE_NAME_CHARS), content }).unwrap();
+ticket.html:8: size: *;
+ticket.html:37: size: *;
+ticket.html:46: size: *;
+ticket.html:50: size: *;
+ticket.html:67: font-size: 0.9em;
+ticket.html:83: font-size: 0.95em;
+ticket.html:104: resize: none;
+ticket.html:147: font-size: 0.9em;
+ticket.html:197: font-size: 0.85em;
+ticket.html:206: font-size: 0.85em;
+ticket.html:212: size: *;
+ticket.html:233: div.ticket-row > span.subject {
+ticket.html:238: div.ticket-row > span.status {
+ticket.html:241: font-size: 0.85em;
+ticket.html:248: font-size: 0.85em;
+ticket.html:261: size: *;
+ticket.html:281: font-size: 1.1em;
+ticket.html:288: div.conv-header > span.status {
+ticket.html:291: font-size: 0.85em;
+ticket.html:296: div.messages {
+ticket.html:303: div.message {
+ticket.html:310: div.message.customer {
+ticket.html:315: div.message.support {
+ticket.html:320: div.message > div.author {
+ticket.html:322: font-size: 0.85em;
+ticket.html:326: div.message > div.text {
+ticket.html:330: div.message > div.time {
+ticket.html:331: font-size: 0.75em;
+ticket.html:371: div.status-msg {
+ticket.html:376: font-size: 0.85em;
+ticket.html:379: div.status-msg.success {
+ticket.html:384: div.status-msg.error {
+ticket.html:396: font-size: 0.85em;
+ticket.html:421: font-size: 0.9em;
+ticket.html:448: font-size: 0.7em;
+ticket.html:465: <div #ticket-root style="size: *;" />
+ticket.tis:16: var last_message_count = 0;
+ticket.tis:85: last_message_count = 0;
+ticket.tis:142: var sizeStr = handler.get_file_size(path);
+ticket.tis:143: var fileSize = (sizeStr || "0").toInteger();
+ticket.tis:144: if (fileSize > 31457280) {
+ticket.tis:145: var sizeMB = (fileSize / 1048576.0).toFixed(1);
+ticket.tis:146: msgbox("custom-error", translate("Error"), translate("File size") + " (" + sizeMB + " MB) " + translate("exceeds 30MB limit. Please choose a smaller file."));
+ticket.tis:164: var sizeStr = handler.get_file_size(f);
+ticket.tis:165: var fileSize = (sizeStr || "0").toInteger();
+ticket.tis:166: nameEl.text = name + " (" + formatSize(fileSize) + ")";
+ticket.tis:228: msgbox("custom-nocancel-success", translate("Success"), translate("Ticket submitted successfully!") + " (#" + (data.ticket_number || ticket_id) + ")");
+ticket.tis:270: <span .status #conv-status></span>
+ticket.tis:272: <div .messages #conv-messages></div>
+ticket.tis:302: last_message_count = 0;
+ticket.tis:306: if (t.id == id) { title = t.title || ""; st = t.status || ""; break; }
+ticket.tis:351: if (stEl) stEl.text = statusLabel(t.status || "");
+ticket.tis:352: showNotification(translate("Status") + ": " + statusLabel(t.status || ""));
+ticket.tis:370: last_message_count = 0;
+ticket.tis:374: var el = this.$(#conv-messages);
+ticket.tis:375: if (last_message_count == 0) {
+ticket.tis:380: var messages = parseData(result);
+ticket.tis:381: if (messages && messages.length > 0) {
+ticket.tis:382: if (messages.length != last_message_count) {
+ticket.tis:384: for (var m in messages) {
+ticket.tis:387: var time = m.created_at || "";
+ticket.tis:389: html += "<div .message ." + cls + ">";
+ticket.tis:391: html += "<div .text>" + htmlEscape(m.message || "") + "</div>";
+ticket.tis:397: last_message_count = messages.length;
+ticket.tis:400: el.html = "<div .loading>" + translate("No messages") + "</div>";
+ticket.tis:401: last_message_count = 0;
+ticket.tis:404: if (last_message_count == 0) {
+ticket.tis:405: el.html = "<div .status-msg .error>" + translate("Failed to load conversation") + "</div>";
+ticket.tis:418: var url = a.download_url || "";
+ticket.tis:419: html += "<div .conv-attachment-item data-url='" + htmlEscape(url) + "'>" + htmlEscape(a.file_name || "file") + " (" + formatSize(a.file_size || 0) + ")</div>";
+ticket.tis:445: var sizeStr = handler.get_file_size(path);
+ticket.tis:446: var fileSize = (sizeStr || "0").toInteger();
+ticket.tis:447: if (fileSize > 31457280) {
+ticket.tis:448: var sizeMB = (fileSize / 1048576.0).toFixed(1);
+ticket.tis:449: msgbox("custom-error", translate("Error"), translate("File size") + " (" + sizeMB + " MB) " + translate("exceeds 30MB limit. Please choose a smaller file."));
+ticket.tis:538: function formatSize(bytes) {
+ticket.tis:556: var date = t.created_at || "";
+ticket.tis:559: html += "<span .subject>" + htmlEscape(t.title || "") + "</span>";
+ticket.tis:560: html += "<span .status>" + htmlEscape(statusLabel(t.status)) + "</span>";
+ticket.tis:572: if (listEl) listEl.html = "<div .status-msg .error>" + translate("Failed to load tickets") + "</div>";
+ticket.tis:635: for (var t in tickets_data) before[t.id] = t.status || "";
+ticket.tis:639: if (before[t2.id] !== undefined && before[t2.id] != (t2.status || "")) { changed = t2; break; }
+ticket.tis:643: if (changed) showNotification(translate("Status") + ": " + statusLabel(changed.status || ""));
