@@ -1,4 +1,5 @@
 'use strict';
+const crypto = require('crypto');
 
 const BOOL_KEYS = [
   'file_transfer', 'clipboard', 'keyboard', 'audio', 'remote_printing', 'terminal', 'tunnel', 'kvm',
@@ -36,6 +37,17 @@ module.exports = function install({ db, nsp, sockets, sendTo, adminActions, pars
     ended_at INTEGER, session_type TEXT, remote_ip TEXT, peer_name TEXT, issue TEXT, reason TEXT
   )`);
 
+  // The app and the Windows service both register the same device, so keep every socket.
+  const all = new Map();
+  const waiting = new Map();
+
+  const sendAll = (id, event, data) => {
+    const set = all.get(id);
+    if (!set || set.size === 0) return sendTo(id, event, data);
+    for (const s of set) s.emit(event, data);
+    return true;
+  };
+
   const targets = (i) => {
     if (i.device_id) return [String(i.device_id)];
     if (i.all === true || i.all === 'true') return db.prepare('SELECT device_id FROM devices').all().map((r) => r.device_id);
@@ -55,7 +67,7 @@ module.exports = function install({ db, nsp, sockets, sendTo, adminActions, pars
     let delivered = 0;
     for (const id of ids) {
       db.prepare('UPDATE devices SET policy = ? WHERE device_id = ?').run(json, id);
-      if (sendTo(id, 'settings:device_policy', policy)) delivered++;
+      if (sendAll(id, 'settings:device_policy', policy)) delivered++;
     }
     return { success: true, policy, devices: ids.length, delivered };
   };
@@ -82,9 +94,28 @@ module.exports = function install({ db, nsp, sockets, sendTo, adminActions, pars
     }
     let delivered = 0;
     for (const id of live) {
-      if (sendTo(id, 'settings:network', { network_type: type, api_json: apiJson })) delivered++;
+      if (sendAll(id, 'settings:network', { network_type: type, api_json: apiJson })) delivered++;
     }
     return { success: true, delivered, offline: ids.length - live.length };
+  };
+
+  // MCP goes to every socket of the device; the first reply wins.
+  adminActions.mcp = (i) => {
+    const id = String(i.device_id || '');
+    const set = all.get(id);
+    if (!set || set.size === 0) return { success: false, code: 'offline' };
+    const request_id = crypto.randomBytes(8).toString('hex');
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => { waiting.delete(request_id); resolve({ success: false, code: 'timeout' }); }, 30000);
+      waiting.set(request_id, (response) => { clearTimeout(timer); resolve({ success: true, response }); });
+      for (const s of set) s.emit('mcp:request', { request_id, actor: i.actor || 'admin', payload: i.payload });
+    });
+  };
+
+  adminActions.getSockets = (i) => {
+    const out = {};
+    for (const [id, set] of all) out[id] = set.size;
+    return { success: true, sockets: i.device_id ? { [String(i.device_id)]: (all.get(String(i.device_id)) || new Set()).size } : out };
   };
 
   adminActions.getSessions = (i) => {
@@ -96,19 +127,40 @@ module.exports = function install({ db, nsp, sockets, sendTo, adminActions, pars
   };
 
   nsp.on('connection', (socket) => {
-    const idOf = () => {
-      for (const [id, s] of sockets) if (s === socket) return id;
-      return null;
-    };
+    socket.on('register', (d) => {
+      const id = String((d && d.device_id) || '');
+      if (!id || sockets.get(id) !== socket) return;
+      socket.data.deviceId = id;
+      if (!all.has(id)) all.set(id, new Set());
+      all.get(id).add(socket);
+    });
+
+    socket.on('mcp:response', (d) => {
+      const cb = d && waiting.get(d.request_id);
+      if (cb) { waiting.delete(d.request_id); cb(d.response); }
+    });
+
+    socket.on('disconnect', () => {
+      const id = socket.data.deviceId;
+      const set = id && all.get(id);
+      if (!set) return;
+      set.delete(socket);
+      if (set.size === 0) { all.delete(id); return; }
+      if (!sockets.has(id)) {
+        sockets.set(id, set.values().next().value);
+        db.prepare('UPDATE devices SET online = 1 WHERE device_id = ?').run(id);
+      }
+    });
+
     socket.on('remote_session_start', (d) => {
-      const id = idOf();
+      const id = socket.data.deviceId;
       if (!id) return;
       d = d || {};
       db.prepare('INSERT INTO sessions (device_id, started_at, session_type, remote_ip, peer_name, issue) VALUES (?,?,?,?,?,?)')
         .run(id, now(), String(d.session_type || 'screen'), String(d.remote_ip || ''), String(d.peer_name || ''), String(d.issue || ''));
     });
     socket.on('remote_session_end', (d) => {
-      const id = idOf();
+      const id = socket.data.deviceId;
       if (!id) return;
       d = d || {};
       db.prepare('UPDATE sessions SET ended_at = ?, reason = ? WHERE id = (SELECT MAX(id) FROM sessions WHERE device_id = ? AND ended_at IS NULL)')
