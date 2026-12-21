@@ -11,6 +11,7 @@ const CATALOG = [
   { key: 'remote.files', label: 'Start file transfers', group: 'Remote access' },
   { key: 'remote.saved_password', label: 'Connect with the stored password', group: 'Remote access' },
   { key: 'passwords.manage', label: 'Change or store device passwords', group: 'Remote access' },
+  { key: 'passwords.reveal', label: 'View stored device passwords', group: 'Remote access' },
   { key: 'backstage.read', label: 'Backstage read-only operations', group: 'Backstage' },
   { key: 'backstage.write', label: 'Backstage operations that change the device', group: 'Backstage' },
   { key: 'backstage.command', label: 'Run arbitrary commands', group: 'Backstage' },
@@ -364,6 +365,8 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
     createInvite: { perm: 'devices.invite', kind: 'global' },
     getConnectionLink: { perm: (i) => (i.type === 'filetransfer' ? 'remote.files' : 'remote.connect'), kind: 'device' },
     setPassword: { perm: 'passwords.manage', kind: 'device' },
+    setPasswordMany: { perm: 'passwords.manage', kind: 'devices' },
+    revealPassword: { perm: 'passwords.reveal', kind: 'device' },
     savePassword: { perm: 'passwords.manage', kind: 'device' },
     clearPassword: { perm: 'passwords.manage', kind: 'device' },
     backstage: { perm: (i) => (READ_OPS.has(String(i.operation)) ? 'backstage.read' : 'backstage.write'), kind: 'device' },
@@ -403,6 +406,11 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
     switch (rule.kind) {
       case 'global': return a.scope.all ? null : needAll;
       case 'device': return deviceAllowed(a, devId) ? null : outDevice;
+      case 'devices': {
+        const ids = Array.isArray(i.device_ids) ? i.device_ids.map(String) : [];
+        if (!ids.length || ids.length > 500) return 'select between 1 and 500 devices';
+        return ids.every((x) => deviceAllowed(a, x)) ? null : outDevice;
+      }
       case 'device_opt': return !i.device_id || deviceAllowed(a, devId) ? null : outDevice;
       case 'device_or_global':
         if (i.device_id) return deviceAllowed(a, devId) ? null : outDevice;
