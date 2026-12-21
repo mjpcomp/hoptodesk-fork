@@ -313,6 +313,13 @@ module.exports = function install({ db, nsp, adminActions, parse, now }) {
       if (pw && LINK_SAFE.test(pw)) { url += '/' + pw; withPassword = true; }
     }
     audit(i._user, id, 'connection_link', type + (withPassword ? ' with stored password' : ''), 'ok');
+    if (type === 'filetransfer' && isTrue(i.copy_password)) {
+      const fp = readPassword(id);
+      if (fp) {
+        audit(i._user, id, 'copy_password', 'stored password handed over for the Files clipboard copy', 'ok');
+        return { success: true, url, with_password: false, password: fp };
+      }
+    }
     return { success: true, url, with_password: withPassword };
   };
 

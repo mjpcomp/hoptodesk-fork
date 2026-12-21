@@ -42,14 +42,37 @@ function health(hb) {
   return 'CPU ' + p(hb.cpu_pct) + ' / Mem ' + p(hb.mem_pct) + ' / Disk ' + p(hb.disk_pct);
 }
 
+let clipTimer = null;
+async function copyTemporarily(pw) {
+  const SECONDS = 30;
+  try {
+    await navigator.clipboard.writeText(pw);
+  } catch (e) {
+    prompt('Could not copy automatically. Stored password:', pw);
+    return;
+  }
+  msg('Password copied. Paste it when the client asks. The clipboard will be cleared in ' + SECONDS + ' seconds.');
+  clearTimeout(clipTimer);
+  clipTimer = setTimeout(async function clear() {
+    try {
+      await navigator.clipboard.writeText('');
+      msg('Clipboard cleared.');
+    } catch (e) {
+      msg('The copied password is still on the clipboard. It will be cleared when you return to this tab.', true);
+      window.addEventListener('focus', clear, { once: true });
+    }
+  }, SECONDS * 1000);
+}
+
 function launcher(label, type, id, cls) {
   return el('button', {
     textContent: label,
     className: 'small ' + cls,
     onclick: async () => {
-      const r = await api('getConnectionLink', { device_id: id, type });
+      const r = await api('getConnectionLink', { device_id: id, type, copy_password: type === 'filetransfer' });
       if (r.success) {
-        msg(r.with_password ? 'Opening with the stored password' : 'Opening (the client will ask for the password)');
+        if (r.password) await copyTemporarily(r.password);
+        else msg(r.with_password ? 'Opening with the stored password' : 'Opening (the client will ask for the password)');
         location.href = r.url;
       } else {
         msg('Could not build the link: ' + (r.error || r.code), true);
