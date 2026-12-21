@@ -11,7 +11,7 @@
 <div id='note' class='note'></div>
 <div class='card'>
 <div class='tools'>
-<input id='q' placeholder='Search name, ID, OS'>
+<input id='q' placeholder='Search name, ID, OS, IP, group, notes'>
 <select id='status'><option value=''>All</option><option value='online'>Online</option><option value='offline'>Offline</option></select>
 <select id='gfilter'><option value=''>All groups</option><option value='none'>No group</option></select>
 <button id='refresh' class='alt'>Refresh</button>
@@ -21,7 +21,7 @@
 <button id='invite'>New invite code</button>
 </div>
 <table>
-<thead><tr><th><input type='checkbox' id='selall' title='Select all shown'></th><th>Status</th><th>Device</th><th>Health</th><th>Group</th><th>Password</th><th>Actions</th></tr></thead>
+<thead><tr><th><input type='checkbox' id='selall' title='Select all shown'></th><th class='sortable' data-sort='status'>Status</th><th class='sortable' data-sort='name'>Device</th><th class='sortable' data-sort='health'>Health</th><th class='sortable' data-sort='group'>Group</th><th class='sortable' data-sort='password'>Password</th><th>Actions</th></tr></thead>
 <tbody id='rows'></tbody>
 </table>
 </div>
@@ -30,6 +30,17 @@
 <script>
 const { $, el, api, msg } = UI;
 const SAFE_ID = /^[0-9A-Za-z_.@-]{1,40}$/;
+const SORT_KEY = 'dev_sort';
+const SORTS = {
+  status: (d) => (d.in_session ? 3 : (d.online ? 2 : 1)) * 1e14 + Number(d.last_seen || 0),
+  name: (d) => String(d.name || d.computer_name || d.device_id).toLowerCase(),
+  health: (d) => (d.heartbeat && d.heartbeat.cpu_pct != null ? Number(d.heartbeat.cpu_pct) : -1),
+  group: (d) => String(d.group_name || '').toLowerCase(),
+  password: (d) => (d.password_status === 'ok' ? 2 : (d.password_status ? 1 : 0))
+};
+let sort = { key: 'name', dir: 'asc' };
+try { Object.assign(sort, JSON.parse(localStorage.getItem(SORT_KEY) || '{}')); } catch (e) { sort = { key: 'name', dir: 'asc' }; }
+if (!SORTS[sort.key]) sort = { key: 'name', dir: 'asc' };
 let groups = [];
 let devices = [];
 let total = 0;
@@ -91,12 +102,11 @@ function launcher(label, type, id, cls) {
 
 async function checkPassword(id) {
   await sleep(3500);
-  const r = await api('getDevices', { search: id, per_page: 5 });
-  const d = (r.devices || []).find((x) => x.device_id === id);
+  await load(true);
+  const d = devices.find((x) => x.device_id === id);
   if (d && d.password_status === 'ok') msg('The device accepted the new password and it is stored.');
   else if (d && d.password_status === 'pending') msg('Still waiting for the device to confirm the new password.');
   else msg('The device did not accept the password. It may only allow one-time passwords: switch it to a permanent password in the app.', true);
-  load(true);
 }
 
 function passwordCell(dev) {
@@ -148,14 +158,44 @@ function groupCell(dev) {
   sel.onchange = async () => {
     const r = await api('setDeviceGroup', { device_id: dev.device_id, group_id: sel.value === '' ? null : Number(sel.value) });
     if (r.success) msg('Group updated and policy applied.');
-    else { msg('Failed: ' + (r.error || r.code), true); load(true); }
+    else msg('Failed: ' + (r.error || r.code), true);
+    load(true);
   };
   return el('td', {}, sel);
 }
 
-function visible() {
-  const f = $('#gfilter').value;
-  return devices.filter((d) => f === '' || (f === 'none' ? d.group_id == null : String(d.group_id) === f));
+function sorted(list) {
+  const f = SORTS[sort.key];
+  const dir = sort.dir === 'desc' ? -1 : 1;
+  return list.slice().sort((a, b) => {
+    const x = f(a);
+    const y = f(b);
+    if (x < y) return -dir;
+    if (x > y) return dir;
+    return SORTS.name(a) < SORTS.name(b) ? -1 : 1;
+  });
+}
+
+function filtered() {
+  const q = $('#q').value.trim().toLowerCase();
+  const st = $('#status').value;
+  const gf = $('#gfilter').value;
+  return devices.filter((d) => {
+    if (st === 'online' && !d.online) return false;
+    if (st === 'offline' && d.online) return false;
+    if (gf === 'none' ? d.group_id != null : (gf !== '' && String(d.group_id) !== gf)) return false;
+    if (!q) return true;
+    return [d.device_id, d.name, d.computer_name, d.os, d.local_ip, d.group_name, d.note].some((v) => String(v || '').toLowerCase().includes(q));
+  });
+}
+const visible = () => sorted(filtered());
+
+function markSort() {
+  for (const th of document.querySelectorAll('th.sortable')) {
+    const on = th.dataset.sort === sort.key;
+    th.classList.toggle('active', on);
+    th.textContent = th.dataset.label + (on ? (sort.dir === 'asc' ? ' ▲' : ' ▼') : '');
+  }
 }
 
 function syncSelection() {
@@ -188,14 +228,18 @@ function fillGroupFilter() {
 }
 
 function render() {
+  markSort();
   const body = $('#rows');
   body.replaceChildren();
   const list = visible();
   for (const dev of list) {
     const label = dev.in_session ? 'In session' : (dev.online ? 'Online' : 'Offline');
     const st = el('td', {}, el('span', { className: 'dot' + (dev.online ? ' on' : '') }), label);
-    const name = el('td', {}, el('div', { textContent: dev.name || dev.computer_name || dev.device_id }),
+    if (!dev.online) st.append(el('div', { className: 'note', textContent: UI.ago(dev.last_seen) }));
+    const name = el('td', {},
+      el('div', { className: 'link', textContent: dev.name || dev.computer_name || dev.device_id, onclick: () => openDrawer(dev.device_id) }),
       el('div', { className: 'note', textContent: dev.device_id + (dev.os ? ' | ' + dev.os : '') }));
+    if (dev.note) name.append(el('div', { className: 'snippet', textContent: dev.note, title: dev.note }));
     const act = el('td');
     if (SAFE_ID.test(String(dev.device_id))) {
       if (UI.allowed('remote.connect')) act.append(launcher('Connect', 'connect', dev.device_id, ''));
@@ -204,17 +248,14 @@ function render() {
     body.append(el('tr', {}, selectCell(dev), st, name, el('td', { textContent: health(dev.heartbeat) }), groupCell(dev), passwordCell(dev), act));
   }
   if (!list.length) body.append(el('tr', {}, el('td', { colSpan: 7, className: 'note', textContent: 'No devices' })));
-  $('#count').textContent = list.length + ' devices' + (total > devices.length ? ' (first ' + devices.length + ' of ' + total + ')' : '');
+  $('#count').textContent = list.length + ' of ' + devices.length + ' devices' + (total > devices.length ? ' (first ' + devices.length + ' of ' + total + ' loaded)' : '');
   syncSelection();
 }
 
 async function load(force) {
   if (!force && document.activeElement && document.activeElement.tagName === 'SELECT') return;
   try {
-    const [d, g] = await Promise.all([
-      api('getDevices', { search: $('#q').value.trim(), status: $('#status').value, per_page: 500 }),
-      api('listGroups')
-    ]);
+    const [d, g] = await Promise.all([api('getDevices', { per_page: 500 }), api('listGroups')]);
     if (!d.success) return msg('Could not load devices: ' + (d.error || d.code), true);
     groups = g.groups || [];
     devices = d.devices || [];
@@ -224,6 +265,141 @@ async function load(force) {
     render();
   } catch (e) {
     msg('Could not load devices: ' + e.message, true);
+  }
+}
+
+const labelOf = (s) => {
+  const t = String(s).replace(/[_-]+/g, ' ').trim();
+  return t.charAt(0).toUpperCase() + t.slice(1);
+};
+function flat(o, prefix, out, depth) {
+  for (const [k, v] of Object.entries(o || {})) {
+    const key = prefix ? prefix + ' ' + k : k;
+    if (v == null || v === '') continue;
+    if (Array.isArray(v)) out.push([key, v.every((x) => typeof x !== 'object') ? v.join(', ') : JSON.stringify(v)]);
+    else if (typeof v === 'object') { if (depth < 2) flat(v, key, out, depth + 1); else out.push([key, JSON.stringify(v)]); }
+    else out.push([key, String(v)]);
+  }
+  return out;
+}
+function kvTable(rows) {
+  const t = el('table', { className: 'kv' });
+  for (const [k, v] of rows) {
+    if (v == null || v === '') continue;
+    t.append(el('tr', {}, el('td', { textContent: k }), el('td', { textContent: String(v).slice(0, 400) })));
+  }
+  return t;
+}
+function section(title, ...kids) {
+  return el('div', {}, el('h3', { textContent: title }), ...kids);
+}
+function gauge(label, v) {
+  if (v == null) return null;
+  const pct = Math.max(0, Math.min(100, Math.round(Number(v))));
+  const fill = el('i');
+  fill.style.width = pct + '%';
+  if (pct >= 90) fill.className = 'hot'; else if (pct >= 75) fill.className = 'warm';
+  return el('div', { className: 'gauge' }, el('span', { textContent: label }), el('div', { className: 'bar' }, fill), el('span', { textContent: pct + '%' }));
+}
+const HB_SKIP = new Set(['cpu_pct', 'mem_pct', 'disk_pct', 'system', 'in_session']);
+
+function closeDrawer() {
+  for (const id of ['drawer', 'bd']) { const n = document.getElementById(id); if (n) n.remove(); }
+}
+
+async function openDrawer(id) {
+  closeDrawer();
+  const dev = devices.find((d) => d.device_id === id);
+  if (!dev) return;
+  const dr = el('aside', { className: 'drawer', id: 'drawer' }, el('div', { className: 'note', textContent: 'Loading...' }));
+  document.body.append(el('div', { className: 'backdrop', id: 'bd', onclick: closeDrawer }), dr);
+  let det = {};
+  let ses = [];
+  try {
+    const [a, b] = await Promise.all([api('getDeviceDetails', { device_id: id }), api('getSessions', { device_id: id, per_page: 10 })]);
+    if (a.success) det = a.device;
+    if (b.success) ses = b.sessions || [];
+  } catch (e) {
+    msg('Could not load the device details: ' + e.message, true);
+  }
+  if (document.getElementById('drawer') !== dr) return;
+  fillDrawer(dr, dev, det, ses);
+}
+
+function fillDrawer(dr, dev, det, ses) {
+  const id = dev.device_id;
+  const hb = det.heartbeat || dev.heartbeat || {};
+  const sys = det.system || dev.system || {};
+  const title = el('h2', { textContent: dev.name || dev.computer_name || id });
+  dr.replaceChildren(el('div', { className: 'tools' }, title, el('span', { className: 'grow' }), el('button', { className: 'small alt', textContent: 'Close', onclick: closeDrawer })));
+
+  const actions = el('div', { className: 'tools' });
+  if (SAFE_ID.test(String(id))) {
+    if (UI.allowed('remote.connect')) actions.append(launcher('Connect', 'connect', id, ''));
+    if (UI.allowed('remote.files')) actions.append(launcher('Files', 'filetransfer', id, 'alt'));
+  }
+  if (!dev.online && UI.allowed('devices.wake')) {
+    actions.append(el('button', { className: 'small alt', textContent: 'Wake', onclick: async () => {
+      const r = await api('wakeDevice', { device_id: id });
+      if (r.success && r.ok) msg('Wake signal sent.');
+      else msg('Could not wake it: ' + (r.reason || r.error || r.code || 'no relay available'), true);
+    } }));
+  }
+  dr.append(actions);
+
+  if (UI.allowed('devices.rename')) {
+    const input = el('input', { value: dev.name || '', placeholder: 'Device name' });
+    dr.append(el('div', { className: 'tools' }, input, el('button', { className: 'small alt', textContent: 'Rename', onclick: async () => {
+      const r = await api('setDeviceName', { device_id: id, name: input.value.trim() });
+      if (r.success) { dev.name = input.value.trim(); title.textContent = dev.name || id; render(); msg('Renamed.'); } else msg('Could not rename: ' + (r.error || r.code), true);
+    } })));
+  }
+
+  dr.append(section('Overview', kvTable([
+    ['Status', dev.in_session ? 'In session' : (dev.online ? 'Online' : 'Offline')],
+    ['Last seen', dev.online ? 'now' : UI.when(dev.last_seen) + ' (' + UI.ago(dev.last_seen) + ')'],
+    ['Enrolled', UI.when(dev.created_at)],
+    ['Device ID', id],
+    ['Computer name', dev.computer_name],
+    ['Operating system', dev.os],
+    ['Local IP', dev.local_ip],
+    ['MAC address', dev.mac],
+    ['Group', dev.group_name],
+    ['Password', dev.password_status ? (dev.password_status === 'ok' ? 'Stored' : 'Stored (' + dev.password_status + ')') : 'Not stored']
+  ])));
+
+  const extra = flat(Object.fromEntries(Object.entries(hb).filter(([k]) => !HB_SKIP.has(k))), '', [], 0).map(([k, v]) => [labelOf(k), v]);
+  dr.append(section('Live health', gauge('CPU', hb.cpu_pct), gauge('Memory', hb.mem_pct), gauge('Disk', hb.disk_pct), kvTable(extra)));
+
+  const sysRows = flat(sys, '', [], 0).map(([k, v]) => [labelOf(k), v]);
+  if (sysRows.length) dr.append(section('System details', kvTable(sysRows)));
+
+  const note = det.note != null ? det.note : (dev.note || '');
+  const area = el('textarea', { value: note, maxLength: 4000, placeholder: 'Notes about this device (location, owner, quirks)...', readOnly: !UI.allowed('devices.notes') });
+  const meta = el('div', { className: 'meta', textContent: det.note_at ? 'Last edited by ' + (det.note_by || 'unknown') + ', ' + UI.ago(det.note_at) : '' });
+  const noteBox = section('Notes', area, meta);
+  if (UI.allowed('devices.notes')) {
+    noteBox.append(el('button', { className: 'small', textContent: 'Save note', onclick: async () => {
+      const r = await api('saveNote', { device_id: id, note: area.value });
+      if (r.success) {
+        dev.note = area.value.slice(0, 200);
+        meta.textContent = 'Last edited by ' + (r.updated_by || 'you') + ', just now';
+        render();
+        msg('Note saved.');
+      } else {
+        msg('Could not save the note: ' + (r.error || r.code), true);
+      }
+    } }));
+  }
+  dr.append(noteBox);
+
+  const dur = (s) => (!s.ended_at ? 'in progress' : (Math.round((s.ended_at - s.started_at) / 60000) < 1 ? 'under 1 min' : Math.round((s.ended_at - s.started_at) / 60000) + ' min'));
+  if (ses.length) {
+    const t = el('table', { className: 'kv' }, el('tr', {}, ...['When', 'Type', 'Remote', 'Who', 'Length'].map((h) => el('th', { textContent: h }))));
+    for (const s of ses) {
+      t.append(el('tr', {}, el('td', { textContent: UI.when(s.started_at) }), el('td', { textContent: s.session_type || '' }), el('td', { textContent: s.remote_ip || '' }), el('td', { textContent: s.peer_name || '' }), el('td', { textContent: dur(s) })));
+    }
+    dr.append(section('Recent sessions', t));
   }
 }
 
@@ -254,10 +430,19 @@ async function bulkPassword() {
   await UI.boot('devices', 'Devices');
   if (!UI.allowed('devices.invite')) $('#invite').hidden = true;
   if (!UI.allowed('passwords.manage')) { $('#bulkpw').hidden = true; $('#selall').hidden = true; }
+  for (const th of document.querySelectorAll('th.sortable')) {
+    th.dataset.label = th.textContent;
+    th.onclick = () => {
+      sort = { key: th.dataset.sort, dir: sort.key === th.dataset.sort && sort.dir === 'asc' ? 'desc' : 'asc' };
+      localStorage.setItem(SORT_KEY, JSON.stringify(sort));
+      render();
+    };
+  }
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDrawer(); });
   $('#refresh').onclick = () => load(true);
-  $('#q').oninput = () => load(true);
-  $('#status').onchange = () => load(true);
-  $('#gfilter').onchange = () => render();
+  $('#q').oninput = render;
+  $('#status').onchange = render;
+  $('#gfilter').onchange = render;
   $('#selall').onchange = () => {
     const on = $('#selall').checked;
     for (const d of visible()) { if (on) selected.add(d.device_id); else selected.delete(d.device_id); }

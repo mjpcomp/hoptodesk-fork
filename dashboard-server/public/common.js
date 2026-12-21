@@ -6,6 +6,91 @@
     for (const k of kids) if (k != null) e.append(k);
     return e;
   }
+
+  // Appearance: saved per browser.
+  const PREF_KEY = 'ui_theme_v1';
+  const DEFAULTS = { theme: 'light', accent: '#2563eb', density: 'comfortable', size: '14', brand: 'Device Dashboard' };
+  const THEMES = {
+    light: { '--bg': '#f4f6fa', '--card': '#ffffff', '--ink': '#1b2437', '--muted': '#667085', '--line': '#e4e7ee', '--input': '#ffffff', '--alt': '#ffffff', '--hover': '#f8faff', '--soft': '#eef1f6', '--tab': '#e4e9f2', '--side': '#0f172a', '--side-ink': '#cbd5e1', '--side-hover': '#1e293b', '--side-line': '#1e293b', '--bubble': '#ffffff', '--bubble-support': '#eef4ff', '--ok': '#16a34a', '--warn': '#d97706', '--bad': '#dc2626', '--info': '#2563eb' },
+    dark: { '--bg': '#0b1220', '--card': '#131c2e', '--ink': '#e5e9f2', '--muted': '#93a0b8', '--line': '#243049', '--input': '#0f1829', '--alt': '#17223a', '--hover': '#182440', '--soft': '#1c2942', '--tab': '#1c2942', '--side': '#070d19', '--side-ink': '#b6c2d6', '--side-hover': '#14203a', '--side-line': '#14203a', '--bubble': '#17223a', '--bubble-support': '#172a4d', '--ok': '#22c55e', '--warn': '#f59e0b', '--bad': '#f87171', '--info': '#60a5fa' },
+    graphite: { '--bg': '#17181b', '--card': '#212226', '--ink': '#ececf0', '--muted': '#9a9ca6', '--line': '#34363c', '--input': '#1b1c20', '--alt': '#2a2b30', '--hover': '#2a2c31', '--soft': '#2e3036', '--tab': '#2e3036', '--side': '#101113', '--side-ink': '#b4b6be', '--side-hover': '#232428', '--side-line': '#232428', '--bubble': '#2a2b30', '--bubble-support': '#25304a', '--ok': '#4ade80', '--warn': '#fbbf24', '--bad': '#f87171', '--info': '#60a5fa' }
+  };
+  function loadPrefs() {
+    try { return Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem(PREF_KEY) || '{}')); } catch (e) { return Object.assign({}, DEFAULTS); }
+  }
+  function readable(hex) {
+    const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || ''));
+    if (!m) return '#ffffff';
+    const n = parseInt(m[1], 16);
+    const lum = (0.299 * ((n >> 16) & 255) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255;
+    return lum > 0.62 ? '#111827' : '#ffffff';
+  }
+  function applyPrefs(p) {
+    const root = document.documentElement;
+    const t = THEMES[p.theme] || THEMES.light;
+    for (const [k, v] of Object.entries(t)) root.style.setProperty(k, v);
+    root.style.setProperty('--brand', p.accent);
+    root.style.setProperty('--brand-ink', readable(p.accent));
+    root.style.setProperty('--info', p.accent);
+    root.style.setProperty('--pad', p.density === 'compact' ? '4px' : '9px');
+    root.style.setProperty('--fs', (Number(p.size) || 14) + 'px');
+    root.style.colorScheme = p.theme === 'light' ? 'light' : 'dark';
+  }
+  applyPrefs(loadPrefs());
+
+  function openAppearance() {
+    if ($('#appearance')) return;
+    const p = loadPrefs();
+    const save = (patch) => {
+      Object.assign(p, patch);
+      localStorage.setItem(PREF_KEY, JSON.stringify(p));
+      applyPrefs(p);
+    };
+    const close = () => { const m = $('#appearance'); if (m) m.remove(); };
+    const theme = el('select');
+    for (const [id, label] of [['light', 'Light'], ['dark', 'Dark'], ['graphite', 'Graphite']]) theme.append(el('option', { value: id, textContent: label }));
+    theme.value = p.theme;
+    theme.onchange = () => save({ theme: theme.value });
+    const custom = el('input', { type: 'color', value: p.accent });
+    const sw = el('div');
+    const mark = () => { for (const b of sw.querySelectorAll('.swatch')) b.classList.toggle('on', b.dataset.c === p.accent.toLowerCase()); };
+    for (const c of ['#2563eb', '#7c3aed', '#db2777', '#dc2626', '#ea580c', '#16a34a', '#0891b2']) {
+      const b = el('button', { className: 'swatch', title: c });
+      b.style.background = c;
+      b.dataset.c = c;
+      b.onclick = () => { save({ accent: c }); custom.value = c; mark(); };
+      sw.append(b);
+    }
+    sw.append(custom);
+    custom.oninput = () => { save({ accent: custom.value }); mark(); };
+    const density = el('select');
+    for (const [id, label] of [['comfortable', 'Comfortable'], ['compact', 'Compact']]) density.append(el('option', { value: id, textContent: label }));
+    density.value = p.density;
+    density.onchange = () => save({ density: density.value });
+    const size = el('select');
+    for (const [id, label] of [['13', 'Small'], ['14', 'Medium'], ['16', 'Large']]) size.append(el('option', { value: id, textContent: label }));
+    size.value = String(p.size);
+    size.onchange = () => save({ size: size.value });
+    const brand = el('input', { value: p.brand, maxLength: 40 });
+    brand.oninput = () => {
+      save({ brand: brand.value || DEFAULTS.brand });
+      const b = $('.brand');
+      if (b) b.textContent = p.brand;
+    };
+    const row = (label, node) => el('div', { className: 'field' }, el('label', { textContent: label }), node);
+    const box = el('div', { className: 'modal' },
+      el('h2', { textContent: 'Appearance' }),
+      el('div', { className: 'note', textContent: 'Saved in this browser only.' }),
+      row('Theme', theme), row('Accent color', sw), row('Row spacing', density), row('Text size', size), row('Dashboard name', brand),
+      el('div', { className: 'tools' },
+        el('button', { textContent: 'Done', onclick: close }),
+        el('button', { className: 'alt', textContent: 'Reset to default', onclick: () => { localStorage.removeItem(PREF_KEY); location.reload(); } })));
+    const bg = el('div', { className: 'modal-bg', id: 'appearance' }, box);
+    bg.onclick = (e) => { if (e.target === bg) close(); };
+    document.body.append(bg);
+    mark();
+  }
+
   let token = sessionStorage.getItem('admin_token') || '';
 
   async function api(action, params) {
@@ -37,6 +122,14 @@
 
   const field = (label, node) => el('div', { className: 'field' }, el('label', { textContent: label }), node);
   const when = (v) => (v ? new Date(v).toLocaleString() : '');
+  const ago = (v) => {
+    if (!v) return 'never';
+    const s = Math.max(0, Math.round((Date.now() - Number(v)) / 1000));
+    if (s < 60) return 'just now';
+    if (s < 3600) return Math.floor(s / 60) + ' min ago';
+    if (s < 86400) return Math.floor(s / 3600) + ' h ago';
+    return Math.floor(s / 86400) + ' d ago';
+  };
 
   const NAV = [
     { id: 'devices', label: 'Devices', href: './', perm: 'devices.view' },
@@ -51,7 +144,7 @@
     const page = $('#page');
     const nav = el('nav');
     const me = el('div', { className: 'me' });
-    const side = el('aside', { className: 'side' }, el('div', { className: 'brand', textContent: 'Device Dashboard' }), nav, me);
+    const side = el('aside', { className: 'side' }, el('div', { className: 'brand', textContent: loadPrefs().brand || DEFAULTS.brand }), nav, me);
     const top = el('header', { className: 'top' }, el('h1', { textContent: title }), el('div', { className: 'grow' }), el('div', { id: 'top-actions' }));
     document.body.prepend(el('div', { className: 'shell' }, side, el('div', { className: 'content' }, top, page)));
     try { ME = await api('whoami'); } catch (e) { ME = null; }
@@ -60,12 +153,13 @@
     }
     if (ME && ME.success) {
       me.append(el('b', { textContent: ME.name }), ME.role + (ME.scope.all ? '' : ' (limited scope)'));
-      if (sessionStorage.getItem('admin_token')) {
-        me.append(el('br'), el('button', { className: 'ghost small', textContent: 'Sign out', onclick: () => { sessionStorage.removeItem('admin_token'); location.reload(); } }));
-      }
+    }
+    me.append(el('br'), el('button', { className: 'ghost small', textContent: 'Appearance', onclick: openAppearance }));
+    if (sessionStorage.getItem('admin_token')) {
+      me.append(el('button', { className: 'ghost small', textContent: 'Sign out', onclick: () => { sessionStorage.removeItem('admin_token'); location.reload(); } }));
     }
     return ME;
   }
 
-  window.UI = { $, el, api, msg, field, when, boot, allowed };
+  window.UI = { $, el, api, msg, field, when, ago, boot, allowed };
 })();
