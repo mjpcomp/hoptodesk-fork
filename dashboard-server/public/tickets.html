@@ -4,93 +4,44 @@
 <meta charset='utf-8'>
 <meta name='viewport' content='width=device-width, initial-scale=1'>
 <title>Tickets</title>
-<style>
-body{font:14px system-ui,sans-serif;margin:0;background:#f5f6f8;color:#1c2330}
-header{display:flex;gap:12px;align-items:center;padding:12px 20px;background:#111827;color:#fff}
-header h1{font-size:16px;margin:0}
-header a{color:#cbd5e1;text-decoration:none}
-main{padding:20px;max-width:1150px;margin:auto}
-input,select,button,textarea{font:inherit;padding:6px 10px;border-radius:6px;border:1px solid #c5cad3}
-textarea{width:100%;box-sizing:border-box;min-height:80px}
-button{background:#2563eb;color:#fff;border-color:#2563eb;cursor:pointer;margin-right:6px}
-button.alt{background:#fff;color:#1c2330;border-color:#c5cad3}
-button.tab{background:transparent;color:#cbd5e1;border-color:transparent}
-button.tab.on{background:#1f2937;color:#fff}
-table{width:100%;border-collapse:collapse;background:#fff;border-radius:8px;overflow:hidden;margin:8px 0 14px}
-th,td{text-align:left;padding:8px 12px;border-bottom:1px solid #eceef2}
-th{background:#f0f2f6}
-tr.row{cursor:pointer}
-tr.row:hover{background:#f7f9fc}
-.msgbox{background:#fff;border:1px solid #e1e4ea;border-radius:8px;padding:10px 12px;margin:8px 0;white-space:pre-wrap}
-.msgbox.support{background:#eef4ff}
-.meta{color:#6b7280;font-size:12px;margin-bottom:4px}
-.field{margin:8px 0}
-.field label{display:block;font-weight:600;margin-bottom:3px}
-#msg{margin:8px 0;min-height:18px;color:#374151}
-</style>
+<link rel='stylesheet' href='app.css'>
 </head>
 <body>
-<header>
-<h1>Tickets</h1>
-<a href='/admin/'>Devices</a>
-<button class='tab on' id='tab-list'>Tickets</button>
-<button class='tab' id='tab-settings'>Settings</button>
-</header>
-<main>
-<div id='msg'></div>
+<div id='page'>
+<div class='tabs'><button class='on' id='tab-list'>Tickets</button><button id='tab-settings'>Settings</button></div>
 <section id='list'>
-<div><select id='fstatus'><option value=''>All statuses</option><option value='open'>Open</option><option value='in_progress'>In progress</option><option value='resolved'>Resolved</option><option value='closed'>Closed</option></select>
-<button id='refresh'>Refresh</button></div>
+<div class='card'>
+<div class='tools'>
+<select id='fstatus'><option value=''>All statuses</option><option value='open'>Open</option><option value='in_progress'>In progress</option><option value='resolved'>Resolved</option><option value='closed'>Closed</option></select>
+<button id='refresh' class='alt'>Refresh</button>
+</div>
 <table><thead><tr><th>#</th><th>Subject</th><th>Device</th><th>Priority</th><th>Status</th><th>Updated</th></tr></thead><tbody id='rows'></tbody></table>
+</div>
 <div id='detail'></div>
 </section>
 <section id='settings' hidden></section>
-</main>
+</div>
+<script src='common.js'></script>
 <script>
-const $ = (s) => document.querySelector(s);
-let token = sessionStorage.getItem('admin_token') || '';
-
-function el(tag, props, ...kids) {
-  const e = document.createElement(tag);
-  Object.assign(e, props || {});
-  for (const k of kids) if (k != null) e.append(k);
-  return e;
-}
-const msg = (t) => { $('#msg').textContent = t; };
-
-async function api(action, params) {
-  const headers = { 'Content-Type': 'application/json' };
-  if (token) headers.Authorization = 'Bearer ' + token;
-  const r = await fetch('/admin/api?action=' + encodeURIComponent(action), { method: 'POST', headers, body: JSON.stringify(params || {}) });
-  if (r.status === 401) {
-    token = '';
-    sessionStorage.removeItem('admin_token');
-    const t = prompt('Admin token');
-    if (!t) throw new Error('unauthorized');
-    token = t;
-    sessionStorage.setItem('admin_token', t);
-    return api(action, params);
-  }
-  return r.json();
-}
-
-const when = (iso) => (iso ? new Date(iso).toLocaleString() : '');
+const { $, el, api, msg, field, when } = UI;
 const STATUSES = [['open', 'Open'], ['in_progress', 'In progress'], ['resolved', 'Resolved'], ['closed', 'Closed']];
+const PILL = { open: 'info', in_progress: 'warn', resolved: 'ok', closed: '' };
+const statusPill = (s) => el('span', { className: 'pill ' + (PILL[s] || ''), textContent: (STATUSES.find((x) => x[0] === s) || [0, s])[1] });
 
 async function loadList() {
   try {
     const r = await api('listTickets', { status: $('#fstatus').value });
+    if (!r.success) return msg('Could not load tickets: ' + (r.error || r.code), true);
     const body = $('#rows');
     body.replaceChildren();
     for (const t of r.tickets || []) {
-      const tr = el('tr', { className: 'row', onclick: () => openTicket(t.id) },
+      body.append(el('tr', { className: 'row', onclick: () => openTicket(t.id) },
         el('td', { textContent: t.id }), el('td', { textContent: t.subject }), el('td', { textContent: t.device_name || t.device_id }),
-        el('td', { textContent: t.priority }), el('td', { textContent: t.status }), el('td', { textContent: when(t.updated_at) }));
-      body.append(tr);
+        el('td', { textContent: t.priority }), el('td', {}, statusPill(t.status)), el('td', { textContent: when(t.updated_at) })));
     }
-    if (!(r.tickets || []).length) body.append(el('tr', {}, el('td', { colSpan: 6, textContent: 'No tickets' })));
+    if (!(r.tickets || []).length) body.append(el('tr', {}, el('td', { colSpan: 6, className: 'note', textContent: 'No tickets' })));
   } catch (e) {
-    msg('Could not load tickets: ' + e.message);
+    msg('Could not load tickets: ' + e.message, true);
   }
 }
 
@@ -98,50 +49,50 @@ async function openTicket(id) {
   const r = await api('getTicket', { id });
   const box = $('#detail');
   box.replaceChildren();
-  if (!r.success) return msg('Ticket not found');
+  if (!r.success) return msg('Ticket not available: ' + (r.error || r.code), true);
   const t = r.ticket;
-  const status = el('select');
-  for (const [v, l] of STATUSES) status.append(el('option', { value: v, textContent: l }));
-  status.value = t.status;
-  const reply = el('textarea', { placeholder: 'Write a reply to the user' });
-  box.append(
+  const card = el('div', { className: 'card' },
     el('h2', { textContent: '#' + t.id + ' ' + t.subject }),
     el('div', { className: 'meta', textContent: (t.device_name || t.device_id) + ' | ' + t.priority + ' | ' + (t.submitted_by_name || 'unknown user') + (t.user_email ? ' <' + t.user_email + '>' : '') })
   );
   for (const m of r.messages) {
-    box.append(el('div', { className: 'msgbox ' + (m.is_staff ? 'support' : '') },
+    card.append(el('div', { className: 'bubble ' + (m.is_staff ? 'support' : '') },
       el('div', { className: 'meta', textContent: (m.author_name || m.author_type) + ' | ' + when(m.created_at) }), m.message));
   }
-  box.append(
-    reply,
-    el('div', { className: 'field' }, 'Status after sending: ', status),
-    el('button', { textContent: 'Send reply', onclick: async () => {
-      const res = await api('replyTicket', { id: t.id, message: reply.value, status: status.value });
-      msg(res.success ? 'Reply sent to the device.' : 'Failed: ' + (res.error || res.code));
-      if (res.success) { loadList(); openTicket(t.id); }
-    } }),
-    el('button', { textContent: 'Set status only', className: 'alt', onclick: async () => {
-      const res = await api('setTicketStatus', { id: t.id, status: status.value });
-      msg(res.success ? 'Status updated.' : 'Failed: ' + (res.error || res.code));
-      loadList();
-    } }),
-    el('button', { textContent: 'Delete ticket', className: 'alt', onclick: async () => {
+  if (UI.allowed('tickets.reply')) {
+    const status = el('select');
+    for (const [v, l] of STATUSES) status.append(el('option', { value: v, textContent: l }));
+    status.value = t.status;
+    const reply = el('textarea', { placeholder: 'Write a reply to the user' });
+    card.append(reply, el('div', { className: 'field' }, 'Status after sending: ', status),
+      el('button', { textContent: 'Send reply', onclick: async () => {
+        const res = await api('replyTicket', { id: t.id, message: reply.value, status: status.value });
+        if (res.success) { msg('Reply sent to the device.'); loadList(); openTicket(t.id); }
+        else msg('Failed: ' + (res.error || res.code), true);
+      } }),
+      el('button', { textContent: 'Set status only', className: 'alt', onclick: async () => {
+        const res = await api('setTicketStatus', { id: t.id, status: status.value });
+        if (res.success) msg('Status updated.'); else msg('Failed: ' + (res.error || res.code), true);
+        loadList();
+      } })
+    );
+  }
+  if (UI.allowed('tickets.delete')) {
+    card.append(el('button', { textContent: 'Delete ticket', className: 'danger', onclick: async () => {
       if (!confirm('Delete this ticket and its messages?')) return;
       await api('deleteTicket', { id: t.id });
       box.replaceChildren();
       loadList();
-    } })
-  );
-}
-
-function field(label, node) {
-  return el('div', { className: 'field' }, el('label', { textContent: label }), node);
+    } }));
+  }
+  box.append(card);
 }
 
 async function loadSettings() {
   const box = $('#settings');
   const s = await api('getTicketSettings');
   box.replaceChildren();
+  if (!s.success) return box.append(el('div', { className: 'card', textContent: 'Not allowed: ' + (s.error || s.code) }));
   const b = s.branding;
   const w = s.webhook;
   const company = el('input', { value: b.company_name, size: 40 });
@@ -157,30 +108,29 @@ async function loadSettings() {
   const evBoxes = s.events.map((e) => ({ e, box: el('input', { type: 'checkbox', checked: w.events.includes(e) }) }));
   const retention = el('input', { type: 'number', min: 0, max: 3650, value: s.retention_days });
   const evWrap = el('div');
-  for (const x of evBoxes) evWrap.append(el('label', {}, x.box, ' ' + x.e + '  '));
+  for (const x of evBoxes) evWrap.append(el('label', { className: 'perm' }, x.box, ' ' + x.e));
 
   box.append(
-    el('h2', { textContent: 'Branding shown in the ticket window' }),
-    field('Company name', company), field('Support email', email), field('Support phone', phone),
-    el('h2', { textContent: 'Webhook delivery' }),
-    el('div', { className: 'field' }, el('label', {}, enabled, ' Send tickets and replies to a webhook')),
-    field('Webhook URL', url), field('Signing secret (HMAC-SHA256 in the X-Signature header)', secret),
-    el('div', { className: 'field' }, el('label', {}, clear, ' Remove the stored secret')),
-    field('Format', format), field('Events', evWrap),
-    el('h2', { textContent: 'Retention' }),
-    field('Delete tickets this many days after the last update (0 keeps them)', retention),
+    el('div', { className: 'card' }, el('h2', { textContent: 'Branding shown in the ticket window' }),
+      field('Company name', company), field('Support email', email), field('Support phone', phone)),
+    el('div', { className: 'card' }, el('h2', { textContent: 'Webhook delivery' }),
+      el('div', { className: 'field' }, el('label', {}, enabled, ' Send tickets and replies to a webhook')),
+      field('Webhook URL', url), field('Signing secret (HMAC-SHA256 in the X-Signature header)', secret),
+      el('div', { className: 'field' }, el('label', {}, clear, ' Remove the stored secret')),
+      field('Format', format), field('Events', evWrap)),
+    el('div', { className: 'card' }, el('h2', { textContent: 'Retention' }),
+      field('Delete tickets this many days after the last update (0 keeps them)', retention)),
     el('button', { textContent: 'Save settings', onclick: async () => {
       const r = await api('saveTicketSettings', {
         branding: { company_name: company.value, support_email: email.value, phone_number: phone.value },
         webhook: { enabled: enabled.checked, url: url.value.trim(), secret: secret.value, clear_secret: clear.checked, format: format.value, events: evBoxes.filter((x) => x.box.checked).map((x) => x.e) },
         retention_days: Number(retention.value) || 0
       });
-      msg(r.success ? 'Settings saved.' : 'Failed: ' + r.error);
-      if (r.success) loadSettings();
+      if (r.success) { msg('Settings saved.'); loadSettings(); } else msg('Failed: ' + r.error, true);
     } }),
     el('button', { textContent: 'Send test webhook (uses saved settings)', className: 'alt', onclick: async () => {
       const r = await api('testWebhook');
-      msg(r.success ? 'Webhook answered with HTTP ' + r.status : 'Webhook failed: ' + r.error);
+      if (r.success) msg('Webhook answered with HTTP ' + r.status); else msg('Webhook failed: ' + r.error, true);
     } })
   );
 }
@@ -190,14 +140,18 @@ function show(tab) {
   $('#settings').hidden = tab !== 'settings';
   $('#tab-list').classList.toggle('on', tab === 'list');
   $('#tab-settings').classList.toggle('on', tab === 'settings');
-  if (tab === 'list') loadList(); else loadSettings();
+  if (tab === 'list') loadList(); else loadSettings().catch((e) => msg('Could not load settings: ' + e.message, true));
 }
 
-$('#tab-list').onclick = () => show('list');
-$('#tab-settings').onclick = () => show('settings');
-$('#refresh').onclick = loadList;
-$('#fstatus').onchange = loadList;
-show('list');
+(async () => {
+  await UI.boot('tickets', 'Tickets');
+  if (!UI.allowed('tickets.settings')) $('#tab-settings').hidden = true;
+  $('#tab-list').onclick = () => show('list');
+  $('#tab-settings').onclick = () => show('settings');
+  $('#refresh').onclick = loadList;
+  $('#fstatus').onchange = loadList;
+  show('list');
+})();
 </script>
 </body>
 </html>

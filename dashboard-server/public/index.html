@@ -3,84 +3,32 @@
 <head>
 <meta charset='utf-8'>
 <meta name='viewport' content='width=device-width, initial-scale=1'>
-<title>Device Dashboard</title>
-<style>
-body{font:14px system-ui,sans-serif;margin:0;background:#f5f6f8;color:#1c2330}
-header{display:flex;gap:12px;align-items:center;padding:12px 20px;background:#111827;color:#fff}
-header h1{font-size:16px;margin:0}
-header span{margin-left:auto}
-main{padding:20px;max-width:1250px;margin:auto}
-.bar{display:flex;gap:8px;margin-bottom:12px;align-items:center}
-input,select,button{font:inherit;padding:6px 10px;border-radius:6px;border:1px solid #c5cad3}
-button{background:#2563eb;color:#fff;border-color:#2563eb;cursor:pointer}
-button.alt{background:#fff;color:#1c2330;border-color:#c5cad3}
-button.tab{background:transparent;color:#cbd5e1;border-color:transparent}
-button.tab.on{background:#1f2937;color:#fff}
-button.small{padding:3px 8px;margin-right:4px}
-table{width:100%;border-collapse:collapse;background:#fff;border-radius:8px;overflow:hidden;margin:8px 0 14px}
-th,td{text-align:left;padding:8px 12px;border-bottom:1px solid #eceef2;vertical-align:middle}
-th{background:#f0f2f6;font-weight:600}
-.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;background:#9ca3af}
-.dot.on{background:#16a34a}
-#msg{margin:8px 0;color:#374151;min-height:18px}
-#note{margin:8px 0;color:#92400e}
-h2{font-size:16px;margin:18px 0 6px}
-section button{margin-right:6px}
-</style>
+<title>Devices</title>
+<link rel='stylesheet' href='app.css'>
 </head>
 <body>
-<header>
-<h1>Device Dashboard</h1>
-<button class='tab on' id='tab-devices'>Devices</button>
-<button class='tab' id='tab-policy'>Policy</button>
-<a href='admins.html' style='color:#cbd5e1'>Admins</a><a href='admins.html' style='color:#cbd5e1'>Admins</a><a href='admins.html' style='color:#cbd5e1'>Admins</a><a href='tickets.html' style='color:#cbd5e1'>Tickets</a><span id='count'></span>
-</header>
-<main>
-<div id='msg'></div>
-<div id='note'></div>
-<section id='devices'>
-<div class='bar'>
+<div id='page'>
+<div id='note' class='note'></div>
+<div class='card'>
+<div class='tools'>
 <input id='q' placeholder='Search name, ID, OS'>
 <select id='status'><option value=''>All</option><option value='online'>Online</option><option value='offline'>Offline</option></select>
-<button id='refresh'>Refresh</button>
+<button id='refresh' class='alt'>Refresh</button>
+<span class='grow'></span>
+<span id='count' class='note'></span>
 <button id='invite'>New invite code</button>
 </div>
 <table>
-<thead><tr><th>Status</th><th>Name</th><th>Device ID</th><th>Health</th><th>Group</th><th>Password</th><th>Actions</th></tr></thead>
+<thead><tr><th>Status</th><th>Device</th><th>Health</th><th>Group</th><th>Password</th><th>Actions</th></tr></thead>
 <tbody id='rows'></tbody>
 </table>
-</section>
-<section id='policy' hidden></section>
-</main>
+</div>
+</div>
+<script src='common.js'></script>
 <script>
-const $ = (s) => document.querySelector(s);
+const { $, el, api, msg } = UI;
 const SAFE_ID = /^[0-9A-Za-z_.@-]{1,40}$/;
-let token = sessionStorage.getItem('admin_token') || '';
 let groups = [];
-
-function el(tag, props, ...kids) {
-  const e = document.createElement(tag);
-  Object.assign(e, props || {});
-  for (const k of kids) if (k != null) e.append(k);
-  return e;
-}
-const msg = (t) => { $('#msg').textContent = t; };
-
-async function api(action, params) {
-  const headers = { 'Content-Type': 'application/json' };
-  if (token) headers.Authorization = 'Bearer ' + token;
-  const r = await fetch('/admin/api?action=' + encodeURIComponent(action), { method: 'POST', headers, body: JSON.stringify(params || {}) });
-  if (r.status === 401) {
-    token = '';
-    sessionStorage.removeItem('admin_token');
-    const t = prompt('Admin token');
-    if (!t) throw new Error('unauthorized');
-    token = t;
-    sessionStorage.setItem('admin_token', t);
-    return api(action, params);
-  }
-  return r.json();
-}
 
 function health(hb) {
   if (!hb || hb.cpu_pct == null) return '';
@@ -94,30 +42,48 @@ function launcher(label, type, id, cls) {
     className: 'small ' + cls,
     onclick: async () => {
       const r = await api('getConnectionLink', { device_id: id, type });
-      if (r.success) { msg(r.with_password ? 'Opening with the stored password' : 'Opening (the client will ask for the password)'); location.href = r.url; }
-      else msg('Could not build the link: ' + (r.error || ''));
+      if (r.success) {
+        msg(r.with_password ? 'Opening with the stored password' : 'Opening (the client will ask for the password)');
+        location.href = r.url;
+      } else {
+        msg('Could not build the link: ' + (r.error || r.code), true);
+      }
     }
   });
 }
 
+async function checkPassword(id) {
+  await new Promise((r) => setTimeout(r, 3500));
+  const r = await api('getDevices', { search: id, per_page: 5 });
+  const d = (r.devices || []).find((x) => x.device_id === id);
+  if (d && d.password_status === 'ok') msg('The device accepted the new password and it is stored.');
+  else if (d && d.password_status === 'pending') msg('Still waiting for the device to confirm the new password.');
+  else msg('The device did not accept the password. It may only allow one-time passwords: switch it to a permanent password in the app.', true);
+  load();
+}
+
 function passwordCell(dev) {
   const id = dev.device_id;
-  const td = el('td', {}, dev.password_status ? 'Stored (' + dev.password_status + ') ' : 'Not stored ');
+  const st = dev.password_status;
+  const td = el('td');
+  td.append(el('span', { className: 'pill ' + (st === 'ok' ? 'ok' : (st ? 'warn' : '')), textContent: st ? (st === 'ok' ? 'Stored' : 'Stored (' + st + ')') : 'Not stored' }), ' ');
+  if (!UI.allowed('passwords.manage')) return td;
   td.append(
     el('button', { textContent: 'Change', className: 'small alt', onclick: async () => {
-      const pw = prompt('New password (letters, digits and _ . ~ - only). Leave blank to generate one.');
+      const pw = prompt('New password: 8 or more letters, digits and _ . ~ - only. Leave blank to generate one.');
       if (pw === null) return;
       const r = await api('setPassword', { device_id: id, password: pw || undefined, generate: !pw });
-      if (!r.success) return msg('Password change failed: ' + (r.error || r.code));
+      if (!r.success) return msg('Password change failed: ' + (r.error || r.code), true);
       if (r.password) prompt('Generated password. Copy it now:', r.password);
-      msg('Password sent to the device and stored.');
-      load();
+      msg('Password sent to the device, waiting for it to confirm.');
+      checkPassword(id);
     } }),
     el('button', { textContent: 'Save', className: 'small alt', onclick: async () => {
       const pw = prompt('Enter the password this device already has. It is stored encrypted and not changed on the device.');
       if (!pw) return;
       const r = await api('savePassword', { device_id: id, password: pw });
-      msg(r.success ? (r.link_safe ? 'Saved.' : 'Saved, but it contains characters that cannot go in a link, so Connect will still ask.') : 'Could not save: ' + (r.error || ''));
+      if (r.success) msg(r.link_safe ? 'Saved.' : 'Saved, but it has characters that cannot go in a link, so Connect will still ask.');
+      else msg('Could not save: ' + (r.error || r.code), true);
       load();
     } }),
     el('button', { textContent: 'Clear', className: 'small alt', onclick: async () => {
@@ -134,9 +100,11 @@ function groupCell(dev) {
   sel.append(el('option', { value: '', textContent: 'No group' }));
   for (const g of groups) sel.append(el('option', { value: String(g.id), textContent: g.name }));
   sel.value = dev.group_id == null ? '' : String(dev.group_id);
+  sel.disabled = !UI.allowed('policy.assign');
   sel.onchange = async () => {
     const r = await api('setDeviceGroup', { device_id: dev.device_id, group_id: sel.value === '' ? null : Number(sel.value) });
-    msg(r.success ? 'Group updated and policy applied.' : 'Failed: ' + (r.error || r.code));
+    if (r.success) msg('Group updated and policy applied.');
+    else { msg('Failed: ' + (r.error || r.code), true); load(); }
   };
   return el('td', {}, sel);
 }
@@ -148,146 +116,46 @@ async function load() {
       api('getDevices', { search: $('#q').value.trim(), status: $('#status').value, per_page: 200 }),
       api('listGroups')
     ]);
+    if (!d.success) return msg('Could not load devices: ' + (d.error || d.code), true);
     groups = g.groups || [];
     const body = $('#rows');
     body.replaceChildren();
     for (const dev of d.devices || []) {
-      const st = el('td');
-      st.append(el('span', { className: 'dot' + (dev.online ? ' on' : '') }), dev.in_session ? 'In session' : (dev.online ? 'Online' : 'Offline'));
+      const label = dev.in_session ? 'In session' : (dev.online ? 'Online' : 'Offline');
+      const st = el('td', {}, el('span', { className: 'dot' + (dev.online ? ' on' : '') }), label);
+      const name = el('td', {}, el('div', { textContent: dev.name || dev.computer_name || dev.device_id }),
+        el('div', { className: 'note', textContent: dev.device_id + (dev.os ? ' | ' + dev.os : '') }));
       const act = el('td');
       if (SAFE_ID.test(String(dev.device_id))) {
-        act.append(launcher('Connect', 'connect', dev.device_id, ''), launcher('Files', 'filetransfer', dev.device_id, 'alt'));
+        if (UI.allowed('remote.connect')) act.append(launcher('Connect', 'connect', dev.device_id, ''));
+        if (UI.allowed('remote.files')) act.append(launcher('Files', 'filetransfer', dev.device_id, 'alt'));
       }
-      body.append(el('tr', {}, st, el('td', { textContent: dev.name || dev.computer_name || '' }), el('td', { textContent: dev.device_id }),
-        el('td', { textContent: health(dev.heartbeat) }), groupCell(dev), passwordCell(dev), act));
+      body.append(el('tr', {}, st, name, el('td', { textContent: health(dev.heartbeat) }), groupCell(dev), passwordCell(dev), act));
     }
+    if (!(d.devices || []).length) body.append(el('tr', {}, el('td', { colSpan: 6, className: 'note', textContent: 'No devices' })));
     $('#count').textContent = (d.total || 0) + ' devices';
   } catch (e) {
-    msg('Could not load devices: ' + e.message);
+    msg('Could not load devices: ' + e.message, true);
   }
 }
-
-function control(item, value) {
-  if (item.type === 'int') {
-    const i = el('input', { type: 'number', min: 0, max: item.max, value: value == null ? '' : value, placeholder: 'inherit' });
-    return { node: i, get: () => (i.value === '' ? undefined : Number(i.value)) };
-  }
-  const s = el('select');
-  const opts = item.type === 'deny' ? [['', 'Inherit'], ['true', 'Allow'], ['false', 'Block']] : [['', 'Inherit'], ['true', 'On'], ['false', 'Off']];
-  for (const [v, t] of opts) s.append(el('option', { value: v, textContent: t }));
-  s.value = value === true ? 'true' : (value === false ? 'false' : '');
-  return { node: s, get: () => (s.value === '' ? undefined : s.value === 'true') };
-}
-
-function editor(schema, policy, locked, withLock) {
-  const table = el('table');
-  const head = el('tr', {}, el('th', { textContent: 'Setting' }), el('th', { textContent: 'Value' }));
-  if (withLock) head.append(el('th', { textContent: 'Locked' }));
-  table.append(head);
-  const rows = [];
-  for (const item of schema) {
-    const c = control(item, policy[item.key]);
-    const lock = withLock ? el('input', { type: 'checkbox', checked: locked.includes(item.key) }) : null;
-    const tr = el('tr', {}, el('td', { textContent: item.label }), el('td', {}, c.node));
-    if (withLock) tr.append(el('td', {}, lock));
-    table.append(tr);
-    rows.push({ item, c, lock });
-  }
-  return {
-    node: table,
-    read() {
-      const policy = {};
-      const locked = [];
-      for (const r of rows) {
-        const v = r.c.get();
-        if (v !== undefined) policy[r.item.key] = v;
-        if (r.lock && r.lock.checked) locked.push(r.item.key);
-      }
-      return { policy, locked };
-    }
-  };
-}
-
-async function loadPolicy() {
-  const box = $('#policy');
-  try {
-    const [sc, gp, gr] = await Promise.all([api('getPolicySchema'), api('getGlobalPolicy'), api('listGroups')]);
-    const schema = sc.schema;
-    const g = gp.global;
-    groups = gr.groups || [];
-    box.replaceChildren();
-
-    box.append(el('h2', { textContent: 'Global default policy' }));
-    const gEd = editor(schema, g.policy, g.locked_keys, true);
-    const allow = el('input', { type: 'checkbox', checked: g.allow_group_override !== false });
-    box.append(
-      el('label', {}, allow, ' Allow groups and devices to override global settings (locked settings can never be overridden)'),
-      gEd.node,
-      el('button', { textContent: 'Save global policy', onclick: async () => {
-        const v = gEd.read();
-        const r = await api('setGlobalPolicy', { policy: v.policy, locked_keys: v.locked, allow_group_override: allow.checked });
-        msg(r.success ? 'Saved. Applied to ' + r.applied + ' online devices.' : 'Failed: ' + r.error);
-      } })
-    );
-
-    box.append(el('h2', { textContent: 'Groups' }));
-    const pick = el('select');
-    pick.append(el('option', { value: '', textContent: 'New group...' }));
-    for (const x of groups) pick.append(el('option', { value: String(x.id), textContent: x.name + ' (' + x.devices + ')' }));
-    const holder = el('div');
-    box.append(pick, holder);
-    const showGroup = () => {
-      holder.replaceChildren();
-      const cur = groups.find((x) => String(x.id) === pick.value);
-      const name = el('input', { placeholder: 'Group name', value: cur ? cur.name : '' });
-      const ed = editor(schema, cur ? cur.policy : {}, [], false);
-      holder.append(name, ed.node, el('button', { textContent: 'Save group', onclick: async () => {
-        const r = await api('saveGroup', { id: cur ? cur.id : undefined, name: name.value, policy: ed.read().policy });
-        msg(r.success ? 'Group saved. Applied to ' + r.applied + ' online devices.' : 'Failed: ' + r.error);
-        if (r.success) loadPolicy();
-      } }));
-      if (cur) {
-        holder.append(el('button', { textContent: 'Delete group', className: 'alt', onclick: async () => {
-          if (!confirm('Delete this group? Its devices fall back to the global policy.')) return;
-          await api('deleteGroup', { id: cur.id });
-          loadPolicy();
-        } }));
-      }
-    };
-    pick.onchange = showGroup;
-    showGroup();
-  } catch (e) {
-    msg('Could not load policy: ' + e.message);
-  }
-}
-
-function show(tab) {
-  for (const t of ['devices', 'policy']) {
-    $('#' + t).hidden = t !== tab;
-    $('#tab-' + t).classList.toggle('on', t === tab);
-  }
-  if (tab === 'policy') loadPolicy(); else load();
-}
-
-$('#tab-devices').onclick = () => show('devices');
-$('#tab-policy').onclick = () => show('policy');
-$('#refresh').onclick = load;
-$('#q').oninput = load;
-$('#status').onchange = load;
-$('#invite').onclick = async () => {
-  const r = await api('createInvite', {});
-  msg(r.success ? 'New invite code: ' + r.invite_code : 'Could not create invite');
-};
 
 (async () => {
+  await UI.boot('devices', 'Devices');
+  if (!UI.allowed('devices.invite')) $('#invite').hidden = true;
+  $('#refresh').onclick = load;
+  $('#q').oninput = load;
+  $('#status').onchange = load;
+  $('#invite').onclick = async () => {
+    const r = await api('createInvite', {});
+    if (r.success) prompt('New invite code. Copy it:', r.invite_code);
+    else msg('Could not create invite: ' + (r.error || r.code), true);
+  };
   try {
     const info = await api('getServerInfo');
-    if (info && info.success && !info.secrets_enabled) {
-      $('#note').textContent = 'Password storage is off: set SECRET_KEY on the server to store connection passwords.';
-    }
+    if (info && info.success && !info.secrets_enabled) $('#note').textContent = 'Password storage is off: set SECRET_KEY on the server to store connection passwords.';
   } catch (e) { /* the device list reports auth problems */ }
   load();
-  setInterval(() => { if (!$('#devices').hidden) load(); }, 15000);
+  setInterval(load, 15000);
 })();
 </script>
 </body>

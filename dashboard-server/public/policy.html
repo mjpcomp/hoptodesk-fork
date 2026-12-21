@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang='en'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<title>Policy</title>
+<link rel='stylesheet' href='app.css'>
+</head>
+<body>
+<div id='page'>
+<div id='policy'></div>
+</div>
+<script src='common.js'></script>
+<script>
+const { $, el, api, msg } = UI;
+
+function control(item, value) {
+  if (item.type === 'int') {
+    const i = el('input', { type: 'number', min: 0, max: item.max, value: value == null ? '' : value, placeholder: 'inherit' });
+    return { node: i, get: () => (i.value === '' ? undefined : Number(i.value)) };
+  }
+  const s = el('select');
+  const opts = item.type === 'deny' ? [['', 'Inherit'], ['true', 'Allow'], ['false', 'Block']] : [['', 'Inherit'], ['true', 'On'], ['false', 'Off']];
+  for (const [v, t] of opts) s.append(el('option', { value: v, textContent: t }));
+  s.value = value === true ? 'true' : (value === false ? 'false' : '');
+  return { node: s, get: () => (s.value === '' ? undefined : s.value === 'true') };
+}
+
+function editor(schema, policy, locked, withLock) {
+  const table = el('table');
+  const head = el('tr', {}, el('th', { textContent: 'Setting' }), el('th', { textContent: 'Value' }));
+  if (withLock) head.append(el('th', { textContent: 'Locked' }));
+  table.append(head);
+  const rows = [];
+  for (const item of schema) {
+    const c = control(item, policy[item.key]);
+    const lock = withLock ? el('input', { type: 'checkbox', checked: locked.includes(item.key) }) : null;
+    const tr = el('tr', {}, el('td', { textContent: item.label }), el('td', {}, c.node));
+    if (withLock) tr.append(el('td', {}, lock));
+    table.append(tr);
+    rows.push({ item, c, lock });
+  }
+  return {
+    node: table,
+    read() {
+      const policy = {};
+      const locked = [];
+      for (const r of rows) {
+        const v = r.c.get();
+        if (v !== undefined) policy[r.item.key] = v;
+        if (r.lock && r.lock.checked) locked.push(r.item.key);
+      }
+      return { policy, locked };
+    }
+  };
+}
+
+async function load() {
+  const box = $('#policy');
+  try {
+    const [sc, gp, gr] = await Promise.all([api('getPolicySchema'), api('getGlobalPolicy'), api('listGroups')]);
+    if (!gp.success) {
+      box.replaceChildren(el('div', { className: 'card', textContent: 'Not allowed: ' + (gp.error || gp.code || 'forbidden') }));
+      return;
+    }
+    const schema = sc.schema;
+    const g = gp.global;
+    const groups = gr.groups || [];
+    box.replaceChildren();
+
+    const gEd = editor(schema, g.policy, g.locked_keys, true);
+    const allow = el('input', { type: 'checkbox', checked: g.allow_group_override !== false });
+    box.append(el('div', { className: 'card' },
+      el('h2', { textContent: 'Global default policy' }),
+      el('div', { className: 'note', textContent: 'Applies to every device. Locked settings cannot be overridden by groups or devices. Inherit means the setting is left to the client.' }),
+      el('div', { className: 'field' }, el('label', {}, allow, ' Allow groups and devices to override global settings')),
+      gEd.node,
+      el('button', { textContent: 'Save global policy', onclick: async () => {
+        const v = gEd.read();
+        const r = await api('setGlobalPolicy', { policy: v.policy, locked_keys: v.locked, allow_group_override: allow.checked });
+        if (r.success) msg('Saved. Applied to ' + r.applied + ' online devices.');
+        else msg('Failed: ' + (r.error || r.code), true);
+      } })
+    ));
+
+    const pick = el('select');
+    pick.append(el('option', { value: '', textContent: 'New group...' }));
+    for (const x of groups) pick.append(el('option', { value: String(x.id), textContent: x.name + ' (' + x.devices + ' devices)' }));
+    const holder = el('div');
+    box.append(el('div', { className: 'card' }, el('h2', { textContent: 'Groups' }), el('div', { className: 'tools' }, pick), holder));
+    const showGroup = () => {
+      holder.replaceChildren();
+      const cur = groups.find((x) => String(x.id) === pick.value);
+      const name = el('input', { placeholder: 'Group name', value: cur ? cur.name : '', size: 30 });
+      const ed = editor(schema, cur ? cur.policy : {}, [], false);
+      holder.append(el('div', { className: 'field' }, name), ed.node, el('button', { textContent: 'Save group', onclick: async () => {
+        const r = await api('saveGroup', { id: cur ? cur.id : undefined, name: name.value, policy: ed.read().policy });
+        if (r.success) { msg('Group saved. Applied to ' + r.applied + ' online devices.'); load(); }
+        else msg('Failed: ' + (r.error || r.code), true);
+      } }));
+      if (cur) {
+        holder.append(el('button', { textContent: 'Delete group', className: 'danger', onclick: async () => {
+          if (!confirm('Delete this group? Its devices fall back to the global policy.')) return;
+          const r = await api('deleteGroup', { id: cur.id });
+          if (r.success) load(); else msg('Failed: ' + (r.error || r.code), true);
+        } }));
+      }
+    };
+    pick.onchange = showGroup;
+    showGroup();
+  } catch (e) {
+    msg('Could not load policy: ' + e.message, true);
+  }
+}
+
+(async () => {
+  await UI.boot('policy', 'Policy');
+  load();
+})();
+</script>
+</body>
+</html>
