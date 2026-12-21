@@ -11,7 +11,7 @@
 <div id='note' class='note'></div>
 <div class='card'>
 <div class='tools'>
-<input id='q' placeholder='Search name, ID, OS, IP, group, notes'>
+<input id='q' placeholder='Search name, ID, OS, IP, group, tags, notes'>
 <select id='status'><option value=''>All</option><option value='online'>Online</option><option value='offline'>Offline</option></select>
 <select id='gfilter'><option value=''>All groups</option><option value='none'>No group</option></select>
 <button id='refresh' class='alt'>Refresh</button>
@@ -45,7 +45,10 @@ let groups = [];
 let devices = [];
 let total = 0;
 const selected = new Set();
+const expanded = new Set();
+const details = new Map();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const NL = String.fromCharCode(10);
 
 function health(hb) {
   if (!hb || hb.cpu_pct == null) return '';
@@ -185,7 +188,7 @@ function filtered() {
     if (st === 'offline' && d.online) return false;
     if (gf === 'none' ? d.group_id != null : (gf !== '' && String(d.group_id) !== gf)) return false;
     if (!q) return true;
-    return [d.device_id, d.name, d.computer_name, d.os, d.local_ip, d.group_name, d.note].some((v) => String(v || '').toLowerCase().includes(q));
+    return [d.device_id, d.name, d.computer_name, d.os, d.local_ip, d.group_name, d.note, (d.tags || []).join(' ')].some((v) => String(v || '').toLowerCase().includes(q));
   });
 }
 const visible = () => sorted(filtered());
@@ -227,25 +230,293 @@ function fillGroupFilter() {
   if (sel.value !== cur) sel.value = '';
 }
 
+// ---- Formatting helpers for the expanded device view ----
+const labelOf = (s) => {
+  const t = String(s).replace(/[_-]+/g, ' ').trim();
+  return t.charAt(0).toUpperCase() + t.slice(1);
+};
+function flat(o, prefix, out, depth) {
+  for (const [k, v] of Object.entries(o || {})) {
+    const key = prefix ? prefix + ' ' + k : k;
+    if (v == null || v === '') continue;
+    if (Array.isArray(v)) out.push([key, v.every((x) => typeof x !== 'object') ? v.join(', ') : JSON.stringify(v)]);
+    else if (typeof v === 'object') { if (depth < 2) flat(v, key, out, depth + 1); else out.push([key, JSON.stringify(v)]); }
+    else out.push([key, String(v)]);
+  }
+  return out;
+}
+function kvTable(rows) {
+  const t = el('table', { className: 'kv' });
+  for (const [k, v] of rows) {
+    if (v == null || v === '') continue;
+    t.append(el('tr', {}, el('td', { textContent: k }), el('td', { textContent: String(v).slice(0, 600) })));
+  }
+  return t;
+}
+const fmtGb = (mb) => (Number(mb) / 1024).toFixed(1) + ' GB';
+function fmtDur(secs) {
+  const s = Math.max(0, Math.round(Number(secs) || 0));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d) return d + 'd ' + h + 'h';
+  if (h) return h + 'h ' + m + 'm';
+  return m + 'm';
+}
+function localTime(tz) {
+  const m = /UTC([+-])([0-9]{2}):?([0-9]{2})/.exec(String(tz || ''));
+  if (!m) return '';
+  const off = (m[1] === '-' ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3]));
+  return new Date(Date.now() + off * 60000).toLocaleTimeString([], { timeZone: 'UTC', hour: 'numeric', minute: '2-digit' });
+}
+const lines = (arr, fn) => (Array.isArray(arr) ? arr.map(fn).filter(Boolean).join(NL) : '');
+
+function infoRows(d, sessionCount) {
+  const sys = d.system || {};
+  const hw = sys.hardware || {};
+  const hb = d.heartbeat || {};
+  const rows = [];
+  const add = (k, v) => { if (v != null && v !== '') rows.push([k, v]); };
+  add('Local IP', d.local_ip);
+  add('MAC address', d.mac);
+  add('Local time', localTime(hb.timezone));
+  add('Time zone', hb.timezone);
+  add('First connected', UI.ago(d.created_at) + ' (' + UI.when(d.created_at) + ')');
+  add('Remote sessions', sessionCount == null ? '' : String(sessionCount));
+  add('OS version', sys.os_version || d.os);
+  add('Logged-in user', sys.user);
+  add('Computer', [hw.maker, hw.model].filter(Boolean).join(' '));
+  add('Serial number', hw.serial);
+  add('Processor', hw.cpu ? hw.cpu + (hw.cores ? ' (' + hw.cores + ' cores' + (hw.threads ? ', ' + hw.threads + ' threads' : '') + ')' : '') : '');
+  add('Graphics', lines(hw.gpus, (g) => g.model + (g.memory_mb ? ', ' + g.memory_mb + ' MB' : '')));
+  add('Motherboard', hw.board);
+  add('Memory modules', lines(hw.memory, (m) => [(Number(m.size_mb) / 1024) + ' GB', m.type, m.speed_mts ? m.speed_mts + ' MT/s' : '', m.maker, m.part, m.slot ? '(' + m.slot + ')' : ''].filter(Boolean).join(' ')));
+  add('Drives', lines(hw.drives, (x) => [x.model, x.size_gb ? x.size_gb + ' GB' : '', x.bus].filter(Boolean).join(', ')));
+  add('Client version', hb.version);
+  add('Uptime', hb.uptime_secs != null ? fmtDur(hb.uptime_secs) : '');
+  add('Last boot', hb.boot_time ? UI.when(Number(hb.boot_time) * 1000) : '');
+  add('Wake-on-LAN', hb.wol_enabled == null ? '' : (hb.wol_enabled ? 'Enabled' : 'Disabled'));
+  return rows;
+}
+
+function gauge(label, v, sub, invert) {
+  if (v == null) return null;
+  const pct = Math.max(0, Math.min(100, Math.round(Number(v))));
+  const fill = el('i');
+  fill.style.width = pct + '%';
+  const bad = invert ? pct <= 20 : pct >= 90;
+  const warn = invert ? pct <= 40 : pct >= 75;
+  if (bad) fill.className = 'hot'; else if (warn) fill.className = 'warm';
+  const row = el('div', { className: 'gauge' }, el('span', { textContent: label }), el('div', { className: 'bar' }, fill), el('span', { textContent: pct + '%' }));
+  if (sub) row.append(el('div', { className: 'sub', textContent: sub }));
+  return row;
+}
+
+function usageRows(d) {
+  const hb = d.heartbeat || {};
+  const sys = d.system || {};
+  const disks = Array.isArray(hb.disks) ? hb.disks : [];
+  const sd = disks.find((x) => x.system) || disks[0];
+  const out = [
+    gauge('CPU', hb.cpu_pct),
+    gauge('Memory', hb.mem_pct, sys.mem_total_mb ? fmtGb(sys.mem_total_mb * Number(hb.mem_pct) / 100) + ' of ' + fmtGb(sys.mem_total_mb) : ''),
+    gauge('Disk', hb.disk_pct, sd ? fmtGb(sd.total_mb - sd.free_mb) + ' of ' + fmtGb(sd.total_mb) : ''),
+    gauge('Battery', hb.battery_pct, hb.on_ac ? 'On AC power' : 'On battery', true)
+  ].filter(Boolean);
+  const temps = hb.temps && typeof hb.temps === 'object' ? Object.entries(hb.temps) : [];
+  if (temps.length) out.push(kvTable(temps.map(([k, v]) => [labelOf(k) + ' temperature', v + ' °C'])));
+  return out;
+}
+
+const SYS_USED = new Set(['os_version', 'user', 'mem_total_mb', 'hardware']);
+const HW_USED = new Set(['maker', 'model', 'serial', 'cpu', 'board', 'cores', 'threads', 'memory', 'drives', 'gpus']);
+const HB_USED = new Set(['cpu_pct', 'mem_pct', 'disk_pct', 'system', 'in_session', 'device_id', 'timezone', 'disk_free_mb', 'disks', 'battery_pct', 'on_ac', 'uptime_secs', 'boot_time', 'temps', 'version', 'wol_enabled']);
+function moreRows(d) {
+  const sys = d.system || {};
+  const hw = sys.hardware || {};
+  const hb = d.heartbeat || {};
+  const pick = (o, used) => Object.fromEntries(Object.entries(o).filter(([k]) => !used.has(k)));
+  const rows = [
+    ...flat(pick(sys, SYS_USED), '', [], 0),
+    ...flat(pick(hw, HW_USED), 'hardware', [], 0),
+    ...flat(pick(hb, HB_USED), '', [], 0)
+  ].map(([k, v]) => [labelOf(k), v]);
+  return rows.length ? [el('details', {}, el('summary', { textContent: 'Other reported values' }), kvTable(rows))] : [];
+}
+
+function chartRows(ses) {
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const rows = [];
+  for (let k = 0; k < 7; k++) {
+    const s0 = today.getTime() - k * 86400000;
+    const s1 = s0 + 86400000;
+    let ms = 0;
+    for (const s of ses) {
+      const a = Math.max(Number(s.started_at), s0);
+      const b = Math.min(Number(s.ended_at || Date.now()), s1);
+      if (b > a) ms += b - a;
+    }
+    const label = k === 0 ? 'Today' : (k === 1 ? 'Yesterday' : new Date(s0).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }));
+    const fill = el('i');
+    fill.style.width = Math.min(100, ms / 864000) + '%';
+    rows.push(el('div', { className: 'logrow' }, el('span', { textContent: label }), el('div', { className: 'bar' }, fill), el('span', { className: 'note', textContent: ms ? fmtDur(ms / 1000) : '-' })));
+  }
+  return rows;
+}
+
+const fld = (label, ...kids) => el('div', { className: 'field' }, el('label', { textContent: label }), ...kids);
+const cardx = (title, ...kids) => el('div', { className: 'cardx' }, el('h3', { textContent: title }), ...kids);
+
+function buildDetail(dev0) {
+  const id = dev0.device_id;
+  const e = { dev: dev0, ses: [], sesOk: false, touched: false, tags: (dev0.tags || []).slice() };
+  const canEdit = UI.allowed('devices.notes');
+  const canRename = UI.allowed('devices.rename');
+
+  const nameIn = el('input', { value: dev0.name || '', placeholder: 'Device name', disabled: !canRename });
+  const nameBtn = el('button', { className: 'small', textContent: 'Save changes', hidden: !canRename, onclick: async () => {
+    const r = await api('setDeviceName', { device_id: id, name: nameIn.value.trim() });
+    if (r.success) { e.dev.name = nameIn.value.trim(); render(); msg('Renamed.'); } else msg('Could not rename: ' + (r.error || r.code), true);
+  } });
+  const wake = el('button', { className: 'small alt', textContent: 'Wake this device', onclick: async () => {
+    const r = await api('wakeDevice', { device_id: id });
+    if (r.success && r.ok) msg('Wake signal sent.');
+    else msg('Could not wake it: ' + (r.reason || r.error || r.code || 'no relay available'), true);
+  } });
+
+  const tagBox = el('div', { className: 'tags' });
+  const tagIn = el('input', { placeholder: 'Add tag (e.g. prod, office-nyc)', maxLength: 30, disabled: !canEdit });
+  const saveTags = async () => {
+    const r = await api('saveNote', { device_id: id, tags: e.tags });
+    if (r.success) { e.dev.tags = (r.tags || e.tags).slice(); render(); } else msg('Could not save the tags: ' + (r.error || r.code), true);
+  };
+  const drawTags = () => {
+    tagBox.replaceChildren();
+    if (!e.tags.length) tagBox.append(el('span', { className: 'note', textContent: 'No tags' }));
+    for (const t of e.tags) {
+      const pill = el('span', { className: 'tagpill', textContent: t });
+      if (canEdit) pill.append(el('b', { textContent: 'x', onclick: (ev) => { ev.stopPropagation(); e.tags = e.tags.filter((x) => x !== t); drawTags(); saveTags(); } }));
+      tagBox.append(pill);
+    }
+  };
+  const addTag = () => {
+    const t = tagIn.value.trim();
+    tagIn.value = '';
+    if (!t || e.tags.includes(t)) return;
+    e.tags.push(t);
+    drawTags();
+    saveTags();
+  };
+  tagIn.onkeydown = (ev) => { if (ev.key === 'Enter') addTag(); };
+  const tagBtn = el('button', { className: 'small alt', textContent: 'Add', hidden: !canEdit, onclick: addTag });
+  drawTags();
+
+  const area = el('textarea', { placeholder: 'Notes about this device (location, owner, quirks)...', maxLength: 4000, readOnly: true });
+  area.value = dev0.note || '';
+  area.oninput = () => { e.touched = true; };
+  const meta = el('div', { className: 'meta' });
+  const noteBtn = el('button', { className: 'small', textContent: 'Save note', hidden: !canEdit, disabled: true, onclick: async () => {
+    const r = await api('saveNote', { device_id: id, note: area.value });
+    if (r.success) {
+      e.touched = false;
+      e.dev.note = area.value.slice(0, 200);
+      meta.textContent = 'Last edited by ' + (r.updated_by || 'you') + ', just now';
+      render();
+      msg('Note saved.');
+    } else {
+      msg('Could not save the note: ' + (r.error || r.code), true);
+    }
+  } });
+
+  const infoSlot = el('div');
+  const usageSlot = el('div');
+  const moreSlot = el('div');
+  const chartSlot = el('div');
+  const left = el('div', {}, cardx('Edit device',
+    fld('Device name', el('div', { className: 'row2' }, nameIn, nameBtn)),
+    fld('Tags', tagBox, el('div', { className: 'row2' }, tagIn, tagBtn)),
+    fld('Notes', area, meta, noteBtn),
+    wake));
+  const right = el('div', {}, cardx('Connection info', infoSlot, usageSlot, moreSlot));
+  e.root = el('div', { className: 'detail-box' }, el('div', { className: 'grid2' }, left, right), cardx('Session log (remote sessions, last 7 days)', chartSlot));
+
+  e.update = (d) => {
+    e.dev = d;
+    if (document.activeElement !== nameIn) nameIn.value = d.name || '';
+    wake.hidden = d.online || !UI.allowed('devices.wake');
+    if (document.activeElement !== tagIn && e.tags.join('|') !== (d.tags || []).join('|')) { e.tags = (d.tags || []).slice(); drawTags(); }
+    infoSlot.replaceChildren(kvTable(infoRows(d, e.sesOk ? e.ses.length : null)));
+    usageSlot.replaceChildren(...usageRows(d));
+    moreSlot.replaceChildren(...moreRows(d));
+    chartSlot.replaceChildren(...chartRows(e.ses));
+  };
+
+  e.load = async () => {
+    try {
+      const [a, b] = await Promise.all([api('getDeviceDetails', { device_id: id }), api('getSessions', { device_id: id, per_page: 500 })]);
+      if (a.success) {
+        if (!e.touched) area.value = a.device.note || '';
+        meta.textContent = a.device.note_at ? 'Last edited by ' + (a.device.note_by || 'unknown') + ', ' + UI.ago(a.device.note_at) : '';
+        area.readOnly = !canEdit;
+        noteBtn.disabled = false;
+      }
+      if (b.success) { e.ses = b.sessions || []; e.sesOk = true; }
+    } catch (err) {
+      msg('Could not load the device details: ' + err.message, true);
+    }
+    e.update(e.dev);
+  };
+  return e;
+}
+
+function toggle(id) {
+  if (expanded.has(id)) {
+    expanded.delete(id);
+    details.delete(id);
+  } else {
+    const dev = devices.find((d) => d.device_id === id);
+    if (!dev) return;
+    expanded.add(id);
+    const e = buildDetail(dev);
+    details.set(id, e);
+    e.update(dev);
+    e.load();
+  }
+  render();
+}
+
 function render() {
   markSort();
   const body = $('#rows');
   body.replaceChildren();
   const list = visible();
   for (const dev of list) {
-    const label = dev.in_session ? 'In session' : (dev.online ? 'Online' : 'Offline');
-    const st = el('td', {}, el('span', { className: 'dot' + (dev.online ? ' on' : '') }), label);
+    const id = dev.device_id;
+    const open = expanded.has(id);
+    const stText = dev.in_session ? 'In session' : (dev.online ? 'Online' : 'Offline');
+    const st = el('td', {}, el('span', { className: 'pill ' + (dev.in_session ? 'info' : (dev.online ? 'ok' : '')), textContent: stText }));
     if (!dev.online) st.append(el('div', { className: 'note', textContent: UI.ago(dev.last_seen) }));
     const name = el('td', {},
-      el('div', { className: 'link', textContent: dev.name || dev.computer_name || dev.device_id, onclick: () => openDrawer(dev.device_id) }),
-      el('div', { className: 'note', textContent: dev.device_id + (dev.os ? ' | ' + dev.os : '') }));
+      el('div', {}, el('span', { className: 'chev', textContent: open ? '▾' : '▸', onclick: () => toggle(id) }), el('span', { className: 'link', textContent: dev.name || dev.computer_name || id, onclick: () => toggle(id) })),
+      el('div', { className: 'note', textContent: id + (dev.os ? ' | ' + dev.os : '') }));
+    if ((dev.tags || []).length) {
+      const tb = el('div', { className: 'tags' });
+      for (const t of dev.tags) tb.append(el('span', { className: 'tagpill', textContent: t, onclick: () => { $('#q').value = t; render(); } }));
+      name.append(tb);
+    }
     if (dev.note) name.append(el('div', { className: 'snippet', textContent: dev.note, title: dev.note }));
     const act = el('td');
-    if (SAFE_ID.test(String(dev.device_id))) {
-      if (UI.allowed('remote.connect')) act.append(launcher('Connect', 'connect', dev.device_id, ''));
-      if (UI.allowed('remote.files')) act.append(launcher('Files', 'filetransfer', dev.device_id, 'alt'));
+    if (SAFE_ID.test(String(id))) {
+      if (UI.allowed('remote.connect')) act.append(launcher('Connect', 'connect', id, ''));
+      if (UI.allowed('remote.files')) act.append(launcher('Files', 'filetransfer', id, 'alt'));
     }
     body.append(el('tr', {}, selectCell(dev), st, name, el('td', { textContent: health(dev.heartbeat) }), groupCell(dev), passwordCell(dev), act));
+    if (open && details.has(id)) {
+      const e = details.get(id);
+      e.update(dev);
+      body.append(el('tr', { className: 'detail' }, el('td', { colSpan: 7 }, e.root)));
+    }
   }
   if (!list.length) body.append(el('tr', {}, el('td', { colSpan: 7, className: 'note', textContent: 'No devices' })));
   $('#count').textContent = list.length + ' of ' + devices.length + ' devices' + (total > devices.length ? ' (first ' + devices.length + ' of ' + total + ' loaded)' : '');
@@ -265,141 +536,6 @@ async function load(force) {
     render();
   } catch (e) {
     msg('Could not load devices: ' + e.message, true);
-  }
-}
-
-const labelOf = (s) => {
-  const t = String(s).replace(/[_-]+/g, ' ').trim();
-  return t.charAt(0).toUpperCase() + t.slice(1);
-};
-function flat(o, prefix, out, depth) {
-  for (const [k, v] of Object.entries(o || {})) {
-    const key = prefix ? prefix + ' ' + k : k;
-    if (v == null || v === '') continue;
-    if (Array.isArray(v)) out.push([key, v.every((x) => typeof x !== 'object') ? v.join(', ') : JSON.stringify(v)]);
-    else if (typeof v === 'object') { if (depth < 2) flat(v, key, out, depth + 1); else out.push([key, JSON.stringify(v)]); }
-    else out.push([key, String(v)]);
-  }
-  return out;
-}
-function kvTable(rows) {
-  const t = el('table', { className: 'kv' });
-  for (const [k, v] of rows) {
-    if (v == null || v === '') continue;
-    t.append(el('tr', {}, el('td', { textContent: k }), el('td', { textContent: String(v).slice(0, 400) })));
-  }
-  return t;
-}
-function section(title, ...kids) {
-  return el('div', {}, el('h3', { textContent: title }), ...kids);
-}
-function gauge(label, v) {
-  if (v == null) return null;
-  const pct = Math.max(0, Math.min(100, Math.round(Number(v))));
-  const fill = el('i');
-  fill.style.width = pct + '%';
-  if (pct >= 90) fill.className = 'hot'; else if (pct >= 75) fill.className = 'warm';
-  return el('div', { className: 'gauge' }, el('span', { textContent: label }), el('div', { className: 'bar' }, fill), el('span', { textContent: pct + '%' }));
-}
-const HB_SKIP = new Set(['cpu_pct', 'mem_pct', 'disk_pct', 'system', 'in_session']);
-
-function closeDrawer() {
-  for (const id of ['drawer', 'bd']) { const n = document.getElementById(id); if (n) n.remove(); }
-}
-
-async function openDrawer(id) {
-  closeDrawer();
-  const dev = devices.find((d) => d.device_id === id);
-  if (!dev) return;
-  const dr = el('aside', { className: 'drawer', id: 'drawer' }, el('div', { className: 'note', textContent: 'Loading...' }));
-  document.body.append(el('div', { className: 'backdrop', id: 'bd', onclick: closeDrawer }), dr);
-  let det = {};
-  let ses = [];
-  try {
-    const [a, b] = await Promise.all([api('getDeviceDetails', { device_id: id }), api('getSessions', { device_id: id, per_page: 10 })]);
-    if (a.success) det = a.device;
-    if (b.success) ses = b.sessions || [];
-  } catch (e) {
-    msg('Could not load the device details: ' + e.message, true);
-  }
-  if (document.getElementById('drawer') !== dr) return;
-  fillDrawer(dr, dev, det, ses);
-}
-
-function fillDrawer(dr, dev, det, ses) {
-  const id = dev.device_id;
-  const hb = det.heartbeat || dev.heartbeat || {};
-  const sys = det.system || dev.system || {};
-  const title = el('h2', { textContent: dev.name || dev.computer_name || id });
-  dr.replaceChildren(el('div', { className: 'tools' }, title, el('span', { className: 'grow' }), el('button', { className: 'small alt', textContent: 'Close', onclick: closeDrawer })));
-
-  const actions = el('div', { className: 'tools' });
-  if (SAFE_ID.test(String(id))) {
-    if (UI.allowed('remote.connect')) actions.append(launcher('Connect', 'connect', id, ''));
-    if (UI.allowed('remote.files')) actions.append(launcher('Files', 'filetransfer', id, 'alt'));
-  }
-  if (!dev.online && UI.allowed('devices.wake')) {
-    actions.append(el('button', { className: 'small alt', textContent: 'Wake', onclick: async () => {
-      const r = await api('wakeDevice', { device_id: id });
-      if (r.success && r.ok) msg('Wake signal sent.');
-      else msg('Could not wake it: ' + (r.reason || r.error || r.code || 'no relay available'), true);
-    } }));
-  }
-  dr.append(actions);
-
-  if (UI.allowed('devices.rename')) {
-    const input = el('input', { value: dev.name || '', placeholder: 'Device name' });
-    dr.append(el('div', { className: 'tools' }, input, el('button', { className: 'small alt', textContent: 'Rename', onclick: async () => {
-      const r = await api('setDeviceName', { device_id: id, name: input.value.trim() });
-      if (r.success) { dev.name = input.value.trim(); title.textContent = dev.name || id; render(); msg('Renamed.'); } else msg('Could not rename: ' + (r.error || r.code), true);
-    } })));
-  }
-
-  dr.append(section('Overview', kvTable([
-    ['Status', dev.in_session ? 'In session' : (dev.online ? 'Online' : 'Offline')],
-    ['Last seen', dev.online ? 'now' : UI.when(dev.last_seen) + ' (' + UI.ago(dev.last_seen) + ')'],
-    ['Enrolled', UI.when(dev.created_at)],
-    ['Device ID', id],
-    ['Computer name', dev.computer_name],
-    ['Operating system', dev.os],
-    ['Local IP', dev.local_ip],
-    ['MAC address', dev.mac],
-    ['Group', dev.group_name],
-    ['Password', dev.password_status ? (dev.password_status === 'ok' ? 'Stored' : 'Stored (' + dev.password_status + ')') : 'Not stored']
-  ])));
-
-  const extra = flat(Object.fromEntries(Object.entries(hb).filter(([k]) => !HB_SKIP.has(k))), '', [], 0).map(([k, v]) => [labelOf(k), v]);
-  dr.append(section('Live health', gauge('CPU', hb.cpu_pct), gauge('Memory', hb.mem_pct), gauge('Disk', hb.disk_pct), kvTable(extra)));
-
-  const sysRows = flat(sys, '', [], 0).map(([k, v]) => [labelOf(k), v]);
-  if (sysRows.length) dr.append(section('System details', kvTable(sysRows)));
-
-  const note = det.note != null ? det.note : (dev.note || '');
-  const area = el('textarea', { value: note, maxLength: 4000, placeholder: 'Notes about this device (location, owner, quirks)...', readOnly: !UI.allowed('devices.notes') });
-  const meta = el('div', { className: 'meta', textContent: det.note_at ? 'Last edited by ' + (det.note_by || 'unknown') + ', ' + UI.ago(det.note_at) : '' });
-  const noteBox = section('Notes', area, meta);
-  if (UI.allowed('devices.notes')) {
-    noteBox.append(el('button', { className: 'small', textContent: 'Save note', onclick: async () => {
-      const r = await api('saveNote', { device_id: id, note: area.value });
-      if (r.success) {
-        dev.note = area.value.slice(0, 200);
-        meta.textContent = 'Last edited by ' + (r.updated_by || 'you') + ', just now';
-        render();
-        msg('Note saved.');
-      } else {
-        msg('Could not save the note: ' + (r.error || r.code), true);
-      }
-    } }));
-  }
-  dr.append(noteBox);
-
-  const dur = (s) => (!s.ended_at ? 'in progress' : (Math.round((s.ended_at - s.started_at) / 60000) < 1 ? 'under 1 min' : Math.round((s.ended_at - s.started_at) / 60000) + ' min'));
-  if (ses.length) {
-    const t = el('table', { className: 'kv' }, el('tr', {}, ...['When', 'Type', 'Remote', 'Who', 'Length'].map((h) => el('th', { textContent: h }))));
-    for (const s of ses) {
-      t.append(el('tr', {}, el('td', { textContent: UI.when(s.started_at) }), el('td', { textContent: s.session_type || '' }), el('td', { textContent: s.remote_ip || '' }), el('td', { textContent: s.peer_name || '' }), el('td', { textContent: dur(s) })));
-    }
-    dr.append(section('Recent sessions', t));
   }
 }
 
@@ -438,7 +574,6 @@ async function bulkPassword() {
       render();
     };
   }
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDrawer(); });
   $('#refresh').onclick = () => load(true);
   $('#q').oninput = render;
   $('#status').onchange = render;
