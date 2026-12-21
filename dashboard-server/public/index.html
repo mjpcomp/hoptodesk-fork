@@ -1,34 +1,122 @@
 <!doctype html>
-<html><head><meta charset='utf-8'><title>Dashboard</title>
-<style>body{font:14px system-ui;margin:2rem}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #ddd;padding:6px;text-align:left}.on{color:#0a0}.off{color:#a00}input{padding:4px}</style></head>
+<html lang='en'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<title>Device Dashboard</title>
+<style>
+body{font:14px system-ui,sans-serif;margin:0;background:#f5f6f8;color:#1c2330}
+header{display:flex;gap:12px;align-items:center;padding:12px 20px;background:#111827;color:#fff}
+header h1{font-size:16px;margin:0;flex:1}
+main{padding:20px;max-width:1150px;margin:auto}
+.bar{display:flex;gap:8px;margin-bottom:12px;align-items:center}
+input,select,button{font:inherit;padding:6px 10px;border-radius:6px;border:1px solid #c5cad3}
+button{background:#2563eb;color:#fff;border-color:#2563eb;cursor:pointer}
+table{width:100%;border-collapse:collapse;background:#fff;border-radius:8px;overflow:hidden}
+th,td{text-align:left;padding:10px 12px;border-bottom:1px solid #eceef2}
+th{background:#f0f2f6;font-weight:600}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;background:#9ca3af}
+.dot.on{background:#16a34a}
+a.btn{display:inline-block;padding:5px 10px;margin-right:6px;border-radius:6px;background:#2563eb;color:#fff;text-decoration:none}
+a.btn.alt{background:#fff;color:#1c2330;border:1px solid #c5cad3}
+a.btn.off{opacity:.45}
+#msg{margin:8px 0;color:#374151}
+</style>
+</head>
 <body>
-<h2>HopToDesk dashboard</h2>
-<p><input id='tok' type='password' placeholder='Admin token'> <button onclick='save()'>Save</button>
- <button onclick='invite()'>New invite code</button> <span id='msg'></span></p>
-<table><thead><tr><th>Name</th><th>ID</th><th>OS</th><th>Status</th><th>CPU</th><th>Mem</th><th>Last seen</th></tr></thead><tbody id='rows'></tbody></table>
+<header><h1>Device Dashboard</h1><span id='count'></span></header>
+<main>
+<div class='bar'>
+<input id='q' placeholder='Search name, ID, OS'>
+<select id='status'><option value=''>All</option><option value='online'>Online</option><option value='offline'>Offline</option></select>
+<button id='refresh'>Refresh</button>
+<button id='invite'>New invite code</button>
+</div>
+<div id='msg'></div>
+<table>
+<thead><tr><th>Status</th><th>Name</th><th>Device ID</th><th>OS</th><th>Health</th><th>Last seen</th><th>Actions</th></tr></thead>
+<tbody id='rows'></tbody>
+</table>
+</main>
 <script>
-const $ = (id) => document.getElementById(id);
-const token = () => localStorage.getItem('adm') || '';
-function save() { localStorage.setItem('adm', $('tok').value); load(); }
-async function api(action, body) {
-  const r = await fetch('/api?action=' + action, { method: 'POST', headers: { 'Authorization': 'Bearer ' + token(), 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+const $ = (s) => document.querySelector(s);
+const SAFE_ID = /^[0-9A-Za-z_.@-]{1,40}$/;
+let token = sessionStorage.getItem('admin_token') || '';
+
+async function api(action, params) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = 'Bearer ' + token;
+  const r = await fetch('/admin/api?action=' + encodeURIComponent(action), { method: 'POST', headers, body: JSON.stringify(params || {}) });
+  if (r.status === 401) {
+    token = '';
+    sessionStorage.removeItem('admin_token');
+    const t = prompt('Admin token');
+    if (!t) throw new Error('unauthorized');
+    token = t;
+    sessionStorage.setItem('admin_token', t);
+    return api(action, params);
+  }
   return r.json();
 }
-async function invite() { const r = await api('createInvite'); $('msg').textContent = r.invite_code ? 'Invite: ' + r.invite_code : 'Failed'; }
-async function load() {
-  const r = await api('getDevices', { per_page: 500 });
-  const tb = $('rows'); tb.innerHTML = '';
-  (r.devices || []).forEach((d) => {
-    const hb = d.heartbeat || {};
-    const tr = document.createElement('tr');
-    [d.name, d.device_id, d.os, d.online ? (d.in_session ? 'in session' : 'online') : 'offline', hb.cpu_pct != null ? hb.cpu_pct + '%' : '', hb.mem_pct != null ? hb.mem_pct + '%' : '', d.last_seen ? new Date(d.last_seen).toLocaleString() : ''].forEach((v, i) => {
-      const td = document.createElement('td'); td.textContent = v == null ? '' : v;
-      if (i === 3) td.className = d.online ? 'on' : 'off';
-      tr.appendChild(td);
-    });
-    tb.appendChild(tr);
-  });
+
+function cell(text) {
+  const td = document.createElement('td');
+  td.textContent = text == null ? '' : String(text);
+  return td;
 }
-load(); setInterval(load, 15000);
+
+function link(label, href, cls) {
+  const a = document.createElement('a');
+  a.textContent = label;
+  a.href = href;
+  a.className = 'btn ' + (cls || '');
+  return a;
+}
+
+function health(hb) {
+  if (!hb || hb.cpu_pct == null) return '';
+  const p = (v) => (v == null ? '-' : Math.round(v) + '%');
+  return 'CPU ' + p(hb.cpu_pct) + ' / Mem ' + p(hb.mem_pct) + ' / Disk ' + p(hb.disk_pct);
+}
+
+async function load() {
+  try {
+    const d = await api('getDevices', { search: $('#q').value.trim(), status: $('#status').value, per_page: 200 });
+    const body = $('#rows');
+    body.replaceChildren();
+    for (const dev of d.devices || []) {
+      const tr = document.createElement('tr');
+      const st = document.createElement('td');
+      const dot = document.createElement('span');
+      dot.className = 'dot' + (dev.online ? ' on' : '');
+      st.append(dot, dev.in_session ? 'In session' : (dev.online ? 'Online' : 'Offline'));
+      tr.append(st, cell(dev.name || dev.computer_name), cell(dev.device_id), cell(dev.os), cell(health(dev.heartbeat)),
+        cell(dev.last_seen ? new Date(dev.last_seen).toLocaleString() : ''));
+      const act = document.createElement('td');
+      if (SAFE_ID.test(String(dev.device_id))) {
+        const id = encodeURIComponent(dev.device_id);
+        const off = dev.online ? '' : 'off';
+        act.append(link('Connect', 'hoptodesk://connect/' + id, off), link('Files', 'hoptodesk://filetransfer/' + id, 'alt ' + off));
+      }
+      tr.append(act);
+      body.append(tr);
+    }
+    $('#count').textContent = (d.total || 0) + ' devices';
+    $('#msg').textContent = '';
+  } catch (e) {
+    $('#msg').textContent = 'Could not load devices: ' + e.message;
+  }
+}
+
+$('#refresh').onclick = load;
+$('#q').oninput = load;
+$('#status').onchange = load;
+$('#invite').onclick = async () => {
+  const r = await api('createInvite', {});
+  $('#msg').textContent = r.success ? 'New invite code: ' + r.invite_code : 'Could not create invite';
+};
+load();
+setInterval(load, 15000);
 </script>
-</body></html>
+</body>
+</html>
