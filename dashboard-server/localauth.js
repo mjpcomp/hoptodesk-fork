@@ -832,7 +832,7 @@ module.exports = function install(ctx) {
     });
   } catch (e) { console.warn('passkeys are off: ' + e.message); }
 
-  try { require('./loginbrand')({ db, route, cfg: () => cfg, parseJson }); } catch (e) { console.warn('login branding is off: ' + e.message); }
+  try { require('./loginbrand')({ db, route, cfg: () => cfg, parseJson, ipOk }); } catch (e) { console.warn('login branding is off: ' + e.message); }
 
   let seenReset = (db.prepare("SELECT value FROM auth_control WHERE key = 'reset_limits'").get() || {}).value || '';
   const watchControl = () => {
