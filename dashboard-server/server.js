@@ -289,7 +289,7 @@ nsp.on('connection', (socket) => {
   });
 });
 
-const ctx = { db, nsp, sockets, sendTo, adminActions, deviceActions, auth, parse, now };
+const ctx = { db, nsp, sockets, sendTo, adminActions, deviceActions, auth, parse, now, app };
 require('./extensions')(ctx);
 require('./clientsettings')(ctx);
 require('./backstage')(ctx);
@@ -298,6 +298,7 @@ require('./passwords')(ctx);
 require('./notes')(ctx);
 require('./tickets')(ctx);
 require('./admins')(ctx);
+require('./localauth')(ctx);
 
 db.prepare('UPDATE devices SET online = 0, in_session = 0').run();
 server.listen(PORT, BIND, () => console.log('dashboard-server listening on ' + BIND + ':' + PORT + ' (admin auth: ' + auth.mode + ')'));
