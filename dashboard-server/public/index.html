@@ -645,9 +645,11 @@ function backstageCard(id, getDev) {
   const eLog = el('select');
   for (const v of ['System', 'Application']) eLog.append(el('option', { value: v, textContent: v }));
   const eLevel = el('select');
-  for (const [v, l] of [['', 'Default'], ['error', 'Errors'], ['warning', 'Warnings'], ['all', 'Everything']]) eLevel.append(el('option', { value: v, textContent: l }));
+  for (const [v, l] of [['', 'Errors and warnings'], ['error', 'Errors only'], ['all', 'Everything (with info)']]) eLevel.append(el('option', { value: v, textContent: l }));
   const eCount = el('input', { type: 'number', min: 5, max: 500, value: 50, style: 'width:80px', title: 'How many entries' });
   const eLine = el('div', { className: 'note' });
+  const eShow = el('select', { title: 'Narrow the loaded entries' });
+  for (const [v, l] of [['', 'Any level'], ['2', 'Errors'], ['3', 'Warnings'], ['4', 'Info']]) eShow.append(el('option', { value: v, textContent: l }));
   const LEVELS = { 1: ['Critical', 'bad'], 2: ['Error', 'bad'], 3: ['Warning', 'warn'], 4: ['Info', 'info'], 5: ['Verbose', ''] };
   const eList = bsList([
     { key: 'time', label: 'Time', text: (r) => new Date(r.time).toLocaleString(), val: (r) => r.time },
@@ -655,7 +657,8 @@ function backstageCard(id, getDev) {
     { key: 'source', label: 'Source', text: (r) => r.source },
     { key: 'id', label: 'ID', text: (r) => r.id },
     { label: 'Message', text: (r) => r.message, node: (r) => el('span', { textContent: r.message.length > 160 ? r.message.slice(0, 160) + '...' : r.message, title: r.message }) }
-  ], { sort: 'time', dir: 'desc' });
+  ], { sort: 'time', dir: 'desc', pred: (r) => !eShow.value || String(r.level) === eShow.value, extra: eShow });
+  eShow.onchange = () => eList.redraw();
   loaders.events = async () => {
     eLine.textContent = 'Loading...';
     const params = { operation: 'get_event_logs', log: eLog.value, count: Number(eCount.value) || 50 };
