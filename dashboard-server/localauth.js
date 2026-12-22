@@ -1,6 +1,9 @@
 'use strict';
 // Local sign-in for the dashboard: username + password, mandatory TOTP (or backup code), server-side sessions.
 const crypto = require('crypto');
+const fs = require('fs');
+const net = require('net');
+const path = require('path');
 const { promisify } = require('util');
 const scrypt = promisify(crypto.scrypt);
 
@@ -75,6 +78,61 @@ function passwordProblem(pw, username) {
   return null;
 }
 
+// Server-side security settings, read from security.json (never writable through the dashboard).
+const defaultConfig = () => ({
+  lockout: { threshold: 5, base_seconds: 30, max_minutes: 15 },
+  limits: { ip_attempts: 30, window_minutes: 10 },
+  session: { idle_minutes: num(process.env.SESSION_IDLE_MINUTES, 120), max_hours: num(process.env.SESSION_MAX_HOURS, 12) },
+  trusted_ips: [],
+  _bl: null
+});
+function loadConfig(file) {
+  const cfg = defaultConfig();
+  const warnings = [];
+  let raw = null;
+  let found = false;
+  try { raw = fs.readFileSync(file, 'utf8'); found = true; } catch (e) {
+    if (e.code !== 'ENOENT') return { ok: false, found: true, cfg, warnings: ['cannot read ' + file + ': ' + e.message] };
+  }
+  if (raw === null) return { ok: true, found, cfg, warnings };
+  let j;
+  try { j = JSON.parse(raw); } catch (e) { return { ok: false, found, cfg, warnings: ['invalid JSON: ' + e.message] }; }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) return { ok: false, found, cfg, warnings: ['the file must contain a JSON object'] };
+  const pick = (sec, key, lo, hi) => {
+    const v = j[sec] && j[sec][key];
+    if (v === undefined) return;
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < lo || v > hi) { warnings.push(sec + '.' + key + ' must be a number from ' + lo + ' to ' + hi + ', using ' + cfg[sec][key]); return; }
+    cfg[sec][key] = v;
+  };
+  pick('lockout', 'threshold', 3, 50);
+  pick('lockout', 'base_seconds', 5, 3600);
+  pick('lockout', 'max_minutes', 1, 1440);
+  pick('limits', 'ip_attempts', 5, 1000);
+  pick('limits', 'window_minutes', 1, 1440);
+  pick('session', 'idle_minutes', 5, 10080);
+  pick('session', 'max_hours', 1, 720);
+  if (j.trusted_ips !== undefined) {
+    if (!Array.isArray(j.trusted_ips)) warnings.push('trusted_ips must be a list');
+    else {
+      const bl = new net.BlockList();
+      for (const e of j.trusted_ips) {
+        const m = /^([0-9a-fA-F:.]+)(?:\/(\d{1,3}))?$/.exec(String(e).trim());
+        const fam = m ? net.isIP(m[1]) : 0;
+        if (!fam) { warnings.push('trusted_ips: "' + e + '" is not an IP address or range, ignored'); continue; }
+        const kind = fam === 4 ? 'ipv4' : 'ipv6';
+        if (m[2] !== undefined) {
+          const pre = Number(m[2]);
+          if (pre > (fam === 4 ? 32 : 128) || pre < (fam === 4 ? 8 : 16)) { warnings.push('trusted_ips: "' + e + '" is invalid or far too broad, ignored'); continue; }
+          bl.addSubnet(m[1], pre, kind);
+        } else bl.addAddress(m[1], kind);
+        cfg.trusted_ips.push(String(e).trim());
+      }
+      cfg._bl = bl;
+    }
+  }
+  return { ok: true, found, cfg, warnings };
+}
+
 // Setup links and recovery: shared by the server and the command line.
 function core(db, now) {
   db.exec(`
@@ -84,6 +142,7 @@ function core(db, now) {
       backup_codes TEXT NOT NULL DEFAULT '[]', failed INTEGER NOT NULL DEFAULT 0, locked_until INTEGER NOT NULL DEFAULT 0,
       setup_hash TEXT, setup_expires INTEGER, created_at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS auth_control (key TEXT PRIMARY KEY, value TEXT);
     CREATE TABLE IF NOT EXISTS admin_sessions (
       id_hash TEXT PRIMARY KEY, admin_id INTEGER NOT NULL, csrf TEXT NOT NULL, created_at INTEGER NOT NULL,
       last_seen INTEGER NOT NULL, expires_at INTEGER NOT NULL, ip TEXT, ua TEXT
@@ -137,8 +196,31 @@ module.exports = function install(ctx) {
 
   const { issueSetup } = core(db, now);
   const REQUIRE_MFA = env.AUTH_REQUIRE_MFA !== 'false';
-  const IDLE = num(env.SESSION_IDLE_MINUTES, 120) * 60000;
-  const ABSOLUTE = num(env.SESSION_MAX_HOURS, 12) * 3600000;
+  const CONFIG_FILE = path.resolve(env.SECURITY_CONFIG || path.join(__dirname, 'security.json'));
+  let cfg = defaultConfig();
+  let cfgStamp = null;
+  const applyConfig = () => {
+    let stamp = 'none';
+    try { stamp = String(fs.statSync(CONFIG_FILE).mtimeMs); } catch (e) { stamp = 'none'; }
+    if (stamp === cfgStamp) return;
+    cfgStamp = stamp;
+    const r = loadConfig(CONFIG_FILE);
+    for (const w of r.warnings) console.warn('security config: ' + w);
+    if (!r.ok) { console.warn('security config: keeping the previous settings'); return; }
+    cfg = r.cfg;
+    console.log('security config ' + (r.found ? 'loaded from ' + CONFIG_FILE : 'file not found, using defaults') +
+      ': lock after ' + cfg.lockout.threshold + ' failures (max ' + cfg.lockout.max_minutes + ' min), ' + cfg.trusted_ips.length + ' allowed address(es)');
+  };
+  applyConfig();
+  setInterval(applyConfig, 5000).unref();
+  const idleMs = () => cfg.session.idle_minutes * 60000;
+  const maxMs = () => cfg.session.max_hours * 3600000;
+  const isTrusted = (ip) => {
+    let a = String(ip || '');
+    if (a.startsWith('::ffff:')) a = a.slice(7);
+    const f = net.isIP(a);
+    return !!(f && cfg._bl && cfg._bl.check(a, f === 4 ? 'ipv4' : 'ipv6'));
+  };
   const TICKET_TTL = 10 * 60000;
   const ISSUER = env.TOTP_ISSUER || 'Device Dashboard';
   const USER_RE = /^[a-z0-9][a-z0-9._-]{2,31}$/;
@@ -147,6 +229,7 @@ module.exports = function install(ctx) {
   try { qr = require('qrcode'); } catch (e) { qr = null; }
 
   const audit = (user, action, detail, result) => {
+    console.log('[auth] ' + action + ' user=' + (user || '-') + (result ? ' ' + result : '') + (detail ? ' (' + String(detail).slice(0, 200) + ')' : ''));
     try {
       db.prepare('INSERT INTO audit (at, user, device_id, action, detail, result) VALUES (?,?,?,?,?,?)')
         .run(now(), String(user || ''), '', action, String(detail || '').slice(0, 300), String(result || ''));
@@ -162,6 +245,8 @@ module.exports = function install(ctx) {
     h.n += 1;
     return h.n <= max;
   };
+
+  const ipOk = (req, key) => isTrusted(req.ip) || limit(key + req.ip, cfg.limits.ip_attempts, cfg.limits.window_minutes * 60000);
 
   const tickets = new Map();
   const newTicket = (adminId, stage) => {
@@ -194,7 +279,7 @@ module.exports = function install(ctx) {
     return '';
   };
   const setCookie = (req, res, token) => {
-    res.append('Set-Cookie', cookieName(req) + '=' + token + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=' + Math.floor(ABSOLUTE / 1000) + (secure(req) ? '; Secure' : ''));
+    res.append('Set-Cookie', cookieName(req) + '=' + token + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=' + Math.floor(maxMs() / 1000) + (secure(req) ? '; Secure' : ''));
   };
   const clearCookie = (req, res) => {
     res.append('Set-Cookie', cookieName(req) + '=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0' + (secure(req) ? '; Secure' : ''));
@@ -205,7 +290,7 @@ module.exports = function install(ctx) {
     const csrf = rnd(24);
     const t = now();
     db.prepare('INSERT INTO admin_sessions (id_hash, admin_id, csrf, created_at, last_seen, expires_at, ip, ua) VALUES (?,?,?,?,?,?,?,?)')
-      .run(sha(token), adminId, csrf, t, t, t + ABSOLUTE, String(req.ip || ''), String(req.get('user-agent') || '').slice(0, 200));
+      .run(sha(token), adminId, csrf, t, t, t + maxMs(), String(req.ip || ''), String(req.get('user-agent') || '').slice(0, 200));
     const old = db.prepare('SELECT id_hash FROM admin_sessions WHERE admin_id = ? ORDER BY created_at DESC LIMIT -1 OFFSET 10').all(adminId);
     for (const o of old) db.prepare('DELETE FROM admin_sessions WHERE id_hash = ?').run(o.id_hash);
     setCookie(req, res, token);
@@ -220,7 +305,7 @@ module.exports = function install(ctx) {
       WHERE s.id_hash = ? AND a.active = 1`).get(h);
     if (!s) return null;
     const t = now();
-    if (s.expires_at < t || t - s.last_seen > IDLE) {
+    if (s.expires_at < t || t - s.last_seen > idleMs()) {
       db.prepare('DELETE FROM admin_sessions WHERE id_hash = ?').run(h);
       return null;
     }
@@ -278,11 +363,12 @@ module.exports = function install(ctx) {
   const authRow = (adminId) => db.prepare(`SELECT l.*, a.display_name, a.active FROM local_auth l
     JOIN admins a ON a.id = l.admin_id WHERE l.admin_id = ?`).get(adminId);
 
-  function recordFailure(row, why) {
+  function recordFailure(row, why, ip) {
     const n = row.failed + 1;
-    const lock = n >= 5 ? now() + Math.min(15 * 60000, 30000 * 2 ** (n - 5)) : 0;
+    const L = cfg.lockout;
+    const lock = n >= L.threshold ? now() + Math.min(L.max_minutes * 60000, L.base_seconds * 1000 * 2 ** (n - L.threshold)) : 0;
     db.prepare('UPDATE local_auth SET failed = ?, locked_until = ? WHERE admin_id = ?').run(n, lock, row.admin_id);
-    audit(row.display_name, 'login_failed', why + (lock ? ' (locked)' : ''), 'denied');
+    audit(row.display_name, 'login_failed', why + (ip ? ' from ' + ip : '') + (lock ? ' (locked)' : ''), 'denied');
   }
 
   function checkSecond(row, code) {
@@ -320,7 +406,7 @@ module.exports = function install(ctx) {
     db.prepare('UPDATE local_auth SET failed = 0, locked_until = 0 WHERE admin_id = ?').run(row.admin_id);
     db.prepare('UPDATE admins SET last_seen = ? WHERE id = ?').run(now(), row.admin_id);
     const csrf = createSession(req, res, row.admin_id);
-    audit(row.display_name, 'login', 'local sign-in', 'ok');
+    audit(row.display_name, 'login', 'local sign-in from ' + req.ip, 'ok');
     return { body: Object.assign({ csrf, name: row.display_name }, extra || {}) };
   }
 
@@ -333,39 +419,49 @@ module.exports = function install(ctx) {
   }));
 
   route('login', async (req, b, s, res) => {
-    if (!limit('ip:' + req.ip, 30, 600000)) return fail(429, 'Too many attempts. Try again later.');
+    if (!ipOk(req, 'ip:')) return fail(429, 'Too many attempts. Try again later.');
+    const trusted = isTrusted(req.ip);
     const username = String(b.username || '').trim().toLowerCase();
-    if (!limit('user:' + username, 10, 600000)) return fail(429, 'Too many attempts. Try again later.');
     const row = USER_RE.test(username)
       ? db.prepare(`SELECT l.*, a.display_name, a.active FROM local_auth l JOIN admins a ON a.id = l.admin_id WHERE l.username = ?`).get(username)
       : null;
     const have = row && row.pw_hash && row.active;
     const pwOk = await verifyPw(String(b.password || '').slice(0, 300), have ? row.pw_hash : await dummyHash());
-    if (!have || !pwOk || row.locked_until > now()) {
-      if (have && !(row.locked_until > now())) recordFailure(row, 'bad password');
-      else if (!have) audit(username.slice(0, 40), 'login_failed', 'unknown account', 'denied');
+    const lockedNow = !!(have && row.locked_until > now());
+    if (!have || !pwOk || (lockedNow && !trusted)) {
+      if (!have) audit(username.slice(0, 40), 'login_failed', 'unknown account from ' + req.ip, 'denied');
+      else if (!pwOk && trusted) audit(row.display_name, 'login_failed', 'bad password from allowed address ' + req.ip + ' (not counted)', 'denied');
+      else if (!pwOk && !lockedNow) recordFailure(row, 'bad password', req.ip);
+      else if (pwOk) audit(row.display_name, 'login_blocked', 'correct password while locked, from ' + req.ip, 'denied');
       return generic();
     }
+    const notice = lockedNow && trusted
+      ? 'This account was locked after failed attempts, but you are on an allowed address, so the lock was bypassed.' : undefined;
     if (row.totp_enabled) {
       const t = newTicket(row.admin_id, 'mfa');
-      return t ? { body: { stage: 'mfa', ticket: t } } : fail(503, 'Busy. Try again shortly.');
+      return t ? { body: { stage: 'mfa', ticket: t, notice } } : fail(503, 'Busy. Try again shortly.');
     }
     if (REQUIRE_MFA) {
       const t = newTicket(row.admin_id, 'enroll');
-      return t ? { body: { stage: 'enroll', ticket: t } } : fail(503, 'Busy. Try again shortly.');
+      return t ? { body: { stage: 'enroll', ticket: t, notice } } : fail(503, 'Busy. Try again shortly.');
     }
-    return finishLogin(req, res, row);
+    return finishLogin(req, res, row, { notice });
   });
 
   route('mfa', async (req, b, s, res) => {
-    if (!limit('mfaip:' + req.ip, 30, 600000)) return fail(429, 'Too many attempts. Try again later.');
+    if (!ipOk(req, 'mfaip:')) return fail(429, 'Too many attempts. Try again later.');
     const t = getTicket(b.ticket, 'mfa');
     if (!t) return fail(401, 'Sign-in expired. Start again.');
     const row = authRow(t.v.adminId);
-    if (!row || !row.active || row.locked_until > now()) return generic();
+    const trusted = isTrusted(req.ip);
+    if (!row || !row.active || (row.locked_until > now() && !trusted)) return generic();
     if (++t.v.tries > 5) { tickets.delete(t.k); return fail(401, 'Too many wrong codes. Start again.'); }
     const r = checkSecond(row, b.code);
-    if (!r.ok) { recordFailure(row, 'bad second factor'); return fail(401, 'That code is not valid.'); }
+    if (!r.ok) {
+      if (trusted) audit(row.display_name, 'login_failed', 'bad second factor from allowed address ' + req.ip + ' (not counted)', 'denied');
+      else recordFailure(row, 'bad second factor', req.ip);
+      return fail(401, 'That code is not valid.');
+    }
     tickets.delete(t.k);
     return finishLogin(req, res, row, r.backup ? { backup_used: true, backup_left: r.left } : {});
   });
@@ -385,7 +481,7 @@ module.exports = function install(ctx) {
   });
 
   route('enroll/finish', async (req, b, s, res) => {
-    if (!limit('mfaip:' + req.ip, 30, 600000)) return fail(429, 'Too many attempts. Try again later.');
+    if (!ipOk(req, 'mfaip:')) return fail(429, 'Too many attempts. Try again later.');
     const t = getTicket(b.ticket, 'enroll');
     if (!t || !t.v.pending) return fail(401, 'Start the setup again.');
     const row = authRow(t.v.adminId);
@@ -401,14 +497,14 @@ module.exports = function install(ctx) {
   });
 
   route('setup/check', (req, b) => {
-    if (!limit('ip:' + req.ip, 30, 600000)) return fail(429, 'Too many attempts. Try again later.');
+    if (!ipOk(req, 'ip:')) return fail(429, 'Too many attempts. Try again later.');
     const row = db.prepare('SELECT username, setup_expires FROM local_auth WHERE setup_hash = ? AND pw_hash IS NULL').get(sha(b.token || ''));
     if (!row || row.setup_expires < now()) return fail(404, 'This setup link is invalid or has expired.');
     return { body: { username: row.username } };
   });
 
   route('setup', async (req, b) => {
-    if (!limit('ip:' + req.ip, 30, 600000)) return fail(429, 'Too many attempts. Try again later.');
+    if (!ipOk(req, 'ip:')) return fail(429, 'Too many attempts. Try again later.');
     const row = db.prepare(`SELECT l.*, a.display_name, a.active FROM local_auth l JOIN admins a ON a.id = l.admin_id
       WHERE l.setup_hash = ? AND l.pw_hash IS NULL`).get(sha(b.token || ''));
     if (!row || row.setup_expires < now() || !row.active) return fail(404, 'This setup link is invalid or has expired.');
@@ -524,32 +620,82 @@ module.exports = function install(ctx) {
 
   const sweep = () => {
     const t = now();
-    db.prepare('DELETE FROM admin_sessions WHERE expires_at < ? OR last_seen < ?').run(t, t - IDLE);
+    db.prepare('DELETE FROM admin_sessions WHERE expires_at < ? OR last_seen < ?').run(t, t - idleMs());
     db.prepare('DELETE FROM admin_sessions WHERE admin_id NOT IN (SELECT id FROM admins)').run();
     db.prepare('DELETE FROM local_auth WHERE admin_id NOT IN (SELECT id FROM admins)').run();
     for (const [k, v] of tickets) if (v.exp < t) tickets.delete(k);
     for (const [k, v] of hits) if (v.reset < t) hits.delete(k);
   };
+  let seenReset = (db.prepare("SELECT value FROM auth_control WHERE key = 'reset_limits'").get() || {}).value || '';
+  const watchControl = () => {
+    const v = (db.prepare("SELECT value FROM auth_control WHERE key = 'reset_limits'").get() || {}).value || '';
+    if (v !== seenReset) {
+      seenReset = v;
+      hits.clear();
+      const c = parseJson(v) || {};
+      console.log('[auth] console command: ' + (c.action || 'unlock') + ' ' + (c.target || '') + ' by ' + (c.by || 'unknown') + ' at ' + new Date(Number(c.at) || Date.now()).toISOString() + '. Rate limits cleared.');
+    }
+  };
+  setInterval(watchControl, 2000).unref();
   sweep();
   setInterval(sweep, 600000).unref();
   console.log('local sign-in is on (MFA ' + (REQUIRE_MFA ? 'required' : 'optional') + ', QR codes ' + (qr ? 'on' : 'off: npm install qrcode to enable') + ')');
 };
 
-module.exports._test = { b32, hotp, totpCheck, hashPw, verifyPw, passwordProblem };
+module.exports._test = { b32, hotp, totpCheck, hashPw, verifyPw, passwordProblem, loadConfig };
 
-// Recovery from the server shell: node localauth.js reset <username>
+// Server console commands (they work while the server is running, because the lock state lives in the database):
+//   node localauth.js list | unlock <username|--all> | reset <username> | check-config
 if (require.main === module) {
-  const { DatabaseSync } = require('node:sqlite');
-  const [cmd, user] = process.argv.slice(2);
-  if (cmd !== 'reset' || !user) {
-    console.error('usage: node localauth.js reset <username>');
+  const [cmd, arg] = process.argv.slice(2);
+  const usage = () => {
+    console.error('usage: node localauth.js list\n       node localauth.js unlock <username>|--all\n       node localauth.js reset <username>\n       node localauth.js check-config');
     process.exit(1);
+  };
+  if (cmd === 'check-config') {
+    const file = path.resolve(process.env.SECURITY_CONFIG || path.join(__dirname, 'security.json'));
+    const r = loadConfig(file);
+    console.log('file: ' + file + (r.found ? '' : ' (not found, defaults apply)'));
+    for (const w of r.warnings) console.log('warning: ' + w);
+    const out = Object.assign({}, r.cfg);
+    delete out._bl;
+    console.log(r.ok ? JSON.stringify(out, null, 2) : 'This file would be rejected and the previous settings kept.');
+    process.exit(r.ok ? 0 : 1);
   }
+  if (!['list', 'unlock', 'reset'].includes(cmd)) usage();
+  const { DatabaseSync } = require('node:sqlite');
   const db = new DatabaseSync(process.env.DB_PATH || './dashboard.db');
+  db.exec('PRAGMA busy_timeout = 5000');
   const { issueSetup } = core(db, () => Date.now());
-  const row = db.prepare('SELECT admin_id FROM local_auth WHERE username = ?').get(user.toLowerCase());
-  if (!row) { console.error('no such username'); process.exit(1); }
-  const link = issueSetup(row.admin_id, user.toLowerCase(), true);
-  console.log('Open this path on your dashboard (valid until ' + new Date(link.expires_at).toISOString() + '):');
-  console.log('/admin/' + link.path);
+  let who = 'unknown';
+  try { who = require('os').userInfo().username + '@' + require('os').hostname(); } catch (e) { who = 'unknown'; }
+  const control = (action, target) => db.prepare("INSERT INTO auth_control (key, value) VALUES ('reset_limits', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+    .run(JSON.stringify({ at: Date.now(), action, target, by: who }));
+  const note = (action, detail) => {
+    try { db.prepare('INSERT INTO audit (at, user, device_id, action, detail, result) VALUES (?,?,?,?,?,?)').run(Date.now(), 'server-console', '', action, detail + ' (run by ' + who + ')', 'ok'); } catch (e) { /* no audit table yet */ }
+  };
+  if (cmd === 'list') {
+    for (const r of db.prepare('SELECT username, pw_hash, totp_enabled, failed, locked_until FROM local_auth ORDER BY username').all()) {
+      const lock = r.locked_until > Date.now() ? 'LOCKED until ' + new Date(r.locked_until).toLocaleString() : 'not locked';
+      console.log(r.username + ': ' + (r.pw_hash ? 'password set' : 'no password yet') + ', 2-step ' + (r.totp_enabled ? 'on' : 'off') + ', ' + r.failed + ' failures, ' + lock);
+    }
+  } else if (cmd === 'unlock') {
+    const all = arg === '--all';
+    if (!arg) usage();
+    const r = all ? db.prepare('UPDATE local_auth SET failed = 0, locked_until = 0').run()
+      : db.prepare('UPDATE local_auth SET failed = 0, locked_until = 0 WHERE username = ?').run(String(arg).toLowerCase());
+    if (!all && r.changes === 0) { console.error('no such username'); process.exit(1); }
+    control('unlock', all ? 'all accounts' : String(arg));
+    note('unlock', all ? 'all accounts' : String(arg));
+    console.log('Unlocked ' + (all ? r.changes + ' account(s)' : arg) + '. A running server picks this up within a couple of seconds. No restart needed.');
+  } else {
+    if (!arg) usage();
+    const row = db.prepare('SELECT admin_id FROM local_auth WHERE username = ?').get(String(arg).toLowerCase());
+    if (!row) { console.error('no such username'); process.exit(1); }
+    const link = issueSetup(row.admin_id, String(arg).toLowerCase(), true);
+    control('reset', String(arg));
+    note('reset', String(arg));
+    console.log('Password, authenticator and backup codes removed. Open this path on your dashboard (valid until ' + new Date(link.expires_at).toISOString() + '):');
+    console.log('/admin/' + link.path);
+  }
 }

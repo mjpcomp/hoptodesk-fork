@@ -55,6 +55,7 @@ function signIn(status) {
       const j = await post('login', { username: u.value, password: p.value });
       if (!j.success) return bad(j);
       p.value = '';
+      if (j.notice) msg(j.notice);
       if (j.stage === 'mfa') return mfa(j.ticket);
       if (j.stage === 'enroll') return enroll(j.ticket);
       return enter(j);
