@@ -460,7 +460,7 @@ function bsList(cols, opts) {
     t.append(el('tr', {}, ...cols.map((c) => {
       const th = el('th', { textContent: c.label + (c.key && c.key === state.key ? (state.dir === 'asc' ? ' ▲' : ' ▼') : '') });
       if (c.key) {
-        th.className = 'sortable';
+        th.className = 'bssort';
         th.onclick = () => { state.dir = state.key === c.key && state.dir === 'asc' ? 'desc' : 'asc'; state.key = c.key; draw(); };
       }
       return th;
@@ -578,6 +578,33 @@ function backstageCard(id, getDev) {
   };
   panes.apps = el('div', {}, el('div', { className: 'row2' }, el('button', { className: 'small alt', textContent: 'Refresh', onclick: () => loaders.apps() })), aLine, aList.node, aOut);
 
+  const SVC_KEYS = ['service', 'service_name', 'name', 'process_name'];
+  // The device's restart operation wants the service name under a key I could not read, so try the likely ones.
+  // A wrong key only returns "Invalid service name" and changes nothing; the one that works is remembered.
+  const svcAction = async (r, verb) => {
+    if (!confirm(verb + ' ' + r.display + ' on ' + devName() + '?')) return null;
+    let order = SVC_KEYS.slice();
+    try {
+      const k = localStorage.getItem('bs_svc_key');
+      if (k && order.includes(k)) order = [k].concat(order.filter((x) => x !== k));
+    } catch (e) { /* no storage */ }
+    let last = null;
+    for (const key of order) {
+      last = await run({ operation: 'restart_service', confirm: true, args: { [key]: r.name } });
+      if (!last) return null;
+      const text = String(last.error || last.output || '');
+      if (last.success && !last.exit_code && !/invalid service name/i.test(text)) {
+        try { localStorage.setItem('bs_svc_key', key); } catch (e) { /* no storage */ }
+        msg(verb + ' ' + r.display + ': done.');
+        return last;
+      }
+      if (!/invalid service name/i.test(text)) break;
+    }
+    const why = String((last && (last.error || last.output)) || '').trim().slice(0, 240) || 'no answer';
+    msg(verb + ' ' + r.display + ' failed: ' + why + ' (tried: ' + order.join(', ') + ')', true);
+    return last;
+  };
+
   // Services
   const sState = el('select');
   for (const [v, l] of [['', 'Any state'], ['Running', 'Running'], ['Stopped', 'Stopped']]) sState.append(el('option', { value: v, textContent: l }));
@@ -591,13 +618,13 @@ function backstageCard(id, getDev) {
       if (!canWrite) return '';
       if (r.state === 'Running') {
         return el('button', { className: 'small alt', textContent: 'Restart', onclick: async () => {
-          await act({ operation: 'restart_service', process_name: r.name }, 'Restart ' + r.display);
+          await svcAction(r, 'Restart');
           setTimeout(loaders.svcs, 2500);
         } });
       }
       if (r.start === 'Disabled') return el('span', { className: 'note', textContent: 'Disabled' });
       return el('button', { className: 'small alt', textContent: 'Start', title: 'Starts the service (uses the restart operation)', onclick: async () => {
-        await act({ operation: 'restart_service', process_name: r.name }, 'Start ' + r.display);
+        await svcAction(r, 'Start');
         setTimeout(loaders.svcs, 2500);
       } });
     } }
