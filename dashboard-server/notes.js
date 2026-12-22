@@ -1,7 +1,8 @@
 'use strict';
 
 // Per-device notes and tags. Loaded after policy.js and before admins.js, which enforces the devices.notes permission.
-module.exports = function install({ db, adminActions, now }) {
+module.exports = function install(ctx) {
+  const { db, adminActions, now } = ctx;
   db.exec('CREATE TABLE IF NOT EXISTS device_notes (device_id TEXT PRIMARY KEY, note TEXT NOT NULL, updated_by TEXT, updated_at INTEGER NOT NULL)');
   db.exec('CREATE TABLE IF NOT EXISTS device_tags (device_id TEXT PRIMARY KEY, tags TEXT NOT NULL)');
 
@@ -69,4 +70,7 @@ module.exports = function install({ db, adminActions, now }) {
     }
     return out;
   };
+
+  // The shared logo lives in branding.js. It is loaded from here so it is installed before admins.js wraps the actions.
+  require('./branding')(ctx);
 };

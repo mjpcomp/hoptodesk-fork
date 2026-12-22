@@ -235,12 +235,15 @@ const labelOf = (s) => {
   const t = String(s).replace(/[_-]+/g, ' ').trim();
   return t.charAt(0).toUpperCase() + t.slice(1);
 };
-function flat(o, prefix, out, depth) {
+function flat(o, prefix, out, depth, showNull) {
   for (const [k, v] of Object.entries(o || {})) {
     const key = prefix ? prefix + ' ' + k : k;
-    if (v == null || v === '') continue;
+    if (v == null || v === '') {
+      if (showNull && v == null) out.push([key, 'null']);
+      continue;
+    }
     if (Array.isArray(v)) out.push([key, v.every((x) => typeof x !== 'object') ? v.join(', ') : JSON.stringify(v)]);
-    else if (typeof v === 'object') { if (depth < 2) flat(v, key, out, depth + 1); else out.push([key, JSON.stringify(v)]); }
+    else if (typeof v === 'object') { if (depth < 2) flat(v, key, out, depth + 1, showNull); else out.push([key, JSON.stringify(v)]); }
     else out.push([key, String(v)]);
   }
   return out;
@@ -315,6 +318,7 @@ function gauge(label, v, sub, invert) {
 function usageRows(d) {
   const hb = d.heartbeat || {};
   const sys = d.system || {};
+  const showNull = !!UI.pref('showNull');
   const disks = Array.isArray(hb.disks) ? hb.disks : [];
   const sd = disks.find((x) => x.system) || disks[0];
   const out = [
@@ -323,8 +327,8 @@ function usageRows(d) {
     gauge('Disk', hb.disk_pct, sd ? fmtGb(sd.total_mb - sd.free_mb) + ' of ' + fmtGb(sd.total_mb) : ''),
     gauge('Battery', hb.battery_pct, hb.on_ac ? 'On AC power' : 'On battery', true)
   ].filter(Boolean);
-  const temps = hb.temps && typeof hb.temps === 'object' ? Object.entries(hb.temps) : [];
-  if (temps.length) out.push(kvTable(temps.map(([k, v]) => [labelOf(k) + ' temperature', v + ' °C'])));
+  const temps = (hb.temps && typeof hb.temps === 'object' ? Object.entries(hb.temps) : []).filter(([, v]) => showNull || v != null);
+  if (temps.length) out.push(kvTable(temps.map(([k, v]) => [labelOf(k) + ' temperature', v == null ? 'null' : v + ' °C'])));
   return out;
 }
 
@@ -335,11 +339,12 @@ function moreRows(d) {
   const sys = d.system || {};
   const hw = sys.hardware || {};
   const hb = d.heartbeat || {};
+  const showNull = !!UI.pref('showNull');
   const pick = (o, used) => Object.fromEntries(Object.entries(o).filter(([k]) => !used.has(k)));
   const rows = [
-    ...flat(pick(sys, SYS_USED), '', [], 0),
-    ...flat(pick(hw, HW_USED), 'hardware', [], 0),
-    ...flat(pick(hb, HB_USED), '', [], 0)
+    ...flat(pick(sys, SYS_USED), '', [], 0, showNull),
+    ...flat(pick(hw, HW_USED), 'hardware', [], 0, showNull),
+    ...flat(pick(hb, HB_USED), '', [], 0, showNull)
   ].map(([k, v]) => [labelOf(k), v]);
   return rows.length ? [el('details', {}, el('summary', { textContent: 'Other reported values' }), kvTable(rows))] : [];
 }
@@ -578,6 +583,7 @@ async function bulkPassword() {
   $('#q').oninput = render;
   $('#status').onchange = render;
   $('#gfilter').onchange = render;
+  window.addEventListener('uiprefs', render);
   $('#selall').onchange = () => {
     const on = $('#selall').checked;
     for (const d of visible()) { if (on) selected.add(d.device_id); else selected.delete(d.device_id); }

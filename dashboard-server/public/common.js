@@ -9,7 +9,7 @@
 
   // Appearance: saved per browser.
   const PREF_KEY = 'ui_theme_v1';
-  const DEFAULTS = { theme: 'light', accent: '#2563eb', density: 'comfortable', size: '14', brand: 'Device Dashboard', side: '', logoBg: 'none' };
+  const DEFAULTS = { theme: 'light', accent: '#2563eb', density: 'comfortable', size: '14', brand: 'Device Dashboard', side: '', logoBg: 'none', showNull: false };
   const THEMES = {
     light: { '--bg': '#f4f6fa', '--card': '#ffffff', '--ink': '#1b2437', '--muted': '#667085', '--line': '#e4e7ee', '--input': '#ffffff', '--alt': '#ffffff', '--hover': '#f8faff', '--soft': '#eef1f6', '--tab': '#e4e9f2', '--side': '#0f172a', '--side-ink': '#cbd5e1', '--side-hover': '#1e293b', '--side-line': '#1e293b', '--bubble': '#ffffff', '--bubble-support': '#eef4ff', '--ok': '#16a34a', '--warn': '#d97706', '--bad': '#dc2626', '--info': '#2563eb' },
     dark: { '--bg': '#0b1220', '--card': '#131c2e', '--ink': '#e5e9f2', '--muted': '#93a0b8', '--line': '#243049', '--input': '#0f1829', '--alt': '#17223a', '--hover': '#182440', '--soft': '#1c2942', '--tab': '#1c2942', '--side': '#070d19', '--side-ink': '#b6c2d6', '--side-hover': '#14203a', '--side-line': '#14203a', '--bubble': '#17223a', '--bubble-support': '#172a4d', '--ok': '#22c55e', '--warn': '#f59e0b', '--bad': '#f87171', '--info': '#60a5fa' },
@@ -47,6 +47,9 @@
   }
   applyPrefs(loadPrefs());
 
+  let ME = null;
+  let logoBox = null;
+
   function applyLogo() {
     const box = $('.logo');
     if (!box) return;
@@ -62,6 +65,7 @@
       localStorage.setItem(PREF_KEY, JSON.stringify(p));
       applyPrefs(p);
       applyLogo();
+      window.dispatchEvent(new Event('uiprefs'));
     };
     const close = () => { const m = $('#appearance'); if (m) m.remove(); };
     const theme = el('select');
@@ -102,6 +106,10 @@
     for (const [id, label] of [['13', 'Small'], ['14', 'Medium'], ['16', 'Large']]) size.append(el('option', { value: id, textContent: label }));
     size.value = String(p.size);
     size.onchange = () => save({ size: size.value });
+    const nulls = el('select');
+    for (const [id, label] of [['hide', 'Hide readings with no value'], ['show', 'Show them as null (for troubleshooting)']]) nulls.append(el('option', { value: id, textContent: label }));
+    nulls.value = p.showNull ? 'show' : 'hide';
+    nulls.onchange = () => save({ showNull: nulls.value === 'show' });
     const brand = el('input', { value: p.brand, maxLength: 40 });
     brand.oninput = () => {
       save({ brand: brand.value || DEFAULTS.brand });
@@ -109,10 +117,46 @@
       if (b) b.textContent = p.brand;
     };
     const row = (label, node) => el('div', { className: 'field' }, el('label', { textContent: label }), node);
+
+    const isGlobal = ME && ME.success ? (ME.permissions.includes('*') && ME.scope.all) : true;
+    let logoRow = null;
+    if (isGlobal) {
+      const file = el('input', { type: 'file', accept: 'image/png,image/svg+xml,image/jpeg,image/webp,image/gif' });
+      const upload = el('button', { className: 'small', textContent: 'Upload', onclick: () => {
+        const f = file.files && file.files[0];
+        if (!f) return msg('Choose an image file first.', true);
+        if (f.size > 512 * 1024) return msg('That file is over 512 KB. Use a smaller image.', true);
+        const rd = new FileReader();
+        rd.onload = async () => {
+          const url = String(rd.result);
+          try {
+            const r = await api('saveLogo', { data_url: url });
+            if (!r.success) return msg('Could not save the logo: ' + (r.error || r.code), true);
+            if (ME) ME.logo_version = r.logo_version;
+            try { localStorage.setItem('logo_cache', JSON.stringify({ v: r.logo_version, url })); } catch (e) { /* storage full */ }
+            if (logoBox) logoBox.useUpload(url);
+            msg('Logo saved. Every admin will see it.');
+          } catch (e) {
+            msg('Could not save the logo: ' + e.message, true);
+          }
+        };
+        rd.readAsDataURL(f);
+      } });
+      const remove = el('button', { className: 'alt small', textContent: 'Remove', onclick: async () => {
+        const r = await api('clearLogo');
+        if (!r.success) return msg('Could not remove the logo: ' + (r.error || r.code), true);
+        localStorage.removeItem('logo_cache');
+        if (ME) ME.logo_version = 0;
+        if (logoBox) logoBox.useFiles();
+        msg('Logo removed.');
+      } });
+      logoRow = row('Logo (shared with every admin)', el('div', {}, file, el('div', { className: 'row2' }, upload, remove), el('div', { className: 'note', textContent: 'PNG, SVG, JPEG, WebP or GIF, up to 512 KB. Only global admins can change it.' })));
+    }
+
     const box = el('div', { className: 'modal' },
       el('h2', { textContent: 'Appearance' }),
-      el('div', { className: 'note', textContent: 'Saved in this browser only.' }),
-      row('Theme', theme), row('Accent color', sw), row('Sidebar color', sideRow), row('Logo background', logoBg), row('Row spacing', density), row('Text size', size), row('Dashboard name', brand),
+      el('div', { className: 'note', textContent: 'Saved in this browser only, except the logo.' }),
+      row('Theme', theme), row('Accent color', sw), row('Sidebar color', sideRow), logoRow, row('Logo background', logoBg), row('Row spacing', density), row('Text size', size), row('Empty readings', nulls), row('Dashboard name', brand),
       el('div', { className: 'tools' },
         el('button', { textContent: 'Done', onclick: close }),
         el('button', { className: 'alt', textContent: 'Reset to default', onclick: () => { localStorage.removeItem(PREF_KEY); location.reload(); } })));
@@ -168,26 +212,53 @@
     { id: 'tickets', label: 'Tickets', href: 'tickets.html', perm: 'tickets.view' },
     { id: 'admins', label: 'Admins', href: 'admins.html', perm: 'admins.manage' }
   ];
-  let ME = null;
   const allowed = (perm) => !ME || !ME.success || ME.permissions.includes('*') || ME.permissions.includes(perm);
 
-  // Optional logo: drop logo.svg or logo.png into dashboard-server/public. It is hidden if neither exists.
+  // Logo: an uploaded logo (shared, stored on the server) wins. Otherwise logo.svg or logo.png in dashboard-server/public.
+  // The slot stays hidden when there is neither.
   function makeLogo() {
     const box = el('div', { className: 'logo' });
     const img = el('img', { alt: '' });
     const files = ['logo.svg', 'logo.png'];
     let n = 0;
+    img.onload = () => {
+      box.style.display = 'block';
+      let icon = $('link[rel=icon]');
+      if (!icon) {
+        icon = el('link', { rel: 'icon' });
+        document.head.append(icon);
+      }
+      icon.href = img.src;
+    };
     img.onerror = () => {
       n += 1;
       if (n < files.length) img.src = files[n]; else box.style.display = 'none';
     };
-    img.onload = () => {
-      box.style.display = 'block';
-      if (!$('link[rel=icon]')) document.head.append(el('link', { rel: 'icon', href: img.src }));
-    };
-    img.src = files[0];
+    box.useUpload = (url) => { n = files.length; img.src = url; };
+    box.useFiles = () => { n = 0; box.style.display = 'none'; img.src = files[0]; };
     box.append(img);
+    logoBox = box;
+    box.useFiles();
     return box;
+  }
+
+  async function loadLogo() {
+    if (!ME || !ME.success || !logoBox) return;
+    const v = Number(ME.logo_version) || 0;
+    if (!v) return;
+    let cached = null;
+    try { cached = JSON.parse(localStorage.getItem('logo_cache') || 'null'); } catch (e) { cached = null; }
+    if (cached && cached.v === v && cached.url) {
+      logoBox.useUpload(cached.url);
+      return;
+    }
+    try {
+      const r = await api('getLogo');
+      if (r && r.success && r.data_url) {
+        try { localStorage.setItem('logo_cache', JSON.stringify({ v, url: r.data_url })); } catch (e) { /* storage full */ }
+        logoBox.useUpload(r.data_url);
+      }
+    } catch (e) { /* the file-based logo stays */ }
   }
 
   async function boot(active, title) {
@@ -199,6 +270,7 @@
     document.body.prepend(el('div', { className: 'shell' }, side, el('div', { className: 'content' }, top, page)));
     applyLogo();
     try { ME = await api('whoami'); } catch (e) { ME = null; }
+    loadLogo();
     for (const n of NAV) {
       if (n.id === active || allowed(n.perm)) nav.append(el('a', { href: n.href, textContent: n.label, className: n.id === active ? 'on' : '' }));
     }
@@ -212,5 +284,5 @@
     return ME;
   }
 
-  window.UI = { $, el, api, msg, field, when, ago, boot, allowed };
+  window.UI = { $, el, api, msg, field, when, ago, boot, allowed, pref: (k) => loadPrefs()[k] };
 })();
