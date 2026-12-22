@@ -2,6 +2,21 @@
   "lockout": { "threshold": 5, "base_seconds": 30, "max_minutes": 15 },
   "limits": { "ip_attempts": 30, "window_minutes": 10 },
   "session": { "idle_minutes": 120, "max_hours": 12, "stepup_minutes": 10 },
+  "branding": {
+    "product_name": "Device Dashboard",
+    "tagline": "Remote support and device management, in one secure place.",
+    "points": ["Passkeys and security keys supported", "Sign-ins and actions are logged", "Built for your support team"],
+    "company_name": "",
+    "contact_email": "",
+    "privacy_email": "",
+    "security_email": "",
+    "legal_effective_date": "",
+    "retention": "12 months",
+    "network_provider": "",
+    "show_legal": true,
+    "logo_style": "auto",
+    "logo_height": 96
+  },
   "webauthn": {
     "rp_id": "",
     "rp_name": "Device Dashboard",

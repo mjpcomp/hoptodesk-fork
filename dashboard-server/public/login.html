@@ -5,9 +5,26 @@
 <meta name='viewport' content='width=device-width, initial-scale=1'>
 <title>Sign in</title>
 <link rel='stylesheet' href='app.css'>
+<link rel='stylesheet' href='login.css'>
 </head>
-<body>
-<div id='page' style='max-width:440px;margin:8vh auto;padding:0 16px'><div id='box'></div></div>
+<body class='login'>
+<div class='bg' aria-hidden='true'><i class='orb o1'></i><i class='orb o2'></i><i class='orb o3'></i><div class='gridlines'></div></div>
+<main class='stage'>
+  <section class='hero'>
+    <div class='mark' id='mark'></div>
+    <h1 id='title'></h1>
+    <p class='tag' id='tag'></p>
+    <ul class='points' id='points'></ul>
+  </section>
+  <section class='panel'>
+    <div id='box'></div>
+    <p class='fine'>Authorized use only. Sign-ins and actions are logged. This site sets one essential cookie to keep you signed in and uses no tracking or advertising cookies. <a id='cookieLink' href='legal/cookies.html'>Cookies</a></p>
+  </section>
+</main>
+<footer class='foot'>
+  <span id='legalLinks'><a href='legal/privacy.html'>Privacy</a> <a href='legal/terms.html'>Terms of use</a> <a href='legal/cookies.html'>Cookies</a></span>
+  <span id='yr'></span>
+</footer>
 <script src='common.js'></script>
 <script src='webauthn.js'></script>
 <script>
@@ -173,6 +190,46 @@ async function start() {
   const st = await post('status');
   signIn(st.success ? st : null);
 }
+const DEFAULT_BRAND = {
+  product_name: 'Device Dashboard',
+  tagline: 'Remote support and device management, in one secure place.',
+  points: ['Passkeys and security keys supported', 'Sign-ins and actions are logged', 'Built for your support team']
+};
+const SHIELD = "<svg viewBox='0 0 48 48' width='56' height='56' aria-hidden='true'><path d='M24 4 8 10v12c0 10 6.8 18.4 16 22 9.2-3.6 16-12 16-22V10L24 4z' fill='currentColor' opacity='.18'/><path d='M24 4 8 10v12c0 10 6.8 18.4 16 22 9.2-3.6 16-12 16-22V10L24 4z' fill='none' stroke='currentColor' stroke-width='2.5' stroke-linejoin='round'/><path d='m16.5 24.5 5 5 10-11' fill='none' stroke='currentColor' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/></svg>";
+function applyBrand(b) {
+  const title = b.product_name || DEFAULT_BRAND.product_name;
+  const points = b.points && b.points.length ? b.points : DEFAULT_BRAND.points;
+  $('#title').textContent = title;
+  $('#tag').textContent = b.tagline || DEFAULT_BRAND.tagline;
+  $('#points').replaceChildren(...points.map((t) => el('li', { textContent: t })));
+  $('#yr').textContent = '\u00a9 ' + new Date().getFullYear() + ' ' + (b.company_name || title);
+  document.title = 'Sign in - ' + title;
+  const legal = b.show_legal !== false;
+  $('#legalLinks').hidden = !legal;
+  $('#cookieLink').hidden = !legal;
+  const mark = $('#mark');
+  const shield = () => { mark.className = 'mark'; mark.removeAttribute('data-style'); mark.style.removeProperty('--logo-h'); mark.innerHTML = SHIELD; };
+  if (b.logo) {
+    const img = new Image();
+    img.alt = title;
+    img.onload = () => {
+      mark.className = 'mark logo';
+      mark.dataset.style = b.logo_style || 'auto';
+      mark.style.setProperty('--logo-h', (b.logo_height || 96) + 'px');
+      mark.replaceChildren(img);
+    };
+    img.onerror = shield;
+    img.src = b.logo;
+  } else shield();
+}
+async function decorate() {
+  applyBrand({});
+  try {
+    const j = await post('branding');
+    if (j.success && j.branding) applyBrand(j.branding);
+  } catch (e) { /* the defaults stay */ }
+}
+decorate();
 start();
 </script>
 </body>

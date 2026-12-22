@@ -83,6 +83,7 @@ const defaultConfig = () => ({
   lockout: { threshold: 5, base_seconds: 30, max_minutes: 15 },
   limits: { ip_attempts: 30, window_minutes: 10 },
   session: { idle_minutes: num(process.env.SESSION_IDLE_MINUTES, 120), max_hours: num(process.env.SESSION_MAX_HOURS, 12), stepup_minutes: 10 },
+  branding: { product_name: '', tagline: '', points: [], company_name: '', contact_email: '', privacy_email: '', security_email: '', legal_effective_date: '', retention: '', network_provider: '', show_legal: true, logo_style: 'auto', logo_height: 96 },
   webauthn: { rp_id: '', rp_name: 'Device Dashboard', origins: [], require_device_bound: false, allow_totp_fallback: true, allow_localhost: true },
   trusted_ips: [],
   _bl: null
@@ -113,6 +114,38 @@ function loadConfig(file) {
   pick('session', 'idle_minutes', 5, 10080);
   pick('session', 'max_hours', 1, 720);
   pick('session', 'stepup_minutes', 1, 60);
+  if (j.branding !== undefined) {
+    const w = j.branding;
+    if (!w || typeof w !== 'object' || Array.isArray(w)) warnings.push('branding must be an object');
+    else {
+      const LIM = { product_name: 60, tagline: 160, company_name: 100, contact_email: 120, privacy_email: 120, security_email: 120, legal_effective_date: 40, retention: 80, network_provider: 80 };
+      const clean = (v) => String(v).replace(/[\u0000-\u001f\u007f<>]/g, '').trim();
+      for (const k of Object.keys(LIM)) {
+        if (w[k] === undefined || w[k] === '') continue;
+        const v = typeof w[k] === 'string' ? clean(w[k]) : '';
+        if (!v || v.length > LIM[k]) { warnings.push('branding.' + k + ' must be text up to ' + LIM[k] + ' characters, ignored'); continue; }
+        if (/_email$/.test(k) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) { warnings.push('branding.' + k + ' must be an email address, ignored'); continue; }
+        cfg.branding[k] = v;
+      }
+      if (w.points !== undefined) {
+        if (!Array.isArray(w.points) || w.points.length > 5 || w.points.some((x) => typeof x !== 'string' || clean(x).length > 80)) warnings.push('branding.points must be up to 5 short lines of text, ignored');
+        else cfg.branding.points = w.points.map(clean).filter(Boolean);
+      }
+      if (w.logo_style !== undefined) {
+        if (['auto', 'transparent', 'plate'].includes(w.logo_style)) cfg.branding.logo_style = w.logo_style;
+        else warnings.push('branding.logo_style must be "auto", "transparent" or "plate", ignored');
+      }
+      if (w.logo_height !== undefined) {
+        const n = Number(w.logo_height);
+        if (Number.isInteger(n) && n >= 32 && n <= 220) cfg.branding.logo_height = n;
+        else warnings.push('branding.logo_height must be a whole number from 32 to 220, ignored');
+      }
+      if (w.show_legal !== undefined) {
+        if (typeof w.show_legal === 'boolean') cfg.branding.show_legal = w.show_legal;
+        else warnings.push('branding.show_legal must be true or false, ignored');
+      }
+    }
+  }
   if (j.webauthn !== undefined) {
     const w = j.webauthn;
     if (!w || typeof w !== 'object' || Array.isArray(w)) warnings.push('webauthn must be an object');
@@ -249,6 +282,8 @@ module.exports = function install(ctx) {
     'session.idle_minutes': c.session.idle_minutes,
     'session.max_hours': c.session.max_hours,
     'session.stepup_minutes': c.session.stepup_minutes,
+    'branding.company_name': c.branding.company_name || '(not set)',
+    'branding.show_legal': c.branding.show_legal,
     'webauthn.rp_id': c.webauthn.rp_id || '(not set: uses the address in the browser)',
     'webauthn.origins': c.webauthn.origins.length ? c.webauthn.origins.join(', ') : '(default: https://<rp_id>)',
     'webauthn.rp_name': c.webauthn.rp_name,
@@ -796,6 +831,8 @@ module.exports = function install(ctx) {
       }
     });
   } catch (e) { console.warn('passkeys are off: ' + e.message); }
+
+  try { require('./loginbrand')({ db, route, cfg: () => cfg, parseJson }); } catch (e) { console.warn('login branding is off: ' + e.message); }
 
   let seenReset = (db.prepare("SELECT value FROM auth_control WHERE key = 'reset_limits'").get() || {}).value || '';
   const watchControl = () => {
