@@ -9,6 +9,7 @@
 <body>
 <div id='page'><section id='acct'></section></div>
 <script src='common.js'></script>
+<script src='webauthn.js'></script>
 <script>
 const { $, el, msg, field, when } = UI;
 let CSRF = '';
@@ -19,6 +20,11 @@ async function post(path, body) {
   });
   let j = {};
   try { j = await r.json(); } catch (e) { j = { error: 'Unexpected response (' + r.status + ')' }; }
+  return j;
+}
+async function step(path, body) {
+  let j = await post(path, body);
+  if (j && j.code === 'stepup_required' && UI.stepup && (await UI.stepup())) j = await post(path, body);
   return j;
 }
 const inp = (type, auto) => el('input', { type, autocomplete: auto, size: 30 });
@@ -72,7 +78,40 @@ async function render() {
   const ses = el('div', { className: 'card' }, el('h2', { textContent: 'Sessions' }), table,
     el('button', { className: 'alt', textContent: 'Sign out everywhere else', onclick: async () => { await post('sessions/revoke', { all: true }); msg('Other sessions signed out.'); render(); } }));
 
-  box.append(el('div', { className: 'card' }, el('h2', { textContent: me.name }), el('div', { className: 'note', textContent: 'Username: ' + me.username + '. Two-step sign-in is on.' })), pw, bc, ses);
+  const pl = await post('passkey/list');
+  const pkName = el('input', { size: 24, placeholder: 'Name, for example Thetis key', maxLength: 40 });
+  const pkTable = el('table');
+  pkTable.append(el('tr', {}, ...['Name', 'Kind', 'Address', 'Added', 'Last used', ''].map((h) => el('th', { textContent: h }))));
+  for (const p of (pl.passkeys || [])) {
+    pkTable.append(el('tr', {}, el('td', { textContent: p.name || '' }),
+      el('td', { textContent: p.device_type === 'singleDevice' ? 'Device-bound' : 'Synced' }),
+      el('td', { textContent: p.rp_id }), el('td', { textContent: when(p.created_at) }), el('td', { textContent: p.last_used ? when(p.last_used) : 'never' }),
+      el('td', {}, el('button', { className: 'small danger', textContent: 'Remove', onclick: async () => {
+        if (!confirm('Remove ' + p.name + '?')) return;
+        const j = await step('passkey/remove', { id: p.id });
+        if (!j.success) return msg(j.error || 'Failed.', true);
+        render();
+      } }))));
+  }
+  const pkCard = el('div', { className: 'card' }, el('h2', { textContent: 'Passkeys and security keys' }),
+    el('div', { className: 'note', textContent: 'A passkey only works on the address where you added it' + (pl.here ? ' (this page: ' + pl.here + ')' : '') + '. Add at least two, for example a security key and a second one kept somewhere safe.' }),
+    (pl.passkeys || []).length ? pkTable : el('div', { className: 'note', textContent: 'No passkeys yet.' }),
+    field('Name for the new key', pkName),
+    el('button', { textContent: 'Add passkey or security key', onclick: async () => {
+      if (!window.HTDWebAuthn || !HTDWebAuthn.supported()) return msg('This browser or address cannot use passkeys. Use https or localhost.', true);
+      const o = await step('passkey/register/options');
+      if (!o.success) return msg(o.error || 'Failed.', true);
+      let resp;
+      try { resp = await HTDWebAuthn.create(o.options); } catch (e) {
+        return msg(e && e.name === 'NotAllowedError' ? 'The request was cancelled or timed out.' : 'Passkey error: ' + (e && e.message), true);
+      }
+      const j = await step('passkey/register/verify', { response: resp, name: pkName.value });
+      if (!j.success) return msg(j.error || 'Failed.', true);
+      msg('Added ' + j.name + '.');
+      render();
+    } }));
+
+  box.append(el('div', { className: 'card' }, el('h2', { textContent: me.name }), el('div', { className: 'note', textContent: 'Username: ' + me.username + '. Two-step sign-in is on.' })), pkCard, pw, bc, ses);
 }
 
 (async () => {

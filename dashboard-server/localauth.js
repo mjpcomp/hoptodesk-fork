@@ -83,6 +83,7 @@ const defaultConfig = () => ({
   lockout: { threshold: 5, base_seconds: 30, max_minutes: 15 },
   limits: { ip_attempts: 30, window_minutes: 10 },
   session: { idle_minutes: num(process.env.SESSION_IDLE_MINUTES, 120), max_hours: num(process.env.SESSION_MAX_HOURS, 12), stepup_minutes: 10 },
+  webauthn: { rp_id: '', rp_name: 'Device Dashboard', origins: [], require_device_bound: false, allow_totp_fallback: true, allow_localhost: true },
   trusted_ips: [],
   _bl: null
 });
@@ -112,6 +113,37 @@ function loadConfig(file) {
   pick('session', 'idle_minutes', 5, 10080);
   pick('session', 'max_hours', 1, 720);
   pick('session', 'stepup_minutes', 1, 60);
+  if (j.webauthn !== undefined) {
+    const w = j.webauthn;
+    if (!w || typeof w !== 'object' || Array.isArray(w)) warnings.push('webauthn must be an object');
+    else {
+      if (w.rp_id !== undefined && w.rp_id !== '') {
+        if (typeof w.rp_id === 'string' && /^(localhost|([a-z0-9-]+\.)+[a-z]{2,})$/i.test(w.rp_id.trim())) cfg.webauthn.rp_id = w.rp_id.trim().toLowerCase();
+        else warnings.push('webauthn.rp_id must be a hostname such as dashboard.example.com, ignored');
+      }
+      if (w.rp_name !== undefined) {
+        if (typeof w.rp_name === 'string' && w.rp_name.trim() && w.rp_name.length <= 60) cfg.webauthn.rp_name = w.rp_name.trim();
+        else warnings.push('webauthn.rp_name must be up to 60 characters, ignored');
+      }
+      if (w.origins !== undefined) {
+        if (!Array.isArray(w.origins)) warnings.push('webauthn.origins must be a list');
+        else {
+          for (const o of w.origins) {
+            try {
+              const u = new URL(String(o));
+              if (u.protocol !== 'https:' && u.hostname !== 'localhost') throw new Error('not https');
+              cfg.webauthn.origins.push(u.origin);
+            } catch (e) { warnings.push('webauthn.origins: "' + o + '" must be an https address, ignored'); }
+          }
+        }
+      }
+      for (const k of ['require_device_bound', 'allow_totp_fallback', 'allow_localhost']) {
+        if (w[k] === undefined) continue;
+        if (typeof w[k] === 'boolean') cfg.webauthn[k] = w[k];
+        else warnings.push('webauthn.' + k + ' must be true or false, ignored');
+      }
+    }
+  }
   if (j.trusted_ips !== undefined) {
     if (!Array.isArray(j.trusted_ips)) warnings.push('trusted_ips must be a list');
     else {
@@ -144,6 +176,10 @@ function core(db, now) {
       setup_hash TEXT, setup_expires INTEGER, created_at INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS auth_control (key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE IF NOT EXISTS passkeys (
+      id TEXT PRIMARY KEY, admin_id INTEGER NOT NULL, rp_id TEXT NOT NULL, public_key BLOB NOT NULL, counter INTEGER NOT NULL DEFAULT 0,
+      transports TEXT, device_type TEXT, backed_up INTEGER NOT NULL DEFAULT 0, name TEXT, created_at INTEGER NOT NULL, last_used INTEGER
+    );
     CREATE TABLE IF NOT EXISTS admin_sessions (
       id_hash TEXT PRIMARY KEY, admin_id INTEGER NOT NULL, csrf TEXT NOT NULL, created_at INTEGER NOT NULL,
       last_seen INTEGER NOT NULL, expires_at INTEGER NOT NULL, ip TEXT, ua TEXT
@@ -162,6 +198,7 @@ function core(db, now) {
       db.prepare(`UPDATE local_auth SET pw_hash = NULL, totp_secret = NULL, totp_enabled = 0, totp_step = 0, backup_codes = '[]',
         failed = 0, locked_until = 0, setup_hash = ?, setup_expires = ? WHERE admin_id = ?`).run(sha(token), exp, adminId);
       db.prepare('DELETE FROM admin_sessions WHERE admin_id = ?').run(adminId);
+      db.prepare('DELETE FROM passkeys WHERE admin_id = ?').run(adminId);
     } else if (row.pw_hash) {
       return null;
     } else {
@@ -197,6 +234,7 @@ module.exports = function install(ctx) {
   const mac = (s) => crypto.createHmac('sha256', macKey).update(s).digest('hex');
 
   const { issueSetup } = core(db, now);
+  let passkeysApi = null;
   const REQUIRE_MFA = env.AUTH_REQUIRE_MFA !== 'false';
   const CONFIG_FILE = path.resolve(env.SECURITY_CONFIG || path.join(__dirname, 'security.json'));
   let cfg = defaultConfig();
@@ -211,6 +249,12 @@ module.exports = function install(ctx) {
     'session.idle_minutes': c.session.idle_minutes,
     'session.max_hours': c.session.max_hours,
     'session.stepup_minutes': c.session.stepup_minutes,
+    'webauthn.rp_id': c.webauthn.rp_id || '(not set: uses the address in the browser)',
+    'webauthn.origins': c.webauthn.origins.length ? c.webauthn.origins.join(', ') : '(default: https://<rp_id>)',
+    'webauthn.rp_name': c.webauthn.rp_name,
+    'webauthn.require_device_bound': c.webauthn.require_device_bound,
+    'webauthn.allow_totp_fallback': c.webauthn.allow_totp_fallback,
+    'webauthn.allow_localhost': c.webauthn.allow_localhost,
     trusted_ips: c.trusted_ips.length ? c.trusted_ips.join(', ') : '(none)'
   });
   const applyConfig = () => {
@@ -298,6 +342,9 @@ module.exports = function install(ctx) {
   };
 
   const ipOk = (req, key) => isTrusted(req.ip) || limit(key + req.ip, cfg.limits.ip_attempts, cfg.limits.window_minutes * 60000);
+
+  const pkCount = (row, req) => (passkeysApi ? passkeysApi.count(row.admin_id, req) : 0);
+  const totpAllowed = (row, req) => cfg.webauthn.allow_totp_fallback || pkCount(row, req) === 0;
 
   const tickets = new Map();
   const newTicket = (adminId, stage) => {
@@ -490,7 +537,7 @@ module.exports = function install(ctx) {
       ? 'This account was locked after failed attempts, but you are on an allowed address, so the lock was bypassed.' : undefined;
     if (row.totp_enabled) {
       const t = newTicket(row.admin_id, 'mfa');
-      return t ? { body: { stage: 'mfa', ticket: t, notice } } : fail(503, 'Busy. Try again shortly.');
+      return t ? { body: { stage: 'mfa', ticket: t, notice, passkeys: pkCount(row, req), totp_fallback: totpAllowed(row, req) } } : fail(503, 'Busy. Try again shortly.');
     }
     if (REQUIRE_MFA) {
       const t = newTicket(row.admin_id, 'enroll');
@@ -506,6 +553,7 @@ module.exports = function install(ctx) {
     const row = authRow(t.v.adminId);
     const trusted = isTrusted(req.ip);
     if (!row || !row.active || (row.locked_until > now() && !trusted)) return generic();
+    if (!totpAllowed(row, req)) return fail(403, 'This account must sign in with a passkey or security key.');
     if (++t.v.tries > 5) { tickets.delete(t.k); return fail(401, 'Too many wrong codes. Start again.'); }
     const r = checkSecond(row, b.code);
     if (!r.ok) {
@@ -584,6 +632,7 @@ module.exports = function install(ctx) {
     if (!ipOk(req, 'mfaip:')) return fail(429, 'Too many attempts. Try again later.');
     const trusted = isTrusted(req.ip);
     if (row.locked_until > now() && !trusted) return generic();
+    if (!totpAllowed(row, req)) return fail(403, 'This account must confirm with a passkey or security key.');
     const r = checkSecond(row, b.code);
     if (!r.ok) {
       if (trusted) audit(row.display_name, 'login_failed', 'bad step-up code from allowed address ' + req.ip + ' (not counted)', 'denied');
@@ -692,6 +741,7 @@ module.exports = function install(ctx) {
     db.prepare('DELETE FROM admin_sessions WHERE expires_at < ? OR last_seen < ?').run(t, t - idleMs());
     db.prepare('DELETE FROM admin_sessions WHERE admin_id NOT IN (SELECT id FROM admins)').run();
     db.prepare('DELETE FROM local_auth WHERE admin_id NOT IN (SELECT id FROM admins)').run();
+    db.prepare('DELETE FROM passkeys WHERE admin_id NOT IN (SELECT id FROM admins)').run();
     for (const [k, v] of tickets) if (v.exp < t) tickets.delete(k);
     for (const [k, v] of hits) if (v.reset < t) hits.delete(k);
   };
@@ -735,6 +785,18 @@ module.exports = function install(ctx) {
     };
   }
 
+  try {
+    passkeysApi = require('./passkeys')({
+      db, now, route, cfg: () => cfg, authRow, getTicket, dropTicket: (k) => tickets.delete(k), finishLogin, recordFailure, isTrusted, ipOk,
+      fail, generic, audit, stepupOk, parseJson,
+      setStepup: (sid) => {
+        const until = now() + cfg.session.stepup_minutes * 60000;
+        db.prepare('UPDATE admin_sessions SET stepup_until = ? WHERE id_hash = ?').run(until, sid);
+        return until;
+      }
+    });
+  } catch (e) { console.warn('passkeys are off: ' + e.message); }
+
   let seenReset = (db.prepare("SELECT value FROM auth_control WHERE key = 'reset_limits'").get() || {}).value || '';
   const watchControl = () => {
     const v = (db.prepare("SELECT value FROM auth_control WHERE key = 'reset_limits'").get() || {}).value || '';
@@ -758,7 +820,7 @@ module.exports._test = { b32, hotp, totpCheck, hashPw, verifyPw, passwordProblem
 if (require.main === module) {
   const [cmd, arg] = process.argv.slice(2);
   const usage = () => {
-    console.error('usage: node localauth.js list\n       node localauth.js unlock <username>|--all\n       node localauth.js reset <username>\n       node localauth.js check-config');
+    console.error('usage: node localauth.js list\n       node localauth.js unlock <username>|--all\n       node localauth.js reset <username>\n       node localauth.js passkeys-clear <username> [host]\n       node localauth.js check-config');
     process.exit(1);
   };
   if (cmd === 'check-config') {
@@ -771,7 +833,7 @@ if (require.main === module) {
     console.log(r.ok ? JSON.stringify(out, null, 2) : 'This file would be rejected and the previous settings kept.');
     process.exit(r.ok ? 0 : 1);
   }
-  if (!['list', 'unlock', 'reset'].includes(cmd)) usage();
+  if (!['list', 'unlock', 'reset', 'passkeys-clear'].includes(cmd)) usage();
   const { DatabaseSync } = require('node:sqlite');
   const db = new DatabaseSync(process.env.DB_PATH || './dashboard.db');
   db.exec('PRAGMA busy_timeout = 5000');
@@ -784,10 +846,19 @@ if (require.main === module) {
     try { db.prepare('INSERT INTO audit (at, user, device_id, action, detail, result) VALUES (?,?,?,?,?,?)').run(Date.now(), 'server-console', '', action, detail + ' (run by ' + who + ')', 'ok'); } catch (e) { /* no audit table yet */ }
   };
   if (cmd === 'list') {
-    for (const r of db.prepare('SELECT username, pw_hash, totp_enabled, failed, locked_until FROM local_auth ORDER BY username').all()) {
+    for (const r of db.prepare('SELECT username, pw_hash, totp_enabled, failed, locked_until, (SELECT COUNT(*) FROM passkeys p WHERE p.admin_id = local_auth.admin_id) AS pk FROM local_auth ORDER BY username').all()) {
       const lock = r.locked_until > Date.now() ? 'LOCKED until ' + new Date(r.locked_until).toLocaleString() : 'not locked';
-      console.log(r.username + ': ' + (r.pw_hash ? 'password set' : 'no password yet') + ', 2-step ' + (r.totp_enabled ? 'on' : 'off') + ', ' + r.failed + ' failures, ' + lock);
+      console.log(r.username + ': ' + (r.pw_hash ? 'password set' : 'no password yet') + ', 2-step ' + (r.totp_enabled ? 'on' : 'off') + ', ' + r.pk + ' passkey(s), ' + r.failed + ' failures, ' + lock);
     }
+  } else if (cmd === 'passkeys-clear') {
+    if (!arg) usage();
+    const host = process.argv[4] ? String(process.argv[4]).toLowerCase() : null;
+    const row = db.prepare('SELECT admin_id FROM local_auth WHERE username = ?').get(String(arg).toLowerCase());
+    if (!row) { console.error('no such username'); process.exit(1); }
+    const r = host ? db.prepare('DELETE FROM passkeys WHERE admin_id = ? AND rp_id = ?').run(row.admin_id, host)
+      : db.prepare('DELETE FROM passkeys WHERE admin_id = ?').run(row.admin_id);
+    note('passkeys-clear', String(arg) + (host ? ' for ' + host : ' (all)'));
+    console.log('Removed ' + r.changes + ' passkey(s) for ' + arg + (host ? ' on ' + host : '') + '. They can sign in with an authenticator code and add new ones.');
   } else if (cmd === 'unlock') {
     const all = arg === '--all';
     if (!arg) usage();

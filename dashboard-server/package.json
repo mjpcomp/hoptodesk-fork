@@ -8,6 +8,7 @@
     "start": "node server.js"
   },
   "dependencies": {
+    "@simplewebauthn/server": "^14.2.1",
     "express": "^4.19.2",
     "qrcode": "^1.5.4",
     "socket.io": "^4.7.5"

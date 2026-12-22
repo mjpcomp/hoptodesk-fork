@@ -9,6 +9,7 @@
 <body>
 <div id='page' style='max-width:440px;margin:8vh auto;padding:0 16px'><div id='box'></div></div>
 <script src='common.js'></script>
+<script src='webauthn.js'></script>
 <script>
 const { $, el, msg, field } = UI;
 const box = $('#box');
@@ -56,7 +57,7 @@ function signIn(status) {
       if (!j.success) return bad(j);
       p.value = '';
       if (j.notice) msg(j.notice);
-      if (j.stage === 'mfa') return mfa(j.ticket);
+      if (j.stage === 'mfa') return mfa(j.ticket, j.passkeys || 0, j.totp_fallback !== false);
       if (j.stage === 'enroll') return enroll(j.ticket);
       return enter(j);
     }, field('Username', u), field('Password', p), submit('Continue'))
@@ -75,21 +76,45 @@ function signIn(status) {
   card('Sign in', ...kids);
 }
 
-function mfa(ticket) {
-  const c = input('text', 'one-time-code', { inputMode: 'numeric', autofocus: true, spellcheck: false });
-  card('Verification code',
-    el('div', { className: 'note', textContent: 'Enter the 6-digit code from your authenticator app, or one of your backup codes.' }),
-    form(async () => {
-      const j = await post('mfa', { ticket, code: c.value });
-      if (!j.success) { bad(j); if (/start again|expired|too many/i.test(j.error || '')) signIn(); return; }
-      if (j.backup_used) {
-        card('Backup code used', el('div', { className: 'note', textContent: 'You have ' + j.backup_left + ' backup codes left. Generate new ones from the Account page when you are running low.' }),
-          el('button', { textContent: 'Continue', onclick: () => enter(j) }));
-        return;
-      }
-      enter(j);
-    }, field('Code', c), submit('Verify')),
-    el('button', { className: 'alt small', textContent: 'Back', onclick: () => start() }));
+function mfa(ticket, passkeys, fallback) {
+  const kids = [];
+  const canKey = passkeys > 0 && window.HTDWebAuthn && HTDWebAuthn.supported();
+  if (canKey) {
+    kids.push(
+      el('div', { className: 'note', textContent: 'Use your passkey or security key. You will be asked for its PIN, fingerprint or face.' }),
+      el('button', { textContent: 'Use passkey or security key', onclick: async () => {
+        try {
+          const o = await post('passkey/auth/options', { ticket });
+          if (!o.success) { bad(o); if (/start again|expired/i.test(o.error || '')) signIn(); return; }
+          const resp = await HTDWebAuthn.get(o.options);
+          const j = await post('passkey/auth/verify', { ticket, response: resp });
+          if (!j.success) { bad(j); if (/start again|expired|too many/i.test(j.error || '')) signIn(); return; }
+          enter(j);
+        } catch (e) {
+          msg(e && e.name === 'NotAllowedError' ? 'The passkey request was cancelled or timed out.' : 'Passkey error: ' + (e && e.message), true);
+        }
+      } }));
+  }
+  if (fallback || !passkeys) {
+    const c = input('text', 'one-time-code', { inputMode: 'numeric', spellcheck: false });
+    if (!canKey) c.autofocus = true;
+    kids.push(
+      el('div', { className: 'note', textContent: canKey ? 'Or enter the 6-digit code from your authenticator app, or a backup code.' : 'Enter the 6-digit code from your authenticator app, or one of your backup codes.' }),
+      form(async () => {
+        const j = await post('mfa', { ticket, code: c.value });
+        if (!j.success) { bad(j); if (/start again|expired|too many/i.test(j.error || '')) signIn(); return; }
+        if (j.backup_used) {
+          card('Backup code used', el('div', { className: 'note', textContent: 'You have ' + j.backup_left + ' backup codes left. Generate new ones from the Account page when you are running low.' }),
+            el('button', { textContent: 'Continue', onclick: () => enter(j) }));
+          return;
+        }
+        enter(j);
+      }, field('Code', c), submit('Verify')));
+  } else if (!canKey) {
+    kids.push(el('div', { className: 'note', textContent: 'This account needs a passkey or security key, and this browser or address cannot use one. Open the dashboard at the address where you added it.' }));
+  }
+  kids.push(el('button', { className: 'alt small', textContent: 'Back', onclick: () => start() }));
+  card('Verification', ...kids);
 }
 
 async function enroll(ticket) {

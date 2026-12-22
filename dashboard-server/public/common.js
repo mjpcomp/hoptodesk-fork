@@ -195,6 +195,28 @@
         el('div', { className: 'note', textContent: 'This action needs a fresh code from your authenticator app, or a backup code. If you just signed in, wait for the next code to appear. After you confirm, you will not be asked again for a few minutes.' }),
         el('div', { className: 'field' }, code),
         el('div', { className: 'tools' }, el('button', { textContent: 'Confirm', onclick: go }), el('button', { className: 'alt', textContent: 'Cancel', onclick: () => close(false) })));
+      (async () => {
+        try {
+          const post = (path, body) => fetch('/admin/auth/' + path, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: JSON.stringify(body || {}) }).then((r) => r.json());
+          const st = await post('passkey/status');
+          if (!st.success || !st.count) return;
+          if (!window.HTDWebAuthn) {
+            await new Promise((ok, no) => { const sc = document.createElement('script'); sc.src = 'webauthn.js'; sc.onload = ok; sc.onerror = no; document.head.append(sc); });
+          }
+          if (!window.HTDWebAuthn.supported()) return;
+          const btn = el('button', { className: 'alt', textContent: 'Use passkey or security key', onclick: async () => {
+            try {
+              const o = await post('passkey/stepup/options');
+              if (!o.success) return msg(o.error || 'Passkey is not available.', true);
+              const resp = await window.HTDWebAuthn.get(o.options);
+              const j = await post('passkey/stepup/verify', { response: resp });
+              if (j.success) close(true); else msg(j.error || 'The passkey check failed.', true);
+            } catch (e) { msg('The passkey request was cancelled or failed.', true); }
+          } });
+          const tools = box.querySelector('.tools');
+          if (tools) tools.prepend(btn);
+        } catch (e) { /* the code box still works */ }
+      })();
       document.body.append(el('div', { className: 'modal-bg', id: 'stepup' }, box));
       code.focus();
     });
@@ -332,5 +354,5 @@
     return ME;
   }
 
-  window.UI = { $, el, api, msg, field, when, ago, boot, allowed, pref: (k) => loadPrefs()[k] };
+  window.UI = { $, el, api, msg, field, when, ago, boot, allowed, stepup: askStepup, pref: (k) => loadPrefs()[k] };
 })();
