@@ -220,7 +220,7 @@ app.all('/api', (req, res) => dispatch(deviceActions, req, res));
 app.all('/admin/api', async (req, res) => {
   const a = await auth.authenticate(req);
   if (!a.ok) return res.status(401).json({ success: false, error: 'unauthorized' });
-  return dispatch(adminActions, req, res, { _user: a.user });
+  return dispatch(adminActions, req, res, { _user: a.user, _session: a.session });
 });
 
 app.use('/admin', express.static(path.join(__dirname, 'public')));

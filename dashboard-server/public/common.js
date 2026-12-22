@@ -174,7 +174,36 @@
     location.href = 'login.html?next=' + encodeURIComponent(location.pathname.split('/').pop() || './');
   };
 
-  async function api(action, params) {
+  let stepupPromise = null;
+  function askStepup() {
+    if (stepupPromise) return stepupPromise;
+    const p = new Promise((resolve) => {
+      const code = el('input', { type: 'text', autocomplete: 'one-time-code', inputMode: 'numeric', size: 14 });
+      const close = (ok) => { const m = $('#stepup'); if (m) m.remove(); resolve(ok); };
+      const go = async () => {
+        let j = {};
+        try {
+          const r = await fetch('/admin/auth/stepup', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: JSON.stringify({ code: code.value }) });
+          j = await r.json();
+        } catch (e) { j = { error: e.message }; }
+        if (j.success) return close(true);
+        msg(j.error || 'That code is not valid.', true);
+      };
+      code.onkeydown = (e) => { if (e.key === 'Enter') go(); };
+      const box = el('div', { className: 'modal' },
+        el('h2', { textContent: 'Confirm it is you' }),
+        el('div', { className: 'note', textContent: 'This action needs a fresh code from your authenticator app, or a backup code. If you just signed in, wait for the next code to appear. After you confirm, you will not be asked again for a few minutes.' }),
+        el('div', { className: 'field' }, code),
+        el('div', { className: 'tools' }, el('button', { textContent: 'Confirm', onclick: go }), el('button', { className: 'alt', textContent: 'Cancel', onclick: () => close(false) })));
+      document.body.append(el('div', { className: 'modal-bg', id: 'stepup' }, box));
+      code.focus();
+    });
+    stepupPromise = p;
+    p.then(() => { stepupPromise = null; });
+    return p;
+  }
+
+  async function api(action, params, retried) {
     if (!csrf && !token) {
       try {
         const m = await fetch('/admin/auth/me', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: '{}' });
@@ -192,7 +221,9 @@
       toLogin();
       throw new Error('unauthorized');
     }
-    return r.json();
+    const out = await r.json();
+    if (out && out.code === 'stepup_required' && !retried && csrf && (await askStepup())) return api(action, params, true);
+    return out;
   }
 
   function msg(text, bad) {

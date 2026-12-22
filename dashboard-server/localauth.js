@@ -82,7 +82,7 @@ function passwordProblem(pw, username) {
 const defaultConfig = () => ({
   lockout: { threshold: 5, base_seconds: 30, max_minutes: 15 },
   limits: { ip_attempts: 30, window_minutes: 10 },
-  session: { idle_minutes: num(process.env.SESSION_IDLE_MINUTES, 120), max_hours: num(process.env.SESSION_MAX_HOURS, 12) },
+  session: { idle_minutes: num(process.env.SESSION_IDLE_MINUTES, 120), max_hours: num(process.env.SESSION_MAX_HOURS, 12), stepup_minutes: 10 },
   trusted_ips: [],
   _bl: null
 });
@@ -111,6 +111,7 @@ function loadConfig(file) {
   pick('limits', 'window_minutes', 1, 1440);
   pick('session', 'idle_minutes', 5, 10080);
   pick('session', 'max_hours', 1, 720);
+  pick('session', 'stepup_minutes', 1, 60);
   if (j.trusted_ips !== undefined) {
     if (!Array.isArray(j.trusted_ips)) warnings.push('trusted_ips must be a list');
     else {
@@ -148,6 +149,7 @@ function core(db, now) {
       last_seen INTEGER NOT NULL, expires_at INTEGER NOT NULL, ip TEXT, ua TEXT
     );
   `);
+  try { db.exec('ALTER TABLE admin_sessions ADD COLUMN stepup_until INTEGER NOT NULL DEFAULT 0'); } catch (e) { /* column exists */ }
   const SETUP_TTL = num(process.env.SETUP_LINK_HOURS, 24) * 3600000;
   function issueSetup(adminId, username, reset) {
     const token = rnd(32);
@@ -289,8 +291,8 @@ module.exports = function install(ctx) {
     const token = rnd(32);
     const csrf = rnd(24);
     const t = now();
-    db.prepare('INSERT INTO admin_sessions (id_hash, admin_id, csrf, created_at, last_seen, expires_at, ip, ua) VALUES (?,?,?,?,?,?,?,?)')
-      .run(sha(token), adminId, csrf, t, t, t + maxMs(), String(req.ip || ''), String(req.get('user-agent') || '').slice(0, 200));
+    db.prepare('INSERT INTO admin_sessions (id_hash, admin_id, csrf, created_at, last_seen, expires_at, ip, ua, stepup_until) VALUES (?,?,?,?,?,?,?,?,?)')
+      .run(sha(token), adminId, csrf, t, t, t + maxMs(), String(req.ip || ''), String(req.get('user-agent') || '').slice(0, 200), t + cfg.session.stepup_minutes * 60000);
     const old = db.prepare('SELECT id_hash FROM admin_sessions WHERE admin_id = ? ORDER BY created_at DESC LIMIT -1 OFFSET 10').all(adminId);
     for (const o of old) db.prepare('DELETE FROM admin_sessions WHERE id_hash = ?').run(o.id_hash);
     setCookie(req, res, token);
@@ -321,7 +323,7 @@ module.exports = function install(ctx) {
   const inner = auth.authenticate;
   auth.authenticate = async (req) => {
     const s = lookupSession(req);
-    if (s && safeEq(req.get('x-csrf-token') || '', s.csrf)) return { ok: true, user: s.display_name };
+    if (s && safeEq(req.get('x-csrf-token') || '', s.csrf)) return { ok: true, user: s.display_name, session: s.id_hash };
     if ((req.get('authorization') || '').startsWith('Bearer ') && lockdown()) return { ok: false };
     return inner(req);
   };
@@ -527,6 +529,24 @@ module.exports = function install(ctx) {
     return { body: { name: s.display_name, username: row.username, csrf: s.csrf, backup_left: left, sessions } };
   }, 'read');
 
+  route('stepup', async (req, b, s) => {
+    const row = authRow(s.admin_id);
+    if (!row.totp_enabled) return { body: { until: 0, skipped: true } };
+    if (!ipOk(req, 'mfaip:')) return fail(429, 'Too many attempts. Try again later.');
+    const trusted = isTrusted(req.ip);
+    if (row.locked_until > now() && !trusted) return generic();
+    const r = checkSecond(row, b.code);
+    if (!r.ok) {
+      if (trusted) audit(row.display_name, 'login_failed', 'bad step-up code from allowed address ' + req.ip + ' (not counted)', 'denied');
+      else recordFailure(row, 'bad step-up code', req.ip);
+      return fail(401, 'That code is not valid. If you just signed in, wait for the next code.');
+    }
+    const until = now() + cfg.session.stepup_minutes * 60000;
+    db.prepare('UPDATE admin_sessions SET stepup_until = ? WHERE id_hash = ?').run(until, s.id_hash);
+    audit(row.display_name, 'stepup', 'verified for ' + cfg.session.stepup_minutes + ' min from ' + req.ip, 'ok');
+    return { body: { until } };
+  }, true);
+
   route('password', async (req, b, s) => {
     if (!limit('pw:' + s.admin_id, 10, 600000)) return fail(429, 'Too many attempts. Try again later.');
     const row = authRow(s.admin_id);
@@ -626,6 +646,42 @@ module.exports = function install(ctx) {
     for (const [k, v] of tickets) if (v.exp < t) tickets.delete(k);
     for (const [k, v] of hits) if (v.reset < t) hits.delete(k);
   };
+  // Step-up: sensitive actions need a recent authenticator check on this session.
+  try {
+    if (!fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8').includes('_session: a.session')) {
+      console.error('local sign-in: server.js is missing the step-up edit. Run: node patch-stepup.js');
+      process.exit(1);
+    }
+  } catch (e) { /* server.js is read only for this check */ }
+  const READ_OPS = new Set([
+    'get_system_info', 'disk_usage', 'list_processes', 'network_info', 'get_service_logs', 'ping_test',
+    'installed_software', 'get_security_posture', 'list_services', 'get_event_logs', 'get_connection_history'
+  ]);
+  const STEP_RULES = {
+    revealPassword: true, setPassword: true, setPasswordMany: true, savePassword: true, clearPassword: true,
+    runCommand: true, mcp: true, backstage: (i) => !READ_OPS.has(String(i.operation)),
+    createInvite: true, deleteDevice: true, setGlobalPolicy: true, setNetwork: true, saveTicketSettings: true, testWebhook: true,
+    saveAdmin: true, deleteAdmin: true, createAdminToken: true, revokeAdminToken: true, saveRole: true, deleteRole: true,
+    saveAdminSettings: true, createSetupLink: true, resetLocalAuth: true, revokeAdminSessions: true
+  };
+  const stepupOk = (sid) => {
+    const r = db.prepare(`SELECT s.stepup_until, l.totp_enabled FROM admin_sessions s
+      LEFT JOIN local_auth l ON l.admin_id = s.admin_id WHERE s.id_hash = ?`).get(sid);
+    return !!r && (!r.totp_enabled || r.stepup_until > now());
+  };
+  for (const name of Object.keys(adminActions)) {
+    const need = STEP_RULES[name];
+    if (!need) continue;
+    const orig = adminActions[name];
+    adminActions[name] = async (i) => {
+      if (i._session && (need === true || need(i)) && !stepupOk(i._session)) {
+        audit(i._user, 'stepup_required', name, 'denied');
+        return { success: false, code: 'stepup_required', error: 'Confirm with your authenticator code to continue.' };
+      }
+      return orig(i);
+    };
+  }
+
   let seenReset = (db.prepare("SELECT value FROM auth_control WHERE key = 'reset_limits'").get() || {}).value || '';
   const watchControl = () => {
     const v = (db.prepare("SELECT value FROM auth_control WHERE key = 'reset_limits'").get() || {}).value || '';

@@ -1,6 +1,6 @@
 {
   "lockout": { "threshold": 5, "base_seconds": 30, "max_minutes": 15 },
   "limits": { "ip_attempts": 30, "window_minutes": 10 },
-  "session": { "idle_minutes": 120, "max_hours": 12 },
+  "session": { "idle_minutes": 120, "max_hours": 12, "stepup_minutes": 10 },
   "trusted_ips": []
 }
