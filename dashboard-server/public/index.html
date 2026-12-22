@@ -524,7 +524,11 @@ function backstageCard(id, getDev) {
   const act = async (params, verb) => {
     if (!confirm(verb + ' on ' + devName() + '?')) return null;
     const r = await run(Object.assign({ confirm: true }, params));
-    if (r) msg(r.success ? verb + ': done.' : verb + ' failed: ' + (r.error || r.code), !r.success);
+    if (r) {
+      const bad = !r.success || (r.exit_code != null && Number(r.exit_code) !== 0);
+      const why = (r.error || r.code || String(r.output || '').trim().slice(0, 240) || ('exit code ' + r.exit_code));
+      msg(bad ? verb + ' failed: ' + why : verb + ': done.', bad);
+    }
     return r;
   };
 
@@ -538,7 +542,7 @@ function backstageCard(id, getDev) {
     { key: 'mem', label: 'Memory (MB)', text: (r) => r.mem, val: (r) => r.mem },
     { label: '', node: (r) => (canWrite ? el('button', { className: 'small danger', textContent: 'Stop', onclick: async () => {
       const x = await act({ operation: 'kill_process', pid: r.pid }, 'Stop ' + r.name + ' (PID ' + r.pid + ')');
-      if (x && x.success) setTimeout(loaders.procs, 1500);
+      if (x) setTimeout(loaders.procs, 1500);
     } }) : '') }
   ], { sort: 'cpu', dir: 'desc' });
   loaders.procs = async () => {
@@ -583,10 +587,20 @@ function backstageCard(id, getDev) {
     { key: 'name', label: 'Name', text: (r) => r.name },
     { key: 'state', label: 'State', text: (r) => r.state, node: (r) => el('span', { className: 'pill ' + (r.state === 'Running' ? 'ok' : ''), textContent: r.state }) },
     { key: 'start', label: 'Starts', text: (r) => r.start },
-    { label: '', node: (r) => (canWrite && r.state === 'Running' ? el('button', { className: 'small alt', textContent: 'Restart', onclick: async () => {
-      const x = await act({ operation: 'restart_service', process_name: r.name }, 'Restart ' + r.display);
-      if (x && x.success) setTimeout(loaders.svcs, 2500);
-    } }) : '') }
+    { label: '', node: (r) => {
+      if (!canWrite) return '';
+      if (r.state === 'Running') {
+        return el('button', { className: 'small alt', textContent: 'Restart', onclick: async () => {
+          await act({ operation: 'restart_service', process_name: r.name }, 'Restart ' + r.display);
+          setTimeout(loaders.svcs, 2500);
+        } });
+      }
+      if (r.start === 'Disabled') return el('span', { className: 'note', textContent: 'Disabled' });
+      return el('button', { className: 'small alt', textContent: 'Start', title: 'Starts the service (uses the restart operation)', onclick: async () => {
+        await act({ operation: 'restart_service', process_name: r.name }, 'Start ' + r.display);
+        setTimeout(loaders.svcs, 2500);
+      } });
+    } }
   ], { sort: 'display', pred: (r) => !sState.value || r.state === sState.value, extra: sState });
   sState.onchange = () => sList.redraw();
   loaders.svcs = async () => {
