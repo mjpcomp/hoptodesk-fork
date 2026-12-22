@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang='en'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<title>Sign in</title>
+<link rel='stylesheet' href='app.css'>
+</head>
+<body>
+<div id='page' style='max-width:440px;margin:8vh auto;padding:0 16px'><div id='box'></div></div>
+<script src='common.js'></script>
+<script>
+const { $, el, msg, field } = UI;
+const box = $('#box');
+const q = new URLSearchParams(location.search);
+const dest = () => {
+  const n = q.get('next') || '';
+  return /^[a-z]+\.html$/.test(n) ? n : './';
+};
+async function post(path, body) {
+  const r = await fetch('/admin/auth/' + path, {
+    method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {})
+  });
+  let j = {};
+  try { j = await r.json(); } catch (e) { j = { error: 'Unexpected response (' + r.status + ')' }; }
+  return j;
+}
+const enter = (j) => {
+  sessionStorage.setItem('csrf', j.csrf);
+  sessionStorage.removeItem('admin_token');
+  location.href = dest();
+};
+const card = (title, ...kids) => {
+  box.replaceChildren(el('div', { className: 'card' }, el('h2', { textContent: title }), ...kids));
+};
+const input = (type, auto, extra) => el('input', Object.assign({ type, autocomplete: auto, style: 'width:100%;box-sizing:border-box' }, extra || {}));
+const form = (onsubmit, ...kids) => {
+  const f = el('form', {}, ...kids);
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const b = f.querySelector('button[type=submit]');
+    b.disabled = true;
+    try { await onsubmit(); } finally { b.disabled = false; }
+  };
+  return f;
+};
+const submit = (label) => el('button', { type: 'submit', textContent: label });
+const bad = (j) => msg(j.error || 'Something went wrong.', true);
+
+function signIn(status) {
+  const u = input('text', 'username', { autofocus: true, autocapitalize: 'none', spellcheck: false });
+  const p = input('password', 'current-password');
+  const kids = [
+    form(async () => {
+      const j = await post('login', { username: u.value, password: p.value });
+      if (!j.success) return bad(j);
+      p.value = '';
+      if (j.stage === 'mfa') return mfa(j.ticket);
+      if (j.stage === 'enroll') return enroll(j.ticket);
+      return enter(j);
+    }, field('Username', u), field('Password', p), submit('Continue'))
+  ];
+  if (status && status.bootstrap) kids.push(el('div', { className: 'note', textContent: 'No local accounts exist yet. Sign in with the access token below, open Admins, and create a setup link for yourself.' }));
+  if (status && status.tokens_allowed) {
+    const t = input('password', 'off');
+    kids.push(el('details', {}, el('summary', { textContent: 'Use an access token instead' }),
+      form(() => {
+        if (!t.value) return;
+        sessionStorage.setItem('admin_token', t.value);
+        sessionStorage.removeItem('csrf');
+        location.href = dest();
+      }, field('Access token', t), submit('Sign in with token'))));
+  }
+  card('Sign in', ...kids);
+}
+
+function mfa(ticket) {
+  const c = input('text', 'one-time-code', { inputMode: 'numeric', autofocus: true, spellcheck: false });
+  card('Verification code',
+    el('div', { className: 'note', textContent: 'Enter the 6-digit code from your authenticator app, or one of your backup codes.' }),
+    form(async () => {
+      const j = await post('mfa', { ticket, code: c.value });
+      if (!j.success) { bad(j); if (/start again|expired|too many/i.test(j.error || '')) signIn(); return; }
+      if (j.backup_used) {
+        card('Backup code used', el('div', { className: 'note', textContent: 'You have ' + j.backup_left + ' backup codes left. Generate new ones from the Account page when you are running low.' }),
+          el('button', { textContent: 'Continue', onclick: () => enter(j) }));
+        return;
+      }
+      enter(j);
+    }, field('Code', c), submit('Verify')),
+    el('button', { className: 'alt small', textContent: 'Back', onclick: () => start() }));
+}
+
+async function enroll(ticket) {
+  const s = await post('enroll/start', { ticket });
+  if (!s.success) { bad(s); return signIn(); }
+  const code = input('text', 'one-time-code', { inputMode: 'numeric', autofocus: true, spellcheck: false });
+  const kids = [el('div', { className: 'note', textContent: 'Two-step sign-in is required. Scan the QR code with an authenticator app (Microsoft Authenticator, Google Authenticator, 1Password, Authy and others), then enter the 6-digit code it shows.' })];
+  if (s.qr_svg) {
+    const img = el('img', { alt: 'QR code for your authenticator app', width: 200, height: 200 });
+    img.src = 'data:image/svg+xml;base64,' + btoa(unescape(encodeURIComponent(s.qr_svg)));
+    img.style.background = '#fff';
+    img.style.padding = '8px';
+    kids.push(el('div', {}, img));
+  }
+  kids.push(el('div', { className: 'note', textContent: 'Cannot scan? Enter this key manually (time-based, 6 digits):' }), el('code', { textContent: s.key.replace(/(.{4})/g, '$1 ').trim() }));
+  kids.push(form(async () => {
+    const j = await post('enroll/finish', { ticket, code: code.value });
+    if (!j.success) { bad(j); if (/start|expired|too many/i.test(j.error || '')) signIn(); return; }
+    backupCodes(j);
+  }, field('Code from the app', code), submit('Turn on two-step sign-in')));
+  card('Set up two-step sign-in', ...kids);
+}
+
+function backupCodes(j) {
+  const list = el('pre', { textContent: j.backup_codes.join('\n'), style: 'font-size:1.1em;user-select:all' });
+  const ok = el('input', { type: 'checkbox' });
+  const go = el('button', { textContent: 'Continue', disabled: true, onclick: () => enter(j) });
+  ok.onchange = () => { go.disabled = !ok.checked; };
+  card('Save your backup codes',
+    el('div', { className: 'note', textContent: 'Each code works once if you lose your phone. They are shown only now. Store them in a password manager.' }),
+    list,
+    el('button', { className: 'alt small', textContent: 'Copy', onclick: () => navigator.clipboard.writeText(j.backup_codes.join('\n')).then(() => msg('Copied.')) }),
+    el('div', { className: 'field' }, el('label', {}, ok, ' I have saved these codes')),
+    go);
+}
+
+async function setup(token) {
+  const c = await post('setup/check', { token });
+  if (!c.success) { card('Setup link', el('div', { className: 'note', textContent: c.error || 'This link is not valid.' })); return; }
+  const p1 = input('password', 'new-password', { autofocus: true });
+  const p2 = input('password', 'new-password');
+  card('Choose your password',
+    el('div', { className: 'note', textContent: 'Your username is ' + c.username + '. Use at least 12 characters. A passphrase of several words works well.' }),
+    form(async () => {
+      if (p1.value !== p2.value) return msg('The two passwords do not match.', true);
+      const j = await post('setup', { token, password: p1.value });
+      if (!j.success) return bad(j);
+      history.replaceState(null, '', location.pathname + location.search);
+      enroll(j.ticket);
+    }, field('New password', p1), field('Repeat the password', p2), submit('Continue')));
+}
+
+async function start() {
+  const m = /^#setup=([\w-]{20,})$/.exec(location.hash);
+  if (m) return setup(m[1]);
+  const st = await post('status');
+  signIn(st.success ? st : null);
+}
+start();
+</script>
+</body>
+</html>

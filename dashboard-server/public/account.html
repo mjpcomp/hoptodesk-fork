@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang='en'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<title>Account</title>
+<link rel='stylesheet' href='app.css'>
+</head>
+<body>
+<div id='page'><section id='acct'></section></div>
+<script src='common.js'></script>
+<script>
+const { $, el, msg, field, when } = UI;
+let CSRF = '';
+async function post(path, body) {
+  const r = await fetch('/admin/auth/' + path, {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': CSRF }, body: JSON.stringify(body || {})
+  });
+  let j = {};
+  try { j = await r.json(); } catch (e) { j = { error: 'Unexpected response (' + r.status + ')' }; }
+  return j;
+}
+const inp = (type, auto) => el('input', { type, autocomplete: auto, size: 30 });
+
+async function render() {
+  const box = $('#acct');
+  box.replaceChildren();
+  const me = await post('me');
+  if (!me.success) {
+    box.append(el('div', { className: 'card' }, el('div', { className: 'note', textContent: 'Account settings are available when you sign in with a username and password. You are signed in with an access token.' })));
+    return;
+  }
+  CSRF = me.csrf;
+  sessionStorage.setItem('csrf', me.csrf);
+
+  const cur = inp('password', 'current-password');
+  const nw = inp('password', 'new-password');
+  const nw2 = inp('password', 'new-password');
+  const code = inp('text', 'one-time-code');
+  const pw = el('div', { className: 'card' }, el('h2', { textContent: 'Change password' }),
+    field('Current password', cur), field('New password (12 or more characters)', nw), field('Repeat the new password', nw2),
+    field('Authenticator code', code),
+    el('button', { textContent: 'Change password', onclick: async () => {
+      if (nw.value !== nw2.value) return msg('The two passwords do not match.', true);
+      const j = await post('password', { current: cur.value, password: nw.value, code: code.value });
+      if (!j.success) return msg(j.error || 'Failed.', true);
+      msg('Password changed. Other sessions were signed out.');
+      render();
+    } }));
+
+  const cur2 = inp('password', 'current-password');
+  const code2 = inp('text', 'one-time-code');
+  const out = el('div');
+  const bc = el('div', { className: 'card' }, el('h2', { textContent: 'Backup codes' }),
+    el('div', { className: 'note', textContent: me.backup_left + ' unused codes left. Making new codes cancels the old ones.' }),
+    field('Current password', cur2), field('Authenticator code', code2),
+    el('button', { textContent: 'Make new backup codes', onclick: async () => {
+      const j = await post('backup', { current: cur2.value, code: code2.value });
+      if (!j.success) return msg(j.error || 'Failed.', true);
+      out.replaceChildren(el('pre', { textContent: j.backup_codes.join('\n'), style: 'user-select:all' }), el('div', { className: 'note', textContent: 'Save these now. They are not shown again.' }));
+    } }), out);
+
+  const table = el('table');
+  table.append(el('tr', {}, ...['Signed in', 'Last active', 'Address', 'Browser', ''].map((h) => el('th', { textContent: h }))));
+  for (const s of me.sessions) {
+    table.append(el('tr', {}, el('td', { textContent: when(s.created_at) }), el('td', { textContent: when(s.last_seen) }),
+      el('td', { textContent: s.ip || '' }), el('td', { textContent: (s.ua || '').slice(0, 60) }),
+      el('td', {}, s.current ? el('span', { className: 'pill ok', textContent: 'This session' })
+        : el('button', { className: 'small alt', textContent: 'Sign out', onclick: async () => { await post('sessions/revoke', { id: s.id }); render(); } }))));
+  }
+  const ses = el('div', { className: 'card' }, el('h2', { textContent: 'Sessions' }), table,
+    el('button', { className: 'alt', textContent: 'Sign out everywhere else', onclick: async () => { await post('sessions/revoke', { all: true }); msg('Other sessions signed out.'); render(); } }));
+
+  box.append(el('div', { className: 'card' }, el('h2', { textContent: me.name }), el('div', { className: 'note', textContent: 'Username: ' + me.username + '. Two-step sign-in is on.' })), pw, bc, ses);
+}
+
+(async () => {
+  await UI.boot('account', 'Account');
+  render();
+})();
+</script>
+</body>
+</html>

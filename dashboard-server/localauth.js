@@ -264,7 +264,7 @@ module.exports = function install(ctx) {
         if (needSession) {
           sess = lookupSession(req);
           if (!sess) return send(res, 401, { error: 'unauthorized' });
-          if (!safeEq(req.get('x-csrf-token') || '', sess.csrf)) return send(res, 403, { error: 'Bad CSRF token' });
+          if (needSession !== 'read' && !safeEq(req.get('x-csrf-token') || '', sess.csrf)) return send(res, 403, { error: 'Bad CSRF token' });
         }
         const out = await fn(req, req.body || {}, sess, res);
         return send(res, out.status || 200, out.body || {});
@@ -429,7 +429,7 @@ module.exports = function install(ctx) {
     const sessions = db.prepare('SELECT * FROM admin_sessions WHERE admin_id = ? ORDER BY last_seen DESC').all(s.admin_id)
       .map((x) => ({ id: x.id_hash.slice(0, 16), created_at: x.created_at, last_seen: x.last_seen, ip: x.ip, ua: x.ua, current: x.id_hash === s.id_hash }));
     return { body: { name: s.display_name, username: row.username, csrf: s.csrf, backup_left: left, sessions } };
-  }, true);
+  }, 'read');
 
   route('password', async (req, b, s) => {
     if (!limit('pw:' + s.admin_id, 10, 600000)) return fail(429, 'Too many attempts. Try again later.');

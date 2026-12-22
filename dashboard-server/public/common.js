@@ -167,19 +167,30 @@
   }
 
   let token = sessionStorage.getItem('admin_token') || '';
+  let csrf = sessionStorage.getItem('csrf') || '';
+  const toLogin = () => {
+    sessionStorage.removeItem('admin_token');
+    sessionStorage.removeItem('csrf');
+    location.href = 'login.html?next=' + encodeURIComponent(location.pathname.split('/').pop() || './');
+  };
 
   async function api(action, params) {
+    if (!csrf && !token) {
+      try {
+        const m = await fetch('/admin/auth/me', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        if (m.ok) {
+          csrf = (await m.json()).csrf || '';
+          if (csrf) sessionStorage.setItem('csrf', csrf);
+        }
+      } catch (e) { /* the request below decides */ }
+    }
     const headers = { 'Content-Type': 'application/json' };
     if (token) headers.Authorization = 'Bearer ' + token;
-    const r = await fetch('/admin/api?action=' + encodeURIComponent(action), { method: 'POST', headers, body: JSON.stringify(params || {}) });
+    if (csrf) headers['X-CSRF-Token'] = csrf;
+    const r = await fetch('/admin/api?action=' + encodeURIComponent(action), { method: 'POST', headers, credentials: 'same-origin', body: JSON.stringify(params || {}) });
     if (r.status === 401) {
-      token = '';
-      sessionStorage.removeItem('admin_token');
-      const t = prompt('Admin token');
-      if (!t) throw new Error('unauthorized');
-      token = t;
-      sessionStorage.setItem('admin_token', t);
-      return api(action, params);
+      toLogin();
+      throw new Error('unauthorized');
     }
     return r.json();
   }
@@ -278,8 +289,14 @@
       me.append(el('b', { textContent: ME.name }), ME.role + (ME.scope.all ? '' : ' (limited scope)'));
     }
     me.append(el('br'), el('button', { className: 'ghost small', textContent: 'Appearance', onclick: openAppearance }));
-    if (sessionStorage.getItem('admin_token')) {
-      me.append(el('button', { className: 'ghost small', textContent: 'Sign out', onclick: () => { sessionStorage.removeItem('admin_token'); location.reload(); } }));
+    me.append(el('button', { className: 'ghost small', textContent: 'Account', onclick: () => { location.href = 'account.html'; } }));
+    if (csrf || sessionStorage.getItem('admin_token')) {
+      me.append(el('button', { className: 'ghost small', textContent: 'Sign out', onclick: async () => {
+        try {
+          await fetch('/admin/auth/logout', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: '{}' });
+        } catch (e) { /* leaving anyway */ }
+        toLogin();
+      } }));
     }
     return ME;
   }

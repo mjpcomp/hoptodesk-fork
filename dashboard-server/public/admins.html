@@ -28,7 +28,7 @@ const done = (r, ok) => {
 };
 
 async function refresh() {
-  const [r, a, g] = await Promise.all([api('listRoles'), api('listAdmins'), api('listGroups')]);
+  const [r, a, g, la] = await Promise.all([api('listRoles'), api('listAdmins'), api('listGroups'), api('listLocalAuth')]);
   if (!r.success || !a.success) {
     msg('Not allowed: ' + (r.error || a.error || 'forbidden'), true);
     return false;
@@ -38,6 +38,8 @@ async function refresh() {
   ADMINS = a.admins;
   SETTINGS = a.settings;
   GROUPS = g.groups || [];
+  LOCAL = {};
+  for (const x of (la.accounts || [])) LOCAL[x.admin_id] = x;
   return true;
 }
 
@@ -48,11 +50,41 @@ function scopeText(a) {
   return names.join(', ') || 'Nothing';
 }
 
+let LOCAL = {};
+
+function signinPill(a) {
+  const l = LOCAL[a.id];
+  let text = 'None';
+  if (l) text = l.has_password ? (l.mfa ? 'Password + 2-step' : 'Enrolling') : (l.setup_pending ? 'Link sent' : 'Link expired');
+  return el('span', { className: 'pill ' + (l && l.mfa ? 'ok' : ''), textContent: text });
+}
+
+function signinButton(a) {
+  const l = LOCAL[a.id];
+  const label = !l ? 'Set up sign-in' : (l.has_password ? 'Reset sign-in' : 'New setup link');
+  return el('button', { textContent: label, className: 'small alt', onclick: async () => {
+    let r;
+    if (!l) {
+      const u = prompt('Username for ' + a.display_name + ' (3 to 32 characters: letters, digits, dot, dash, underscore)', a.display_name.toLowerCase().replace(/[^a-z0-9._-]/g, ''));
+      if (!u) return;
+      r = await api('createSetupLink', { id: a.id, username: u });
+    } else if (l.has_password) {
+      if (!confirm('This removes the password and authenticator for ' + a.display_name + ', signs them out, and makes a new setup link. Continue?')) return;
+      r = await api('resetLocalAuth', { id: a.id });
+    } else {
+      r = await api('createSetupLink', { id: a.id });
+    }
+    if (!r.success) { msg('Failed: ' + (r.error || r.code), true); return; }
+    prompt('Send this one-time link to ' + a.display_name + '. It works once and expires:', new URL(r.path, location.href).href);
+    refreshAll();
+  } });
+}
+
 function renderAdmins() {
   const box = $('#admins');
   box.replaceChildren();
   const table = el('table');
-  table.append(el('tr', {}, ...['Name', 'Sign-in email', 'Role', 'Scope', 'Token', 'Status', 'Last seen', ''].map((h) => el('th', { textContent: h }))));
+  table.append(el('tr', {}, ...['Name', 'Sign-in email', 'Role', 'Scope', 'Token', 'Sign-in', 'Status', 'Last seen', ''].map((h) => el('th', { textContent: h }))));
   for (const a of ADMINS) {
     const act = el('td');
     act.append(
@@ -70,6 +102,7 @@ function renderAdmins() {
         refreshAll();
       } }));
     }
+    act.append(signinButton(a));
     act.append(el('button', { textContent: 'Delete', className: 'small danger', onclick: async () => {
       if (!confirm('Delete ' + a.display_name + '?')) return;
       done(await api('deleteAdmin', { id: a.id }), 'Deleted');
@@ -78,6 +111,7 @@ function renderAdmins() {
     table.append(el('tr', {},
       el('td', { textContent: a.display_name }), el('td', { textContent: a.identity || '' }), el('td', {}, el('span', { className: 'pill info', textContent: a.role_name })),
       el('td', { textContent: scopeText(a) }), el('td', {}, el('span', { className: 'pill ' + (a.has_token ? 'ok' : ''), textContent: a.has_token ? 'Yes' : 'No' })),
+      el('td', {}, signinPill(a)),
       el('td', {}, el('span', { className: 'pill ' + (a.active ? 'ok' : 'bad'), textContent: a.active ? 'Active' : 'Disabled' })),
       el('td', { textContent: a.last_seen ? when(a.last_seen) : 'never' }), act));
   }
