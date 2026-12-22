@@ -408,52 +408,258 @@ const BS_WRITE = [
 ];
 const BS_FIELDS = {
   list_processes: ['limit', 'sort_by'], get_service_logs: ['lines'], ping_test: ['host'], installed_software: ['limit'], list_services: ['limit'],
-  get_event_logs: ['log', 'level', 'count', 'days'], get_connection_history: ['days', 'limit'], kill_process: ['pid', 'process_name']
+  get_event_logs: ['log', 'level', 'count', 'days'], get_connection_history: ['days', 'limit'], kill_process: ['pid', 'process_name'], restart_service: ['process_name']
 };
 const BS_LABEL = {
-  limit: 'Max rows', sort_by: 'Sort by', lines: 'Lines', host: 'Host or address', log: 'Log name', level: 'Level', count: 'Count', days: 'Days back', pid: 'Process ID', process_name: 'Process name'
+  limit: 'Max rows', sort_by: 'Sort by', lines: 'Lines', host: 'Host or address', log: 'Log name', level: 'Level', count: 'Count', days: 'Days back', pid: 'Process ID', process_name: 'Name'
 };
-const BS_HINT = { restart_service: 'Needs the service in the advanced arguments below, for example {"name":"Spooler"}.' };
 
-function bsRender(out) {
+function parseProcs(text) {
+  const rows = [];
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const m = /^(.*?)\s+(\d+)\s+(-?[\d.]+)\s+(\d+)\s*$/.exec(line);
+    if (m && m[1].trim()) rows.push({ name: m[1].trim(), pid: Number(m[2]), cpu: Number(m[3]), mem: Number(m[4]) });
+  }
+  return rows;
+}
+function parseServices(text) {
+  const rows = [];
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const p = line.split('\t');
+    if (p.length >= 4 && p[0].trim()) rows.push({ name: p[0].trim(), display: p[1].trim(), state: p[2].trim(), start: p[3].trim() });
+  }
+  return rows;
+}
+function parseEvents(text) {
+  const rows = [];
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const p = line.split('\t');
+    if (p.length >= 5 && p[0].trim()) rows.push({ time: p[0].trim(), level: Number(p[1]), id: p[2].trim(), source: p[3].trim(), message: p.slice(4).join(' ').trim() });
+  }
+  return rows;
+}
+
+// A filterable, sortable table. Columns: { key, label, text(row), val(row), node(row) }.
+function bsList(cols, opts) {
+  opts = opts || {};
+  const state = { rows: [], key: opts.sort || null, dir: opts.dir || 'asc' };
+  const q = el('input', { placeholder: 'Filter', style: 'max-width:220px' });
+  const count = el('span', { className: 'note' });
+  const holder = el('div', { className: 'bsscroll' });
+  const draw = () => {
+    const needle = q.value.trim().toLowerCase();
+    let rows = state.rows.filter((r) => (!opts.pred || opts.pred(r)) && (!needle || cols.some((c) => c.text && String(c.text(r)).toLowerCase().includes(needle))));
+    const sc = cols.find((c) => c.key && c.key === state.key);
+    if (sc) {
+      const dir = state.dir === 'desc' ? -1 : 1;
+      const v = (r) => (sc.val ? sc.val(r) : String(sc.text(r)).toLowerCase());
+      rows = rows.slice().sort((a, b) => (v(a) < v(b) ? -dir : (v(a) > v(b) ? dir : 0)));
+    }
+    count.textContent = rows.length + ' of ' + state.rows.length;
+    const t = el('table');
+    t.append(el('tr', {}, ...cols.map((c) => {
+      const th = el('th', { textContent: c.label + (c.key && c.key === state.key ? (state.dir === 'asc' ? ' ▲' : ' ▼') : '') });
+      if (c.key) {
+        th.className = 'sortable';
+        th.onclick = () => { state.dir = state.key === c.key && state.dir === 'asc' ? 'desc' : 'asc'; state.key = c.key; draw(); };
+      }
+      return th;
+    })));
+    for (const r of rows.slice(0, 500)) t.append(el('tr', {}, ...cols.map((c) => el('td', {}, c.node ? c.node(r) : String(c.text(r))))));
+    holder.replaceChildren(t);
+    if (rows.length > 500) holder.append(el('div', { className: 'note', textContent: 'Showing the first 500. Use the filter to narrow it down.' }));
+  };
+  q.oninput = draw;
+  return {
+    node: el('div', {}, el('div', { className: 'row2' }, q, count, opts.extra || null), holder),
+    setRows: (rows) => { state.rows = rows; draw(); },
+    redraw: draw
+  };
+}
+
+function bsOutput(r) {
   const box = el('div');
-  if (!out || !out.success) {
-    box.append(el('div', { className: 'note', textContent: 'Failed: ' + ((out && (out.error || out.code)) || 'no answer from the device') }));
+  if (!r || !r.success) {
+    box.append(el('div', { className: 'note', textContent: 'Failed: ' + ((r && (r.error || r.code)) || 'no answer from the device') }));
     return box;
   }
-  const data = Object.assign({}, out);
-  delete data.success;
-  if (typeof data.text === 'string' && Object.keys(data).length === 1) {
-    box.append(el('pre', { className: 'bsout', textContent: data.text.slice(0, 20000) }));
-    return box;
-  }
-  const scalars = [];
-  const tables = [];
-  for (const [k, v] of Object.entries(data)) {
-    if (Array.isArray(v) && v.length && v.every((x) => x && typeof x === 'object' && !Array.isArray(x))) tables.push([k, v]);
-    else if (Array.isArray(v)) scalars.push([labelOf(k), v.map(String).join(', ')]);
-    else if (v && typeof v === 'object') for (const [a, b] of flat(v, k, [], 0, false)) scalars.push([labelOf(a), b]);
-    else if (v != null && v !== '') scalars.push([labelOf(k), String(v)]);
-  }
-  if (scalars.length) box.append(kvTable(scalars));
-  for (const [k, rows] of tables) {
+  const text = typeof r.output === 'string' ? r.output : '';
+  if (r.exit_code) box.append(el('div', { className: 'note', textContent: 'The device reported exit code ' + r.exit_code + '.' }));
+  let parsed = null;
+  try { parsed = JSON.parse(text); } catch (e) { parsed = null; }
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    box.append(kvTable(flat(parsed, '', [], 0, false).map(([k, v]) => [labelOf(k), v])));
+  } else if (Array.isArray(parsed) && parsed.length && parsed.every((x) => x && typeof x === 'object' && !Array.isArray(x))) {
     const cols = [];
-    for (const r of rows.slice(0, 50)) for (const c of Object.keys(r)) if (!cols.includes(c) && cols.length < 8) cols.push(c);
+    for (const row of parsed.slice(0, 50)) for (const c of Object.keys(row)) if (!cols.includes(c) && cols.length < 8) cols.push(c);
     const t = el('table');
     t.append(el('tr', {}, ...cols.map((c) => el('th', { textContent: labelOf(c) }))));
-    for (const r of rows.slice(0, 300)) {
-      t.append(el('tr', {}, ...cols.map((c) => el('td', { textContent: r[c] == null ? '' : (typeof r[c] === 'object' ? JSON.stringify(r[c]) : String(r[c])).slice(0, 300) }))));
-    }
-    box.append(el('h3', { textContent: labelOf(k) + ' (' + rows.length + ')' }), el('div', { className: 'bsscroll' }, t));
-    if (rows.length > 300) box.append(el('div', { className: 'note', textContent: 'Showing the first 300 rows.' }));
+    for (const row of parsed.slice(0, 300)) t.append(el('tr', {}, ...cols.map((c) => el('td', { textContent: row[c] == null ? '' : (typeof row[c] === 'object' ? JSON.stringify(row[c]) : String(row[c])).slice(0, 300) }))));
+    box.append(el('div', { className: 'bsscroll' }, t));
+  } else {
+    box.append(el('pre', { className: 'bsout', textContent: text.trim().slice(0, 20000) || '(no output)' }));
   }
-  box.append(el('details', {}, el('summary', { textContent: 'Raw response' }), el('pre', { className: 'bsout', textContent: JSON.stringify(out, null, 2).slice(0, 20000) })));
+  box.append(el('details', {}, el('summary', { textContent: 'Raw response' }), el('pre', { className: 'bsout', textContent: JSON.stringify(r, null, 2).slice(0, 20000) })));
   return box;
 }
 
 function backstageCard(id, getDev) {
   if (!UI.allowed('backstage.read')) return null;
   const canWrite = UI.allowed('backstage.write');
+  const devName = () => { const d = getDev(); return d.name || d.computer_name || d.device_id; };
+  const failText = (r) => 'Failed: ' + ((r && (r.error || r.code)) || 'no answer from the device');
+  const run = async (params) => {
+    const d = getDev();
+    if (!d.online) { msg('This device is offline. Backstage needs it online.', true); return null; }
+    try { return await api('backstage', Object.assign({ device_id: d.device_id }, params)); } catch (err) { msg('Backstage failed: ' + err.message, true); return null; }
+  };
+  const loaders = {};
+  const panes = {};
+  const btns = {};
+  const loaded = {};
+  const tab = (key) => {
+    for (const k of Object.keys(panes)) { panes[k].hidden = k !== key; btns[k].classList.toggle('on', k === key); }
+    if (!loaded[key] && loaders[key]) { loaded[key] = true; Promise.resolve(loaders[key]()).then((ok) => { if (!ok) loaded[key] = false; }); }
+  };
+  const act = async (params, verb) => {
+    if (!confirm(verb + ' on ' + devName() + '?')) return null;
+    const r = await run(Object.assign({ confirm: true }, params));
+    if (r) msg(r.success ? verb + ': done.' : verb + ' failed: ' + (r.error || r.code), !r.success);
+    return r;
+  };
+
+  // Processes
+  const pLimit = el('input', { type: 'number', min: 5, max: 500, value: 60, style: 'width:80px', title: 'How many processes to list' });
+  const pLine = el('div', { className: 'note' });
+  const pList = bsList([
+    { key: 'name', label: 'Process', text: (r) => r.name },
+    { key: 'pid', label: 'PID', text: (r) => r.pid, val: (r) => r.pid },
+    { key: 'cpu', label: 'CPU time (s)', text: (r) => r.cpu, val: (r) => r.cpu },
+    { key: 'mem', label: 'Memory (MB)', text: (r) => r.mem, val: (r) => r.mem },
+    { label: '', node: (r) => (canWrite ? el('button', { className: 'small danger', textContent: 'Stop', onclick: async () => {
+      const x = await act({ operation: 'kill_process', pid: r.pid }, 'Stop ' + r.name + ' (PID ' + r.pid + ')');
+      if (x && x.success) setTimeout(loaders.procs, 1500);
+    } }) : '') }
+  ], { sort: 'cpu', dir: 'desc' });
+  loaders.procs = async () => {
+    pLine.textContent = 'Loading...';
+    const r = await run({ operation: 'list_processes', limit: Number(pLimit.value) || 60 });
+    if (!r) { pLine.textContent = ''; return false; }
+    if (!r.success) { pLine.textContent = failText(r); return true; }
+    pList.setRows(parseProcs(r.output));
+    pLine.textContent = 'Updated ' + UI.when(Date.now());
+    return true;
+  };
+  panes.procs = el('div', {}, el('div', { className: 'row2' }, el('button', { className: 'small alt', textContent: 'Refresh', onclick: () => loaders.procs() }), pLimit), pLine, pList.node);
+
+  // Installed apps
+  const aLine = el('div', { className: 'note' });
+  const aOut = el('div');
+  const aList = bsList([
+    { key: 'name', label: 'Application', text: (r) => r.name },
+    { key: 'ver', label: 'Version', text: (r) => r.ver }
+  ], { sort: 'name' });
+  loaders.apps = async () => {
+    aLine.textContent = 'Loading...';
+    aOut.replaceChildren();
+    const r = await run({ operation: 'installed_software' });
+    if (!r) { aLine.textContent = ''; return false; }
+    if (!r.success) { aLine.textContent = failText(r); return true; }
+    let arr = null;
+    try { arr = JSON.parse(r.output); } catch (e) { arr = null; }
+    if (!Array.isArray(arr)) { aLine.textContent = ''; aOut.replaceChildren(bsOutput(r)); aList.setRows([]); return true; }
+    aList.setRows(arr.map((x) => ({ name: String(x.DisplayName || '').trim(), ver: String(x.DisplayVersion || '').trim() })).filter((x) => x.name));
+    aLine.textContent = 'Updated ' + UI.when(Date.now());
+    return true;
+  };
+  panes.apps = el('div', {}, el('div', { className: 'row2' }, el('button', { className: 'small alt', textContent: 'Refresh', onclick: () => loaders.apps() })), aLine, aList.node, aOut);
+
+  // Services
+  const sState = el('select');
+  for (const [v, l] of [['', 'Any state'], ['Running', 'Running'], ['Stopped', 'Stopped']]) sState.append(el('option', { value: v, textContent: l }));
+  const sLine = el('div', { className: 'note' });
+  const sList = bsList([
+    { key: 'display', label: 'Service', text: (r) => r.display },
+    { key: 'name', label: 'Name', text: (r) => r.name },
+    { key: 'state', label: 'State', text: (r) => r.state, node: (r) => el('span', { className: 'pill ' + (r.state === 'Running' ? 'ok' : ''), textContent: r.state }) },
+    { key: 'start', label: 'Starts', text: (r) => r.start },
+    { label: '', node: (r) => (canWrite && r.state === 'Running' ? el('button', { className: 'small alt', textContent: 'Restart', onclick: async () => {
+      const x = await act({ operation: 'restart_service', process_name: r.name }, 'Restart ' + r.display);
+      if (x && x.success) setTimeout(loaders.svcs, 2500);
+    } }) : '') }
+  ], { sort: 'display', pred: (r) => !sState.value || r.state === sState.value, extra: sState });
+  sState.onchange = () => sList.redraw();
+  loaders.svcs = async () => {
+    sLine.textContent = 'Loading...';
+    const r = await run({ operation: 'list_services' });
+    if (!r) { sLine.textContent = ''; return false; }
+    if (!r.success) { sLine.textContent = failText(r); return true; }
+    sList.setRows(parseServices(r.output));
+    sLine.textContent = 'Updated ' + UI.when(Date.now());
+    return true;
+  };
+  panes.svcs = el('div', {}, el('div', { className: 'row2' }, el('button', { className: 'small alt', textContent: 'Refresh', onclick: () => loaders.svcs() })), sLine, sList.node);
+
+  // Event logs
+  const eLog = el('select');
+  for (const v of ['System', 'Application']) eLog.append(el('option', { value: v, textContent: v }));
+  const eLevel = el('select');
+  for (const [v, l] of [['', 'Default'], ['error', 'Errors'], ['warning', 'Warnings'], ['all', 'Everything']]) eLevel.append(el('option', { value: v, textContent: l }));
+  const eCount = el('input', { type: 'number', min: 5, max: 500, value: 50, style: 'width:80px', title: 'How many entries' });
+  const eLine = el('div', { className: 'note' });
+  const LEVELS = { 1: ['Critical', 'bad'], 2: ['Error', 'bad'], 3: ['Warning', 'warn'], 4: ['Info', 'info'], 5: ['Verbose', ''] };
+  const eList = bsList([
+    { key: 'time', label: 'Time', text: (r) => new Date(r.time).toLocaleString(), val: (r) => r.time },
+    { key: 'level', label: 'Level', text: (r) => (LEVELS[r.level] || ['Level ' + r.level])[0], val: (r) => r.level, node: (r) => el('span', { className: 'pill ' + ((LEVELS[r.level] || [])[1] || ''), textContent: (LEVELS[r.level] || ['Level ' + r.level])[0] }) },
+    { key: 'source', label: 'Source', text: (r) => r.source },
+    { key: 'id', label: 'ID', text: (r) => r.id },
+    { label: 'Message', text: (r) => r.message, node: (r) => el('span', { textContent: r.message.length > 160 ? r.message.slice(0, 160) + '...' : r.message, title: r.message }) }
+  ], { sort: 'time', dir: 'desc' });
+  loaders.events = async () => {
+    eLine.textContent = 'Loading...';
+    const params = { operation: 'get_event_logs', log: eLog.value, count: Number(eCount.value) || 50 };
+    if (eLevel.value) params.level = eLevel.value;
+    const r = await run(params);
+    if (!r) { eLine.textContent = ''; return false; }
+    if (!r.success) { eLine.textContent = failText(r); return true; }
+    const rows = parseEvents(r.output);
+    eList.setRows(rows);
+    eLine.textContent = rows.length ? 'Updated ' + UI.when(Date.now()) : 'No entries came back for that choice. ' + (r.output ? String(r.output).trim().slice(0, 200) : '');
+    return true;
+  };
+  panes.events = el('div', {}, el('div', { className: 'row2' }, eLog, eLevel, eCount, el('button', { className: 'small alt', textContent: 'Load', onclick: () => loaders.events() })), eLine, eList.node);
+
+  // System and actions
+  const sysOut = el('div');
+  const readRow = (op, label, field, ph) => {
+    const inp = field ? el('input', { placeholder: ph, style: 'width:150px' }) : null;
+    return el('div', { className: 'row2' }, el('button', { className: 'small alt', textContent: label, onclick: async () => {
+      const params = { operation: op };
+      if (inp && inp.value.trim()) params[field] = inp.value.trim();
+      sysOut.replaceChildren(el('div', { className: 'note', textContent: 'Running...' }));
+      const r = await run(params);
+      sysOut.replaceChildren(r ? bsOutput(r) : el('div'));
+    } }), inp);
+  };
+  const sysParts = [
+    el('h3', { textContent: 'Look' }),
+    readRow('get_system_info', 'System information'), readRow('disk_usage', 'Disk usage'), readRow('network_info', 'Network details'),
+    readRow('get_security_posture', 'Security posture'), readRow('get_service_logs', 'HopToDesk service log', 'lines', 'Lines (optional)'),
+    readRow('ping_test', 'Ping', 'host', 'Host or address'), readRow('get_connection_history', 'Connection history', 'days', 'Days back (optional)')
+  ];
+  if (canWrite) {
+    const w = (op, label, cls) => el('button', { className: 'small ' + (cls || 'alt'), textContent: label, onclick: async () => {
+      const r = await act({ operation: op }, label);
+      if (r) sysOut.replaceChildren(bsOutput(r));
+    } });
+    sysParts.push(el('h3', { textContent: 'Change' }),
+      el('div', { className: 'row2' }, w('restart_hoptodesk', 'Restart HopToDesk'), w('flush_dns', 'Flush the DNS cache'), w('clear_temp_files', 'Clear temporary files'),
+        w('run_update_check', 'Check for updates'), w('update_client', 'Update HopToDesk')),
+      el('div', { className: 'row2' }, w('reboot_device', 'Reboot the device', 'danger'), w('shutdown_device', 'Shut the device down', 'danger')));
+  }
+  panes.sys = el('div', {}, ...sysParts, sysOut);
+
+  // Advanced: any operation, commands, activity
   const sel = el('select');
   const gr = el('optgroup', { label: 'Read only' });
   for (const [k, l] of BS_READ) gr.append(el('option', { value: k, textContent: l }));
@@ -465,7 +671,6 @@ function backstageCard(id, getDev) {
   }
   const fieldsBox = el('div', { className: 'row2' });
   let inputs = {};
-  const hint = el('div', { className: 'note' });
   const drawFields = () => {
     inputs = {};
     fieldsBox.replaceChildren();
@@ -473,46 +678,28 @@ function backstageCard(id, getDev) {
       inputs[f] = el('input', { placeholder: BS_LABEL[f] || f, title: BS_LABEL[f] || f });
       fieldsBox.append(inputs[f]);
     }
-    hint.textContent = BS_HINT[sel.value] || '';
   };
   sel.onchange = drawFields;
   drawFields();
   const adv = el('textarea', { placeholder: '{"name":"value"}', rows: 2 });
-  const status = el('div', { className: 'note' });
-  const out = el('div');
-  const btn = el('button', { className: 'small', textContent: 'Run', onclick: async () => {
-    const dev = getDev();
-    if (!dev.online) return msg('This device is offline. Backstage needs it online.', true);
+  const advOut = el('div');
+  const advBtn = el('button', { className: 'small', textContent: 'Run', onclick: async () => {
     const op = sel.value;
     const write = BS_WRITE.some(([k]) => k === op);
-    if (write && !confirm(BS_WRITE.find(([k]) => k === op)[1] + ' on ' + (dev.name || dev.computer_name || dev.device_id) + '?')) return;
-    const params = { device_id: dev.device_id, operation: op };
+    if (write && !confirm(BS_WRITE.find(([k]) => k === op)[1] + ' on ' + devName() + '?')) return;
+    const params = { operation: op };
     for (const [k, node] of Object.entries(inputs)) if (node.value.trim() !== '') params[k] = node.value.trim();
     if (adv.value.trim()) {
       try { params.args = JSON.parse(adv.value); } catch (err) { return msg('The advanced arguments are not valid JSON.', true); }
     }
     if (write) params.confirm = true;
-    btn.disabled = true;
-    status.textContent = 'Running...';
-    out.replaceChildren();
-    try {
-      const r = await api('backstage', params);
-      status.textContent = r.success ? 'Done.' : '';
-      out.replaceChildren(bsRender(r));
-    } catch (err) {
-      status.textContent = '';
-      msg('Backstage failed: ' + err.message, true);
-    } finally {
-      btn.disabled = false;
-    }
+    advBtn.disabled = true;
+    advOut.replaceChildren(el('div', { className: 'note', textContent: 'Running...' }));
+    const r = await run(params);
+    advOut.replaceChildren(r ? bsOutput(r) : el('div'));
+    advBtn.disabled = false;
   } });
-
-  const parts = [
-    el('div', { className: 'row2' }, sel, btn),
-    fieldsBox, hint,
-    el('details', {}, el('summary', { textContent: 'Advanced arguments (JSON)' }), adv),
-    status, out
-  ];
+  const advParts = [el('div', { className: 'row2' }, sel, advBtn), fieldsBox, el('details', {}, el('summary', { textContent: 'Extra arguments (JSON)' }), adv), advOut];
 
   if (UI.allowed('backstage.command')) {
     const cmd = el('input', { placeholder: 'Command to run on the device', size: 40 });
@@ -522,12 +709,11 @@ function backstageCard(id, getDev) {
       const dev = getDev();
       if (!dev.online) return msg('This device is offline.', true);
       if (!cmd.value.trim()) return;
-      if (!confirm('Run this command on ' + (dev.name || dev.computer_name || dev.device_id) + '?\n\n' + cmd.value)) return;
+      if (!confirm('Run this command on ' + devName() + '?\n\n' + cmd.value)) return;
       cbtn.disabled = true;
       cout.replaceChildren(el('div', { className: 'note', textContent: 'Running...' }));
       try {
-        const r = await api('runCommand', { device_id: dev.device_id, command: cmd.value, timeout: Number(tmo.value) || 30, confirm: true });
-        cout.replaceChildren(bsRender(r));
+        cout.replaceChildren(bsOutput(await api('runCommand', { device_id: dev.device_id, command: cmd.value, timeout: Number(tmo.value) || 30, confirm: true })));
       } catch (err) {
         cout.replaceChildren();
         msg('Command failed: ' + err.message, true);
@@ -535,25 +721,33 @@ function backstageCard(id, getDev) {
         cbtn.disabled = false;
       }
     } });
-    parts.push(el('details', {}, el('summary', { textContent: 'Run a command (advanced)' }),
-      el('div', { className: 'row2' }, cmd, tmo, cbtn), cout));
+    advParts.push(el('h3', { textContent: 'Run a command' }), el('div', { className: 'row2' }, cmd, tmo, cbtn), cout);
   }
-
   if (UI.allowed('audit.view')) {
-    const aout = el('div');
-    parts.push(el('details', {}, el('summary', { textContent: 'Recent backstage activity on this device' }),
+    const aud = el('div');
+    advParts.push(el('h3', { textContent: 'Recent activity on this device' }),
       el('button', { className: 'small alt', textContent: 'Load', onclick: async () => {
         const r = await api('getAudit', { device_id: id, per_page: 200 });
         if (!r.success) return msg('Could not load activity: ' + (r.error || r.code), true);
         const rows = (r.audit || []).filter((x) => ['backstage', 'run_command', 'mcp'].includes(x.action)).slice(0, 50);
-        if (!rows.length) return aout.replaceChildren(el('div', { className: 'note', textContent: 'Nothing yet.' }));
+        if (!rows.length) return aud.replaceChildren(el('div', { className: 'note', textContent: 'Nothing yet.' }));
         const t = el('table');
         t.append(el('tr', {}, ...['When', 'Who', 'Action', 'Detail', 'Result'].map((h) => el('th', { textContent: h }))));
         for (const x of rows) t.append(el('tr', {}, el('td', { textContent: UI.when(x.at) }), el('td', { textContent: x.user }), el('td', { textContent: x.action }), el('td', { textContent: x.detail }), el('td', { textContent: x.result })));
-        aout.replaceChildren(el('div', { className: 'bsscroll' }, t));
-      } }), aout));
+        aud.replaceChildren(el('div', { className: 'bsscroll' }, t));
+      } }), aud);
   }
-  return cardx('Backstage (remote diagnostics)', ...parts);
+  panes.adv = el('div', {}, ...advParts);
+
+  const bar = el('div', { className: 'tabs' });
+  for (const [k, label] of [['procs', 'Processes'], ['apps', 'Apps'], ['svcs', 'Services'], ['events', 'Event logs'], ['sys', 'System and actions'], ['adv', 'Advanced']]) {
+    btns[k] = el('button', { textContent: label, onclick: () => tab(k) });
+    bar.append(btns[k]);
+  }
+  const body = el('div');
+  for (const k of Object.keys(panes)) { panes[k].hidden = true; body.append(panes[k]); }
+  tab('sys');
+  return cardx('Backstage (remote diagnostics)', bar, body);
 }
 
 function buildDetail(dev0) {
