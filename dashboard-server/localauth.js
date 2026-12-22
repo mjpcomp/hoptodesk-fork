@@ -201,20 +201,69 @@ module.exports = function install(ctx) {
   const CONFIG_FILE = path.resolve(env.SECURITY_CONFIG || path.join(__dirname, 'security.json'));
   let cfg = defaultConfig();
   let cfgStamp = null;
+  let lastFlat = null;
+  const flat = (c) => ({
+    'lockout.threshold': c.lockout.threshold,
+    'lockout.base_seconds': c.lockout.base_seconds,
+    'lockout.max_minutes': c.lockout.max_minutes,
+    'limits.ip_attempts': c.limits.ip_attempts,
+    'limits.window_minutes': c.limits.window_minutes,
+    'session.idle_minutes': c.session.idle_minutes,
+    'session.max_hours': c.session.max_hours,
+    'session.stepup_minutes': c.session.stepup_minutes,
+    trusted_ips: c.trusted_ips.length ? c.trusted_ips.join(', ') : '(none)'
+  });
   const applyConfig = () => {
     let stamp = 'none';
     try { stamp = String(fs.statSync(CONFIG_FILE).mtimeMs); } catch (e) { stamp = 'none'; }
     if (stamp === cfgStamp) return;
     cfgStamp = stamp;
     const r = loadConfig(CONFIG_FILE);
-    for (const w of r.warnings) console.warn('security config: ' + w);
-    if (!r.ok) { console.warn('security config: keeping the previous settings'); return; }
+    for (const w of r.warnings) console.warn('[config] warning: ' + w);
+    if (!r.ok) {
+      console.warn('[config] file rejected, keeping the previous settings');
+      audit('server', 'config_rejected', r.warnings.join('; '), 'denied');
+      return;
+    }
     cfg = r.cfg;
-    console.log('security config ' + (r.found ? 'loaded from ' + CONFIG_FILE : 'file not found, using defaults') +
-      ': lock after ' + cfg.lockout.threshold + ' failures (max ' + cfg.lockout.max_minutes + ' min), ' + cfg.trusted_ips.length + ' allowed address(es)');
+    let digest = 'none';
+    try { digest = sha(fs.readFileSync(CONFIG_FILE)).slice(0, 12); } catch (e) { digest = 'none'; }
+    const cur = flat(cfg);
+    const changed = [];
+    console.log('[config] security settings ' + (lastFlat ? 'reloaded' : 'loaded') + ' ' +
+      (r.found ? 'from ' + CONFIG_FILE + ' (sha256 ' + digest + ')' : '(no file, defaults)') + ':');
+    for (const k of Object.keys(cur)) {
+      const was = lastFlat ? lastFlat[k] : undefined;
+      const diff = !!lastFlat && String(was) !== String(cur[k]);
+      if (diff) changed.push(k + ' ' + was + ' -> ' + cur[k]);
+      console.log('[config]   ' + k + ' = ' + cur[k] + (diff ? '   (was ' + was + ')' : ''));
+    }
+    if (lastFlat && !changed.length) console.log('[config]   no values changed');
+    const brief = 'lock ' + cur['lockout.threshold'] + '/' + cur['lockout.base_seconds'] + 's/' + cur['lockout.max_minutes'] + 'm, ip limit ' +
+      cur['limits.ip_attempts'] + '/' + cur['limits.window_minutes'] + 'm, session ' + cur['session.idle_minutes'] + 'm/' + cur['session.max_hours'] +
+      'h, step-up ' + cur['session.stepup_minutes'] + 'm, allowed: ' + cur.trusted_ips;
+    audit('server', lastFlat ? 'config_reloaded' : 'config_loaded',
+      (changed.length ? 'changed: ' + changed.join('; ') + ' | ' : '') + brief + ' | file ' + digest, 'ok');
+    lastFlat = cur;
   };
-  applyConfig();
-  setInterval(applyConfig, 5000).unref();
+  const logEnv = () => {
+    const rows = {
+      require_mfa: REQUIRE_MFA,
+      'allow_api_tokens (ALLOW_API_TOKENS)': env.ALLOW_API_TOKENS === 'true',
+      token_lockdown_active: lockdown(),
+      'trust_proxy (TRUST_PROXY)': env.TRUST_PROXY || '(not set)',
+      'cookie_secure (COOKIE_SECURE)': env.COOKIE_SECURE || 'auto',
+      'public_host (PUBLIC_HOST)': env.PUBLIC_HOST || '(not set)',
+      setup_link_hours: num(env.SETUP_LINK_HOURS, 24),
+      totp_issuer: ISSUER,
+      qr_codes: !!qr,
+      security_config_file: CONFIG_FILE
+    };
+    console.log('[config] environment settings:');
+    for (const k of Object.keys(rows)) console.log('[config]   ' + k + ' = ' + rows[k]);
+    audit('server', 'startup', 'mfa ' + (REQUIRE_MFA ? 'required' : 'optional') + ', tokens ' + (rows.token_lockdown_active ? 'locked out' : 'allowed') +
+      ', trust proxy ' + rows['trust_proxy (TRUST_PROXY)'], 'ok');
+  };
   const idleMs = () => cfg.session.idle_minutes * 60000;
   const maxMs = () => cfg.session.max_hours * 3600000;
   const isTrusted = (ip) => {
@@ -646,6 +695,10 @@ module.exports = function install(ctx) {
     for (const [k, v] of tickets) if (v.exp < t) tickets.delete(k);
     for (const [k, v] of hits) if (v.reset < t) hits.delete(k);
   };
+  logEnv();
+  applyConfig();
+  setInterval(applyConfig, 5000).unref();
+
   // Step-up: sensitive actions need a recent authenticator check on this session.
   try {
     if (!fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8').includes('_session: a.session')) {
