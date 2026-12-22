@@ -88,6 +88,22 @@ async function copyTemporarily(pw) {
 }
 
 function launcher(label, type, id, cls) {
+  const main = launcherBase(label, type, id, cls);
+  if (type !== 'filetransfer' || !UI.allowed('remote.connect')) return main;
+  const term = el('button', {
+    textContent: 'Terminal',
+    className: 'small ' + cls,
+    title: 'Open a command line on this device',
+    onclick: () => {
+      if (!SAFE_ID.test(id)) return msg('That device ID cannot go in a link.', true);
+      msg('Opening a terminal (the client will ask for the password)');
+      location.href = 'htdterm://' + encodeURIComponent(id);
+    }
+  });
+  return el('span', { style: 'display:contents' }, main, term);
+}
+
+function launcherBase(label, type, id, cls) {
   return el('button', {
     textContent: label,
     className: 'small ' + cls,
