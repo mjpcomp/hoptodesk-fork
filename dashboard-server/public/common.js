@@ -355,7 +355,7 @@
       if (!si || !si.success || !si.version) return;
       const v = String(si.version);
       const pretty = (x) => x.slice(0, 4) + '-' + x.slice(4, 6) + '-' + x.slice(6, 8) + ' #' + x.slice(8);
-      me.append(el('div', { className: 'note', style: 'margin-top:8px;font-size:11px', title: si.commit ? 'Commit ' + si.commit : '', textContent: 'Version ' + pretty(v) }));
+      me.append(el('div', { className: 'note', style: 'margin-top:8px;font-size:11px;color:inherit;opacity:.75', title: si.commit ? 'Commit ' + si.commit : '', textContent: 'Version ' + pretty(v) }));
       const u = si.update;
       if (u && u.available) {
         me.append(el('div', { className: 'pill warn', style: 'margin-top:4px', textContent: 'Update available: ' + pretty(String(u.latest)) }));
