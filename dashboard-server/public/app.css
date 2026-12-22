@@ -103,3 +103,8 @@ details summary{cursor:pointer;color:var(--muted);margin:4px 0}
 .toast{background:#111827;color:#fff;padding:10px 14px;border-radius:10px;box-shadow:0 6px 20px rgba(0,0,0,.2);max-width:380px}
 .toast.bad{background:#991b1b}
 @media (max-width:800px){.shell{flex-direction:column}.side{width:auto;height:auto;position:static;flex-direction:row;flex-wrap:wrap;align-items:center;gap:8px}.side nav{display:flex;gap:4px;flex-wrap:wrap}.me{margin:0 0 0 auto;border:0;padding:0}#page,.top{padding-left:14px;padding-right:14px}}
+
+.grouphead td{padding:8px 12px;background:var(--soft);border-bottom:1px solid var(--line)}
+.grouphead .gh{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.bsout{white-space:pre-wrap;word-break:break-word;max-height:360px;overflow:auto;background:var(--soft);border:1px solid var(--line);border-radius:10px;padding:10px;margin:8px 0;font-size:12px}
+.bsscroll{max-height:360px;overflow:auto;border:1px solid var(--line);border-radius:10px;margin:8px 0}

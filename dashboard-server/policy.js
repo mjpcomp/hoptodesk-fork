@@ -64,7 +64,7 @@ module.exports = function install({ db, nsp, adminActions, parse, now }) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS policy_groups (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, policy TEXT NOT NULL DEFAULT '{}');
-    CREATE TABLE IF NOT EXISTS device_group_map (device_id TEXT PRIMARY KEY, group_id INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS device_group_map (device_id TEXT NOT NULL, group_id INTEGER NOT NULL, PRIMARY KEY (device_id, group_id));
     CREATE TABLE IF NOT EXISTS device_policy (device_id TEXT PRIMARY KEY, policy TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS device_secrets (device_id TEXT PRIMARY KEY, password_enc TEXT NOT NULL, status TEXT NOT NULL, updated_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS audit (
@@ -72,6 +72,25 @@ module.exports = function install({ db, nsp, adminActions, parse, now }) {
       action TEXT, detail TEXT, result TEXT
     );
   `);
+
+  // A device can be in several groups. Older databases allowed one group per device: convert them once.
+  {
+    const pkCols = db.prepare('PRAGMA table_info(device_group_map)').all().filter((c) => c.pk > 0);
+    if (pkCols.length === 1) {
+      try {
+        db.exec(`BEGIN;
+          ALTER TABLE device_group_map RENAME TO device_group_map_old;
+          CREATE TABLE device_group_map (device_id TEXT NOT NULL, group_id INTEGER NOT NULL, PRIMARY KEY (device_id, group_id));
+          INSERT OR IGNORE INTO device_group_map (device_id, group_id) SELECT device_id, group_id FROM device_group_map_old;
+          DROP TABLE device_group_map_old;
+          COMMIT;`);
+        console.log('[groups] devices can now belong to several groups (existing assignments kept)');
+      } catch (e) {
+        try { db.exec('ROLLBACK'); } catch (x) { /* nothing was open */ }
+        throw e;
+      }
+    }
+  }
 
   const audit = (user, deviceId, action, detail, result) => {
     db.prepare('INSERT INTO audit (at, user, device_id, action, detail, result) VALUES (?,?,?,?,?,?)')
@@ -100,11 +119,39 @@ module.exports = function install({ db, nsp, adminActions, parse, now }) {
     .run(key, JSON.stringify(val));
   const getGlobal = () => Object.assign({ policy: {}, allow_group_override: true, locked_keys: [] }, getJson('global_policy', {}));
 
+  // Several groups: the stricter setting wins. A deny or force switch is on if any group turns it on.
+  // Numbers: the longest approval countdown and retention, the shortest non-zero session timeout.
+  function mergeGroups(list) {
+    const out = {};
+    for (const p of list) {
+      for (const [k, v] of Object.entries(p)) {
+        const item = BY_KEY.get(k);
+        if (!item) {
+          if (!(k in out)) out[k] = v;
+        } else if (item.type === 'int') {
+          if (!(k in out)) out[k] = v;
+          else if (k === 'session_timeout') out[k] = out[k] === 0 ? v : (v === 0 ? out[k] : Math.min(out[k], v));
+          else out[k] = Math.max(out[k], v);
+        } else {
+          out[k] = out[k] === true || v === true;
+        }
+      }
+    }
+    return out;
+  }
+
+  const groupsOfDevice = (id) => db.prepare(`SELECT g.id AS id, g.name AS name, g.policy AS policy
+    FROM device_group_map m JOIN policy_groups g ON g.id = m.group_id WHERE m.device_id = ? ORDER BY g.name`).all(id);
+
   function layers(id) {
-    const m = db.prepare('SELECT group_id FROM device_group_map WHERE device_id = ?').get(id);
-    const grp = m ? db.prepare('SELECT policy FROM policy_groups WHERE id = ?').get(m.group_id) : null;
+    const grp = groupsOfDevice(id);
     const dev = db.prepare('SELECT policy FROM device_policy WHERE device_id = ?').get(id);
-    return { global: getGlobal(), group: grp ? (parse(grp.policy) || {}) : {}, device: dev ? (parse(dev.policy) || {}) : {} };
+    return {
+      global: getGlobal(),
+      group: mergeGroups(grp.map((g) => parse(g.policy) || {})),
+      groups: grp.map((g) => ({ id: g.id, name: g.name })),
+      device: dev ? (parse(dev.policy) || {}) : {}
+    };
   }
 
   function effective(id) {
@@ -184,18 +231,64 @@ module.exports = function install({ db, nsp, adminActions, parse, now }) {
     return { success: true, applied: applyMany(members) };
   };
 
+  const groupExists = (gid) => Number.isInteger(gid) && !!db.prepare('SELECT 1 AS x FROM policy_groups WHERE id = ?').get(gid);
+  const groupList = (id) => groupsOfDevice(id).map((g) => ({ id: g.id, name: g.name }));
+  const respond = (id) => ({ success: true, delivered: apply(id), effective: effective(id), groups: groupList(id) });
+  // Unrestricted admins may change every membership; restricted admins only memberships in their own groups.
+  const mayTouch = (i, gid) => !i._admin || i._admin.scope.all || i._admin.scope.groups.has(Number(gid));
+  const manyIds = (i) => (Array.isArray(i.device_ids) ? [...new Set(i.device_ids.map(String))].filter(deviceExists) : []);
+
+  adminActions.addDeviceToGroup = (i) => {
+    const id = String(i.device_id || '');
+    const gid = Number(i.group_id);
+    if (!deviceExists(id)) return { success: false, code: 'not_found' };
+    if (!groupExists(gid)) return { success: false, error: 'group not found' };
+    db.prepare('INSERT OR IGNORE INTO device_group_map (device_id, group_id) VALUES (?,?)').run(id, gid);
+    audit(i._user, id, 'add_device_group', String(gid), 'ok');
+    return respond(id);
+  };
+
+  adminActions.removeDeviceFromGroup = (i) => {
+    const id = String(i.device_id || '');
+    const gid = Number(i.group_id);
+    if (!deviceExists(id)) return { success: false, code: 'not_found' };
+    db.prepare('DELETE FROM device_group_map WHERE device_id = ? AND group_id = ?').run(id, gid);
+    audit(i._user, id, 'remove_device_group', String(gid), 'ok');
+    return respond(id);
+  };
+
+  adminActions.addDevicesToGroup = (i) => {
+    const gid = Number(i.group_id);
+    if (!groupExists(gid)) return { success: false, error: 'group not found' };
+    const ids = manyIds(i);
+    for (const id of ids) db.prepare('INSERT OR IGNORE INTO device_group_map (device_id, group_id) VALUES (?,?)').run(id, gid);
+    audit(i._user, '', 'add_devices_group', ids.length + ' devices to group ' + gid, 'ok');
+    return { success: true, changed: ids.length, applied: applyMany(ids) };
+  };
+
+  adminActions.removeDevicesFromGroup = (i) => {
+    const gid = Number(i.group_id);
+    const ids = manyIds(i);
+    for (const id of ids) db.prepare('DELETE FROM device_group_map WHERE device_id = ? AND group_id = ?').run(id, gid);
+    audit(i._user, '', 'remove_devices_group', ids.length + ' devices from group ' + gid, 'ok');
+    return { success: true, changed: ids.length, applied: applyMany(ids) };
+  };
+
+  // Older single-group call: replaces the memberships the caller may change with one group, or clears them.
   adminActions.setDeviceGroup = (i) => {
     const id = String(i.device_id || '');
     if (!deviceExists(id)) return { success: false, code: 'not_found' };
-    if (i.group_id === null || i.group_id === undefined || i.group_id === '') {
-      db.prepare('DELETE FROM device_group_map WHERE device_id = ?').run(id);
-    } else {
-      const gid = Number(i.group_id);
-      if (!db.prepare('SELECT 1 AS x FROM policy_groups WHERE id = ?').get(gid)) return { success: false, error: 'group not found' };
-      db.prepare('INSERT INTO device_group_map (device_id, group_id) VALUES (?,?) ON CONFLICT(device_id) DO UPDATE SET group_id = excluded.group_id').run(id, gid);
+    let gid = null;
+    if (!(i.group_id === null || i.group_id === undefined || i.group_id === '')) {
+      gid = Number(i.group_id);
+      if (!groupExists(gid)) return { success: false, error: 'group not found' };
     }
+    for (const r of db.prepare('SELECT group_id FROM device_group_map WHERE device_id = ?').all(id)) {
+      if (r.group_id !== gid && mayTouch(i, r.group_id)) db.prepare('DELETE FROM device_group_map WHERE device_id = ? AND group_id = ?').run(id, r.group_id);
+    }
+    if (gid !== null) db.prepare('INSERT OR IGNORE INTO device_group_map (device_id, group_id) VALUES (?,?)').run(id, gid);
     audit(i._user, id, 'set_device_group', String(i.group_id), 'ok');
-    return { success: true, delivered: apply(id), effective: effective(id) };
+    return respond(id);
   };
 
   // Per-device override layer. An empty policy clears the override.
@@ -223,12 +316,17 @@ module.exports = function install({ db, nsp, adminActions, parse, now }) {
   adminActions.getDevices = async (i) => {
     const r = await baseGetDevices(i);
     if (!r.success) return r;
-    const gm = new Map(db.prepare('SELECT m.device_id AS device_id, g.id AS id, g.name AS name FROM device_group_map m JOIN policy_groups g ON g.id = m.group_id').all().map((x) => [x.device_id, x]));
+    const gm = new Map();
+    for (const x of db.prepare('SELECT m.device_id AS device_id, g.id AS id, g.name AS name FROM device_group_map m JOIN policy_groups g ON g.id = m.group_id ORDER BY g.name').all()) {
+      if (!gm.has(x.device_id)) gm.set(x.device_id, []);
+      gm.get(x.device_id).push({ id: x.id, name: x.name });
+    }
     const pw = new Map(db.prepare('SELECT device_id, status FROM device_secrets').all().map((x) => [x.device_id, x.status]));
     for (const d of r.devices) {
-      const g = gm.get(d.device_id);
-      d.group_id = g ? g.id : null;
-      d.group_name = g ? g.name : null;
+      const gs = gm.get(d.device_id) || [];
+      d.groups = gs;
+      d.group_id = gs.length ? gs[0].id : null;
+      d.group_name = gs.length ? gs.map((g) => g.name).join(', ') : null;
       d.password_status = pw.get(d.device_id) || null;
     }
     return r;

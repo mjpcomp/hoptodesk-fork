@@ -14,6 +14,7 @@
 <input id='q' placeholder='Search name, ID, OS, IP, group, tags, notes'>
 <select id='status'><option value=''>All</option><option value='online'>Online</option><option value='offline'>Offline</option></select>
 <select id='gfilter'><option value=''>All groups</option><option value='none'>No group</option></select>
+<select id='view' title='How to list devices'><option value='list'>One list</option><option value='groups'>By group</option></select>
 <button id='refresh' class='alt'>Refresh</button>
 <span class='grow'></span>
 <span id='count' class='note'></span>
@@ -152,19 +153,40 @@ function passwordCell(dev) {
   return td;
 }
 
+const viewMode = () => ($('#view') ? $('#view').value : 'list');
+let collapsed = new Set();
+try { collapsed = new Set(JSON.parse(localStorage.getItem('dev_collapsed') || '[]')); } catch (e) { collapsed = new Set(); }
+
+async function changeGroup(action, dev, gid) {
+  const r = await api(action, { device_id: dev.device_id, group_id: gid });
+  if (r.success) msg('Groups updated and policy applied.');
+  else msg('Failed: ' + (r.error || r.code), true);
+  load(true);
+}
+
 function groupCell(dev) {
-  const sel = el('select');
-  sel.append(el('option', { value: '', textContent: 'No group' }));
-  for (const g of groups) sel.append(el('option', { value: String(g.id), textContent: g.name }));
-  sel.value = dev.group_id == null ? '' : String(dev.group_id);
-  sel.disabled = !UI.allowed('policy.assign');
-  sel.onchange = async () => {
-    const r = await api('setDeviceGroup', { device_id: dev.device_id, group_id: sel.value === '' ? null : Number(sel.value) });
-    if (r.success) msg('Group updated and policy applied.');
-    else msg('Failed: ' + (r.error || r.code), true);
-    load(true);
-  };
-  return el('td', {}, sel);
+  const td = el('td');
+  const can = UI.allowed('policy.assign');
+  const mine = dev.groups || [];
+  const box = el('div', { className: 'tags' });
+  if (!mine.length) box.append(el('span', { className: 'note', textContent: 'No group' }));
+  for (const g of mine) {
+    const pill = el('span', { className: 'tagpill', textContent: g.name, title: 'Show only this group', onclick: () => { $('#gfilter').value = String(g.id); render(); } });
+    if (can) pill.append(el('b', { textContent: 'x', title: 'Remove from ' + g.name, onclick: (ev) => { ev.stopPropagation(); changeGroup('removeDeviceFromGroup', dev, g.id); } }));
+    box.append(pill);
+  }
+  td.append(box);
+  if (can) {
+    const rest = groups.filter((g) => !mine.some((m) => m.id === g.id));
+    if (rest.length) {
+      const sel = el('select', { title: 'Add this device to another group' });
+      sel.append(el('option', { value: '', textContent: '+ Add to group' }));
+      for (const g of rest) sel.append(el('option', { value: String(g.id), textContent: g.name }));
+      sel.onchange = () => { if (sel.value) changeGroup('addDeviceToGroup', dev, Number(sel.value)); };
+      td.append(sel);
+    }
+  }
+  return td;
 }
 
 function sorted(list) {
@@ -186,7 +208,8 @@ function filtered() {
   return devices.filter((d) => {
     if (st === 'online' && !d.online) return false;
     if (st === 'offline' && d.online) return false;
-    if (gf === 'none' ? d.group_id != null : (gf !== '' && String(d.group_id) !== gf)) return false;
+    const gl = d.groups || [];
+    if (gf === 'none' ? gl.length > 0 : (gf !== '' && !gl.some((g) => String(g.id) === gf))) return false;
     if (!q) return true;
     return [d.device_id, d.name, d.computer_name, d.os, d.local_ip, d.group_name, d.note, (d.tags || []).join(' ')].some((v) => String(v || '').toLowerCase().includes(q));
   });
@@ -207,11 +230,12 @@ function syncSelection() {
   const b = $('#bulkpw');
   b.textContent = selected.size ? 'Set password for ' + selected.size + ' selected' : 'Set password for selected';
   b.disabled = selected.size === 0;
+  for (const g of document.querySelectorAll('.grpsel')) g.disabled = selected.size === 0;
 }
 
 function selectCell(dev) {
   const td = el('td');
-  if (!UI.allowed('passwords.manage')) return td;
+  if (!UI.allowed('passwords.manage') && !UI.allowed('policy.assign')) return td;
   const cb = el('input', { type: 'checkbox', checked: selected.has(dev.device_id) });
   cb.onchange = () => {
     if (cb.checked) selected.add(dev.device_id); else selected.delete(dev.device_id);
@@ -373,6 +397,165 @@ function chartRows(ses) {
 const fld = (label, ...kids) => el('div', { className: 'field' }, el('label', { textContent: label }), ...kids);
 const cardx = (title, ...kids) => el('div', { className: 'cardx' }, el('h3', { textContent: title }), ...kids);
 
+const BS_READ = [
+  ['get_system_info', 'System information'], ['disk_usage', 'Disk usage'], ['list_processes', 'Running processes'], ['network_info', 'Network details'],
+  ['get_service_logs', 'HopToDesk service log'], ['ping_test', 'Ping a host'], ['installed_software', 'Installed software'], ['get_security_posture', 'Security posture'],
+  ['list_services', 'Windows services'], ['get_event_logs', 'Event logs'], ['get_connection_history', 'Connection history']
+];
+const BS_WRITE = [
+  ['restart_hoptodesk', 'Restart HopToDesk'], ['kill_process', 'End a process'], ['flush_dns', 'Flush the DNS cache'], ['reboot_device', 'Reboot the device'],
+  ['shutdown_device', 'Shut the device down'], ['clear_temp_files', 'Clear temporary files'], ['run_update_check', 'Check for updates'], ['update_client', 'Update HopToDesk'], ['restart_service', 'Restart a service']
+];
+const BS_FIELDS = {
+  list_processes: ['limit', 'sort_by'], get_service_logs: ['lines'], ping_test: ['host'], installed_software: ['limit'], list_services: ['limit'],
+  get_event_logs: ['log', 'level', 'count', 'days'], get_connection_history: ['days', 'limit'], kill_process: ['pid', 'process_name']
+};
+const BS_LABEL = {
+  limit: 'Max rows', sort_by: 'Sort by', lines: 'Lines', host: 'Host or address', log: 'Log name', level: 'Level', count: 'Count', days: 'Days back', pid: 'Process ID', process_name: 'Process name'
+};
+const BS_HINT = { restart_service: 'Needs the service in the advanced arguments below, for example {"name":"Spooler"}.' };
+
+function bsRender(out) {
+  const box = el('div');
+  if (!out || !out.success) {
+    box.append(el('div', { className: 'note', textContent: 'Failed: ' + ((out && (out.error || out.code)) || 'no answer from the device') }));
+    return box;
+  }
+  const data = Object.assign({}, out);
+  delete data.success;
+  if (typeof data.text === 'string' && Object.keys(data).length === 1) {
+    box.append(el('pre', { className: 'bsout', textContent: data.text.slice(0, 20000) }));
+    return box;
+  }
+  const scalars = [];
+  const tables = [];
+  for (const [k, v] of Object.entries(data)) {
+    if (Array.isArray(v) && v.length && v.every((x) => x && typeof x === 'object' && !Array.isArray(x))) tables.push([k, v]);
+    else if (Array.isArray(v)) scalars.push([labelOf(k), v.map(String).join(', ')]);
+    else if (v && typeof v === 'object') for (const [a, b] of flat(v, k, [], 0, false)) scalars.push([labelOf(a), b]);
+    else if (v != null && v !== '') scalars.push([labelOf(k), String(v)]);
+  }
+  if (scalars.length) box.append(kvTable(scalars));
+  for (const [k, rows] of tables) {
+    const cols = [];
+    for (const r of rows.slice(0, 50)) for (const c of Object.keys(r)) if (!cols.includes(c) && cols.length < 8) cols.push(c);
+    const t = el('table');
+    t.append(el('tr', {}, ...cols.map((c) => el('th', { textContent: labelOf(c) }))));
+    for (const r of rows.slice(0, 300)) {
+      t.append(el('tr', {}, ...cols.map((c) => el('td', { textContent: r[c] == null ? '' : (typeof r[c] === 'object' ? JSON.stringify(r[c]) : String(r[c])).slice(0, 300) }))));
+    }
+    box.append(el('h3', { textContent: labelOf(k) + ' (' + rows.length + ')' }), el('div', { className: 'bsscroll' }, t));
+    if (rows.length > 300) box.append(el('div', { className: 'note', textContent: 'Showing the first 300 rows.' }));
+  }
+  box.append(el('details', {}, el('summary', { textContent: 'Raw response' }), el('pre', { className: 'bsout', textContent: JSON.stringify(out, null, 2).slice(0, 20000) })));
+  return box;
+}
+
+function backstageCard(id, getDev) {
+  if (!UI.allowed('backstage.read')) return null;
+  const canWrite = UI.allowed('backstage.write');
+  const sel = el('select');
+  const gr = el('optgroup', { label: 'Read only' });
+  for (const [k, l] of BS_READ) gr.append(el('option', { value: k, textContent: l }));
+  sel.append(gr);
+  if (canWrite) {
+    const gw = el('optgroup', { label: 'Changes the device' });
+    for (const [k, l] of BS_WRITE) gw.append(el('option', { value: k, textContent: l }));
+    sel.append(gw);
+  }
+  const fieldsBox = el('div', { className: 'row2' });
+  let inputs = {};
+  const hint = el('div', { className: 'note' });
+  const drawFields = () => {
+    inputs = {};
+    fieldsBox.replaceChildren();
+    for (const f of (BS_FIELDS[sel.value] || [])) {
+      inputs[f] = el('input', { placeholder: BS_LABEL[f] || f, title: BS_LABEL[f] || f });
+      fieldsBox.append(inputs[f]);
+    }
+    hint.textContent = BS_HINT[sel.value] || '';
+  };
+  sel.onchange = drawFields;
+  drawFields();
+  const adv = el('textarea', { placeholder: '{"name":"value"}', rows: 2 });
+  const status = el('div', { className: 'note' });
+  const out = el('div');
+  const btn = el('button', { className: 'small', textContent: 'Run', onclick: async () => {
+    const dev = getDev();
+    if (!dev.online) return msg('This device is offline. Backstage needs it online.', true);
+    const op = sel.value;
+    const write = BS_WRITE.some(([k]) => k === op);
+    if (write && !confirm(BS_WRITE.find(([k]) => k === op)[1] + ' on ' + (dev.name || dev.computer_name || dev.device_id) + '?')) return;
+    const params = { device_id: dev.device_id, operation: op };
+    for (const [k, node] of Object.entries(inputs)) if (node.value.trim() !== '') params[k] = node.value.trim();
+    if (adv.value.trim()) {
+      try { params.args = JSON.parse(adv.value); } catch (err) { return msg('The advanced arguments are not valid JSON.', true); }
+    }
+    if (write) params.confirm = true;
+    btn.disabled = true;
+    status.textContent = 'Running...';
+    out.replaceChildren();
+    try {
+      const r = await api('backstage', params);
+      status.textContent = r.success ? 'Done.' : '';
+      out.replaceChildren(bsRender(r));
+    } catch (err) {
+      status.textContent = '';
+      msg('Backstage failed: ' + err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  } });
+
+  const parts = [
+    el('div', { className: 'row2' }, sel, btn),
+    fieldsBox, hint,
+    el('details', {}, el('summary', { textContent: 'Advanced arguments (JSON)' }), adv),
+    status, out
+  ];
+
+  if (UI.allowed('backstage.command')) {
+    const cmd = el('input', { placeholder: 'Command to run on the device', size: 40 });
+    const tmo = el('input', { type: 'number', min: 1, max: 120, value: 30, title: 'Seconds to wait', style: 'width:80px' });
+    const cout = el('div');
+    const cbtn = el('button', { className: 'small danger', textContent: 'Run command', onclick: async () => {
+      const dev = getDev();
+      if (!dev.online) return msg('This device is offline.', true);
+      if (!cmd.value.trim()) return;
+      if (!confirm('Run this command on ' + (dev.name || dev.computer_name || dev.device_id) + '?\n\n' + cmd.value)) return;
+      cbtn.disabled = true;
+      cout.replaceChildren(el('div', { className: 'note', textContent: 'Running...' }));
+      try {
+        const r = await api('runCommand', { device_id: dev.device_id, command: cmd.value, timeout: Number(tmo.value) || 30, confirm: true });
+        cout.replaceChildren(bsRender(r));
+      } catch (err) {
+        cout.replaceChildren();
+        msg('Command failed: ' + err.message, true);
+      } finally {
+        cbtn.disabled = false;
+      }
+    } });
+    parts.push(el('details', {}, el('summary', { textContent: 'Run a command (advanced)' }),
+      el('div', { className: 'row2' }, cmd, tmo, cbtn), cout));
+  }
+
+  if (UI.allowed('audit.view')) {
+    const aout = el('div');
+    parts.push(el('details', {}, el('summary', { textContent: 'Recent backstage activity on this device' }),
+      el('button', { className: 'small alt', textContent: 'Load', onclick: async () => {
+        const r = await api('getAudit', { device_id: id, per_page: 200 });
+        if (!r.success) return msg('Could not load activity: ' + (r.error || r.code), true);
+        const rows = (r.audit || []).filter((x) => ['backstage', 'run_command', 'mcp'].includes(x.action)).slice(0, 50);
+        if (!rows.length) return aout.replaceChildren(el('div', { className: 'note', textContent: 'Nothing yet.' }));
+        const t = el('table');
+        t.append(el('tr', {}, ...['When', 'Who', 'Action', 'Detail', 'Result'].map((h) => el('th', { textContent: h }))));
+        for (const x of rows) t.append(el('tr', {}, el('td', { textContent: UI.when(x.at) }), el('td', { textContent: x.user }), el('td', { textContent: x.action }), el('td', { textContent: x.detail }), el('td', { textContent: x.result })));
+        aout.replaceChildren(el('div', { className: 'bsscroll' }, t));
+      } }), aout));
+  }
+  return cardx('Backstage (remote diagnostics)', ...parts);
+}
+
 function buildDetail(dev0) {
   const id = dev0.device_id;
   const e = { dev: dev0, ses: [], sesOk: false, touched: false, tags: (dev0.tags || []).slice() };
@@ -444,7 +627,7 @@ function buildDetail(dev0) {
     fld('Notes', area, meta, noteBtn),
     wake));
   const right = el('div', {}, cardx('Connection info', infoSlot, usageSlot, moreSlot));
-  e.root = el('div', { className: 'detail-box' }, el('div', { className: 'grid2' }, left, right), cardx('Session log (remote sessions, last 7 days)', chartSlot));
+  e.root = el('div', { className: 'detail-box' }, el('div', { className: 'grid2' }, left, right), cardx('Session log (remote sessions, last 7 days)', chartSlot), backstageCard(id, () => e.dev));
 
   e.update = (d) => {
     e.dev = d;
@@ -491,39 +674,83 @@ function toggle(id) {
   render();
 }
 
+function deviceRow(dev, body, shown) {
+  const id = dev.device_id;
+  const open = expanded.has(id);
+  const stText = dev.in_session ? 'In session' : (dev.online ? 'Online' : 'Offline');
+  const st = el('td', {}, el('span', { className: 'pill ' + (dev.in_session ? 'info' : (dev.online ? 'ok' : '')), textContent: stText }));
+  if (!dev.online) st.append(el('div', { className: 'note', textContent: UI.ago(dev.last_seen) }));
+  const name = el('td', {},
+    el('div', {}, el('span', { className: 'chev', textContent: open ? '▾' : '▸', onclick: () => toggle(id) }), el('span', { className: 'link', textContent: dev.name || dev.computer_name || id, onclick: () => toggle(id) })),
+    el('div', { className: 'note', textContent: id + (dev.os ? ' | ' + dev.os : '') }));
+  if ((dev.tags || []).length) {
+    const tb = el('div', { className: 'tags' });
+    for (const t of dev.tags) tb.append(el('span', { className: 'tagpill', textContent: t, onclick: () => { $('#q').value = t; render(); } }));
+    name.append(tb);
+  }
+  if (dev.note) name.append(el('div', { className: 'snippet', textContent: dev.note, title: dev.note }));
+  const act = el('td');
+  if (SAFE_ID.test(String(id))) {
+    if (UI.allowed('remote.connect')) act.append(launcher('Connect', 'connect', id, ''));
+    if (UI.allowed('remote.files')) act.append(launcher('Files', 'filetransfer', id, 'alt'));
+  }
+  body.append(el('tr', {}, selectCell(dev), st, name, el('td', { textContent: health(dev.heartbeat) }), groupCell(dev), passwordCell(dev), act));
+  if (open && details.has(id) && !shown.has(id)) {
+    shown.add(id);
+    const e = details.get(id);
+    e.update(dev);
+    body.append(el('tr', { className: 'detail' }, el('td', { colSpan: 7 }, e.root)));
+  }
+}
+
+function sectionHead(s, isOpen) {
+  const online = s.items.filter((d) => d.online).length;
+  const toggleSection = () => {
+    if (collapsed.has(s.key)) collapsed.delete(s.key); else collapsed.add(s.key);
+    try { localStorage.setItem('dev_collapsed', JSON.stringify([...collapsed])); } catch (e) { /* storage full */ }
+    render();
+  };
+  const row = el('div', { className: 'gh' },
+    el('span', { className: 'link', textContent: (isOpen ? '▾ ' : '▸ ') + s.title, onclick: toggleSection }),
+    el('span', { className: 'note', textContent: s.items.length + ' device' + (s.items.length === 1 ? '' : 's') + ', ' + online + ' online' }),
+    el('span', { className: 'grow' }));
+  if (s.group && UI.allowed('policy.assign')) {
+    const act = async (action, verb) => {
+      const r = await api(action, { device_ids: [...selected], group_id: s.group.id });
+      if (r.success) { msg(verb + ' ' + r.changed + ' device' + (r.changed === 1 ? '' : 's') + '.'); selected.clear(); } else msg('Failed: ' + (r.error || r.code), true);
+      load(true);
+    };
+    row.append(
+      el('button', { className: 'small alt grpsel', textContent: 'Add selected here', disabled: selected.size === 0, onclick: () => act('addDevicesToGroup', 'Added') }),
+      el('button', { className: 'small alt grpsel', textContent: 'Remove selected', disabled: selected.size === 0, onclick: () => act('removeDevicesFromGroup', 'Removed') }));
+  }
+  return el('tr', { className: 'grouphead' }, el('td', { colSpan: 7 }, row));
+}
+
 function render() {
   markSort();
   const body = $('#rows');
   body.replaceChildren();
   const list = visible();
-  for (const dev of list) {
-    const id = dev.device_id;
-    const open = expanded.has(id);
-    const stText = dev.in_session ? 'In session' : (dev.online ? 'Online' : 'Offline');
-    const st = el('td', {}, el('span', { className: 'pill ' + (dev.in_session ? 'info' : (dev.online ? 'ok' : '')), textContent: stText }));
-    if (!dev.online) st.append(el('div', { className: 'note', textContent: UI.ago(dev.last_seen) }));
-    const name = el('td', {},
-      el('div', {}, el('span', { className: 'chev', textContent: open ? '▾' : '▸', onclick: () => toggle(id) }), el('span', { className: 'link', textContent: dev.name || dev.computer_name || id, onclick: () => toggle(id) })),
-      el('div', { className: 'note', textContent: id + (dev.os ? ' | ' + dev.os : '') }));
-    if ((dev.tags || []).length) {
-      const tb = el('div', { className: 'tags' });
-      for (const t of dev.tags) tb.append(el('span', { className: 'tagpill', textContent: t, onclick: () => { $('#q').value = t; render(); } }));
-      name.append(tb);
+  const shown = new Set();
+  if (viewMode() === 'groups') {
+    const gf = $('#gfilter').value;
+    const filtering = !!($('#q').value.trim() || $('#status').value);
+    const sections = groups.map((g) => ({ key: String(g.id), title: g.name, group: g, items: list.filter((d) => (d.groups || []).some((x) => x.id === g.id)) }));
+    sections.push({ key: 'none', title: 'No group', group: null, items: list.filter((d) => !(d.groups || []).length) });
+    for (const s of sections) {
+      if (gf && gf !== 'none' && s.key !== gf) continue;
+      if (gf === 'none' && s.key !== 'none') continue;
+      if (!s.items.length && (filtering || !s.group)) continue;
+      const isOpen = !collapsed.has(s.key);
+      body.append(sectionHead(s, isOpen));
+      if (isOpen) for (const dev of s.items) deviceRow(dev, body, shown);
     }
-    if (dev.note) name.append(el('div', { className: 'snippet', textContent: dev.note, title: dev.note }));
-    const act = el('td');
-    if (SAFE_ID.test(String(id))) {
-      if (UI.allowed('remote.connect')) act.append(launcher('Connect', 'connect', id, ''));
-      if (UI.allowed('remote.files')) act.append(launcher('Files', 'filetransfer', id, 'alt'));
-    }
-    body.append(el('tr', {}, selectCell(dev), st, name, el('td', { textContent: health(dev.heartbeat) }), groupCell(dev), passwordCell(dev), act));
-    if (open && details.has(id)) {
-      const e = details.get(id);
-      e.update(dev);
-      body.append(el('tr', { className: 'detail' }, el('td', { colSpan: 7 }, e.root)));
-    }
+    if (!body.children.length) body.append(el('tr', {}, el('td', { colSpan: 7, className: 'note', textContent: 'No devices' })));
+  } else {
+    for (const dev of list) deviceRow(dev, body, shown);
+    if (!list.length) body.append(el('tr', {}, el('td', { colSpan: 7, className: 'note', textContent: 'No devices' })));
   }
-  if (!list.length) body.append(el('tr', {}, el('td', { colSpan: 7, className: 'note', textContent: 'No devices' })));
   $('#count').textContent = list.length + ' of ' + devices.length + ' devices' + (total > devices.length ? ' (first ' + devices.length + ' of ' + total + ' loaded)' : '');
   syncSelection();
 }
@@ -583,6 +810,8 @@ async function bulkPassword() {
   $('#q').oninput = render;
   $('#status').onchange = render;
   $('#gfilter').onchange = render;
+  $('#view').value = localStorage.getItem('dev_view') === 'groups' ? 'groups' : 'list';
+  $('#view').onchange = () => { localStorage.setItem('dev_view', $('#view').value); render(); };
   window.addEventListener('uiprefs', render);
   $('#selall').onchange = () => {
     const on = $('#selall').checked;

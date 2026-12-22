@@ -131,14 +131,12 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
   }
 
   const can = (a, perm) => a.perms.has('*') || a.perms.has(perm);
-  const groupOf = (id) => {
-    const r = db.prepare('SELECT group_id FROM device_group_map WHERE device_id = ?').get(String(id));
-    return r ? r.group_id : null;
-  };
+  const groupsOf = (id) => db.prepare('SELECT group_id FROM device_group_map WHERE device_id = ?').all(String(id)).map((r) => r.group_id);
+  // A device in several groups is visible to anyone who holds any one of them.
   const deviceAllowed = (a, id) => {
     if (a.scope.all) return true;
-    const g = groupOf(id);
-    return g === null ? a.scope.ungrouped : a.scope.groups.has(g);
+    const gs = groupsOf(id);
+    return gs.length === 0 ? a.scope.ungrouped : gs.some((g) => a.scope.groups.has(g));
   };
   const groupAllowed = (a, gid) => a.scope.all || a.scope.groups.has(Number(gid));
 
@@ -382,6 +380,10 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
     saveGroup: { perm: 'policy.groups', kind: 'group_save' },
     deleteGroup: { perm: 'policy.groups', kind: 'global' },
     setDeviceGroup: { perm: 'policy.assign', kind: 'assign' },
+    addDeviceToGroup: { perm: 'policy.assign', kind: 'assign_group' },
+    removeDeviceFromGroup: { perm: 'policy.assign', kind: 'assign_group' },
+    addDevicesToGroup: { perm: 'policy.assign', kind: 'assign_many' },
+    removeDevicesFromGroup: { perm: 'policy.assign', kind: 'assign_many' },
     setPolicy: { perm: 'policy.device', kind: 'device' },
     setNetwork: { perm: 'network.manage', kind: 'device_or_global' },
     getTicketSettings: { perm: 'tickets.settings', kind: 'global' },
@@ -429,6 +431,15 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
         const target = i.group_id;
         if (target === null || target === undefined || target === '') return a.scope.all || a.scope.ungrouped ? null : 'you cannot move devices to ungrouped';
         return groupAllowed(a, target) ? null : 'the target group is outside your scope';
+      }
+      case 'assign_group':
+        if (!deviceAllowed(a, devId)) return outDevice;
+        return groupAllowed(a, i.group_id) ? null : 'that group is outside your scope';
+      case 'assign_many': {
+        const ids = Array.isArray(i.device_ids) ? i.device_ids.map(String) : [];
+        if (!ids.length || ids.length > 500) return 'select between 1 and 500 devices';
+        if (!ids.every((x) => deviceAllowed(a, x))) return outDevice;
+        return groupAllowed(a, i.group_id) ? null : 'that group is outside your scope';
       }
       default: return null;
     }
