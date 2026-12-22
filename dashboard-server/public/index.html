@@ -645,7 +645,7 @@ function backstageCard(id, getDev) {
   const eLog = el('select');
   for (const v of ['System', 'Application']) eLog.append(el('option', { value: v, textContent: v }));
   const eLevel = el('select');
-  for (const [v, l] of [['', 'Errors and warnings'], ['error', 'Errors only'], ['all', 'Everything (with info)']]) eLevel.append(el('option', { value: v, textContent: l }));
+  for (const [v, l] of [['warning', 'Errors and warnings'], ['error', 'Errors only'], ['all', 'Everything (with info)']]) eLevel.append(el('option', { value: v, textContent: l }));
   const eCount = el('input', { type: 'number', min: 5, max: 500, value: 50, style: 'width:80px', title: 'How many entries' });
   const eLine = el('div', { className: 'note' });
   const eShow = el('select', { title: 'Narrow the loaded entries' });
