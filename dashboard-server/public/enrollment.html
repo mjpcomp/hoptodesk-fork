@@ -38,6 +38,7 @@ async function openTerminal(id) {
 async function loadWaiting() {
   const box = $('#waiting');
   const r = await api('listQuarantined');
+  if (window.refreshNavCounts) window.refreshNavCounts();
   box.replaceChildren();
   if (!r.success) return box.append(card(note('Not available: ' + (r.error || r.code))));
   const picked = new Set();

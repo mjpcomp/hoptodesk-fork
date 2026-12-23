@@ -338,7 +338,10 @@
     try { ME = await api('whoami'); } catch (e) { ME = null; }
     loadLogo();
     for (const n of NAV) {
-      if (n.id === active || (allowed(n.perm) && (!n.reviewer || (ME && ME.success && ME.reviewer)))) nav.append(el('a', { href: n.href, textContent: n.label, className: n.id === active ? 'on' : '' }));
+      if (n.id === active || (allowed(n.perm) && (!n.reviewer || (ME && ME.success && ME.reviewer)))) {
+        const badge = el('span', { id: 'navcount-' + n.id, hidden: true, style: 'margin-left:8px;padding:1px 8px;border-radius:10px;background:rgba(255,255,255,.25);font-size:12px;font-weight:600' });
+        nav.append(el('a', { href: n.href, className: n.id === active ? 'on' : '' }, el('span', { textContent: n.label }), badge));
+      }
     }
     if (ME && ME.success) {
       me.append(el('b', { textContent: ME.name }), ME.role + (ME.scope.all ? '' : ' (limited scope)'));
@@ -399,6 +402,26 @@
       checkWaiting();
       setInterval(checkWaiting, 60000);
     }
+    const setCount = (id, n, tip, warn) => {
+      const s = document.getElementById('navcount-' + id);
+      if (!s) return;
+      if (n == null) { s.hidden = true; return; }
+      s.textContent = String(n);
+      s.title = tip || '';
+      s.style.background = warn ? '#b45309' : 'rgba(255,255,255,.25)';
+      s.hidden = false;
+    };
+    const refreshCounts = () => {
+      if (!allowed('devices.view')) return null;
+      return api('getCounts').then((r) => {
+        if (!r || !r.success) return;
+        setCount('devices', r.devices, r.online + ' online of ' + r.devices);
+        setCount('enrollment', r.waiting > 0 ? r.waiting : null, r.waiting + ' waiting for approval', true);
+      }).catch(() => { /* the counts are optional */ });
+    };
+    window.refreshNavCounts = refreshCounts;
+    refreshCounts();
+    setInterval(refreshCounts, 30000);
     return ME;
   }
 

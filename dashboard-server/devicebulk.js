@@ -132,4 +132,32 @@ module.exports = function install({ db, sockets, adminActions, enrollment, now }
       return { success: true, sent: ok, requested: l.ids.length, problems: results.filter((x) => !x.ok).slice(0, 20).map((x) => ({ device_id: x.id, name: nameOf(x.id), error: x.error })) };
     };
   }
+
+  // Numbers for the sidebar: devices this admin can see, how many are online, and how many wait for approval.
+  adminActions.getCounts = (i) => {
+    const a = i._admin;
+    const groupsOf = new Map();
+    for (const r of db.prepare('SELECT device_id, group_id FROM device_group_map').all()) {
+      const k = String(r.device_id);
+      if (!groupsOf.has(k)) groupsOf.set(k, []);
+      groupsOf.get(k).push(r.group_id);
+    }
+    let devices = 0;
+    let online = 0;
+    let waiting = 0;
+    for (const r of db.prepare('SELECT device_id FROM devices').all()) {
+      const id = String(r.device_id);
+      const gs = groupsOf.get(id) || [];
+      const q = !!(enrollment && enrollment.isQuarantined(id));
+      let ok;
+      if (q) ok = !!a.reviewer;
+      else if (a.scope.all) ok = true;
+      else ok = gs.length === 0 ? a.scope.ungrouped : gs.some((g) => a.scope.groups.has(g));
+      if (!ok) continue;
+      devices++;
+      if (sockets.has(id)) online++;
+      if (q) waiting++;
+    }
+    return { success: true, devices, online, waiting };
+  };
 };

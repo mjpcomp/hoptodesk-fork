@@ -32,7 +32,7 @@
   const list = (ids) => ids.slice(0, 10).map((id) => nameOf(id) + ' (' + id + ')').join('\n') + (ids.length > 10 ? '\nand ' + (ids.length - 10) + ' more' : '');
   const problems = (r) => (r.problems && r.problems.length
     ? ' ' + r.problems.slice(0, 5).map((p) => p.name + ': ' + (p.status || p.error) + (p.error && p.status ? ' (' + p.error + ')' : '')).join('; ') : '');
-  const finish = () => { selected.clear(); syncSelection(); load(true); };
+  const finish = () => { selected.clear(); syncSelection(); load(true); if (window.refreshNavCounts) window.refreshNavCounts(); };
 
   async function removeDevicesUi(ids) {
     if (!ids.length) return;
@@ -101,4 +101,26 @@
     for (const o of document.querySelectorAll('select.grpsel option')) if (o.value === String(q.id)) o.remove();
   };
   new MutationObserver(hideQuarantineOption).observe(document.body, { childList: true, subtree: true });
+
+  // The group filter shows how many devices each group holds.
+  const labelCounts = () => {
+    const sel = document.getElementById('gfilter');
+    if (!sel || !Array.isArray(devices)) return;
+    for (const o of sel.options) {
+      let base;
+      let n;
+      if (o.value === '') { base = 'All groups'; n = Math.max(Number(total) || 0, devices.length); }
+      else if (o.value === 'none') { base = 'No group'; n = devices.filter((d) => !(d.groups || []).length).length; }
+      else {
+        const g = groups.find((x) => String(x.id) === o.value);
+        if (!g) continue;
+        base = g.name;
+        n = devices.filter((d) => (d.groups || []).some((x) => String(x.id) === o.value)).length;
+      }
+      const t = base + ' (' + n + ')';
+      if (o.textContent !== t) o.textContent = t;
+    }
+  };
+  new MutationObserver(labelCounts).observe(document.body, { childList: true, subtree: true });
+  labelCounts();
 })();
