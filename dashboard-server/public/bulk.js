@@ -8,14 +8,22 @@
     reboot_device: { label: 'Reboot', perm: 'backstage.write', strong: true },
     shutdown_device: { label: 'Shut down', perm: 'backstage.write', strong: true },
     wake: { label: 'Wake', perm: 'devices.wake' },
+    quarantine: { label: 'Send to quarantine', perm: 'policy.assign', reviewer: true },
     remove: { label: 'Remove from dashboard', perm: 'devices.delete', strong: true }
   };
   const sel = document.getElementById('bulkact');
   if (!sel) return;
   for (const [key, a] of Object.entries(ACTIONS)) {
-    if (UI.allowed(a.perm)) sel.append(UI.el('option', { value: key, textContent: a.label }));
+    if (!a.reviewer && UI.allowed(a.perm)) sel.append(UI.el('option', { value: key, textContent: a.label }));
   }
   if (sel.options.length < 2) sel.hidden = true;
+  if (UI.allowed(ACTIONS.quarantine.perm)) {
+    UI.api('getEnrollmentStatus').then((r) => {
+      if (!r || !r.success || !r.reviewer) return;
+      sel.append(UI.el('option', { value: 'quarantine', textContent: ACTIONS.quarantine.label }));
+      sel.hidden = false;
+    }).catch(() => { /* the option is optional */ });
+  }
 
   const nameOf = (id) => {
     const d = devices.find((x) => x.device_id === id);
@@ -60,6 +68,13 @@
     const ids = [...selected];
     if (!a || !ids.length) return;
     if (key === 'remove') return removeDevicesUi(ids);
+    if (key === 'quarantine') {
+      if (!confirm('Send these ' + ids.length + ' device(s) to quarantine?\n\n' + list(ids) + '\n\nThey disappear for everyone except global admins and reviewers, and their groups are saved so you can restore them.')) return;
+      const q = await api('quarantineDevices', { device_ids: ids });
+      if (!q.success) return msg('Could not send them to quarantine: ' + (q.error || q.code), true);
+      msg(q.quarantined + ' device(s) sent to quarantine.' + (q.already ? ' ' + q.already + ' already there.' : ''));
+      return finish();
+    }
     let count = null;
     if (a.strong) {
       const typed = prompt(a.label + ' on ' + ids.length + ' device(s)?\n\n' + list(ids) + '\n\nOffline devices are skipped. Type ' + ids.length + ' to confirm.');
@@ -78,4 +93,12 @@
     else msg(a.label + ': ' + r.done + ' done, ' + r.failed + ' failed, ' + r.offline + ' offline.' + problems(r), r.failed > 0);
     load(true);
   };
+
+  // The quarantine group is not offered in any group menu.
+  const hideQuarantineOption = () => {
+    const q = groups.find((g) => g.quarantine);
+    if (!q) return;
+    for (const o of document.querySelectorAll('select.grpsel option')) if (o.value === String(q.id)) o.remove();
+  };
+  new MutationObserver(hideQuarantineOption).observe(document.body, { childList: true, subtree: true });
 })();

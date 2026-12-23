@@ -188,16 +188,17 @@ function groupCell(dev) {
   const td = el('td');
   const can = UI.allowed('policy.assign');
   const mine = dev.groups || [];
+  const qg = (gid) => !!(groups.find((x) => x.id === gid) || {}).quarantine;
   const box = el('div', { className: 'tags' });
   if (!mine.length) box.append(el('span', { className: 'note', textContent: 'No group' }));
   for (const g of mine) {
     const pill = el('span', { className: 'tagpill', textContent: g.name, title: 'Show only this group', onclick: () => { $('#gfilter').value = String(g.id); render(); } });
-    if (can) pill.append(el('b', { textContent: 'x', title: 'Remove from ' + g.name, onclick: (ev) => { ev.stopPropagation(); changeGroup('removeDeviceFromGroup', dev, g.id); } }));
+    if (can && !qg(g.id)) pill.append(el('b', { textContent: 'x', title: 'Remove from ' + g.name, onclick: (ev) => { ev.stopPropagation(); changeGroup('removeDeviceFromGroup', dev, g.id); } }));
     box.append(pill);
   }
   td.append(box);
   if (can) {
-    const rest = groups.filter((g) => !mine.some((m) => m.id === g.id));
+    const rest = mine.some((m) => qg(m.id)) ? [] : groups.filter((g) => !g.quarantine && !mine.some((m) => m.id === g.id));
     if (rest.length) {
       const sel = el('select', { title: 'Add this device to another group' });
       sel.append(el('option', { value: '', textContent: '+ Add to group' }));

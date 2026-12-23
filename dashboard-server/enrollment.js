@@ -348,6 +348,64 @@ module.exports = function install({ db, sockets, adminActions, deviceActions, pa
     return { success: failed.length === 0, approved, failed };
   };
 
+  // The quarantine group is entered and left only through "Send to quarantine" and Approve, so the plain group actions refuse it.
+  const MSG_GROUP = 'the quarantine group cannot be assigned here. Use "Send to quarantine" in the Actions menu.';
+  const MSG_DEVICE = 'that device is in quarantine. Approve it from the New devices page first.';
+  const groupGuard = (i) => {
+    const qid = groupId();
+    const gids = [i.group_id, ...(Array.isArray(i.group_ids) ? i.group_ids : [])].filter((v) => v !== undefined && v !== null && v !== '');
+    if (gids.some((g) => Number(g) === qid)) return MSG_GROUP;
+    const ids = [i.device_id, ...(Array.isArray(i.device_ids) ? i.device_ids : [])].filter((v) => v !== undefined && v !== null && v !== '');
+    if (ids.some((d) => isQuarantined(d))) return MSG_DEVICE;
+    return null;
+  };
+  for (const name of ['addDeviceToGroup', 'removeDeviceFromGroup', 'setDeviceGroup', 'addDevicesToGroup', 'removeDevicesFromGroup']) {
+    const orig = adminActions[name];
+    if (typeof orig !== 'function') continue;
+    adminActions[name] = (i) => {
+      const why = groupGuard(i);
+      return why ? fail(why, { code: 'quarantine_group' }) : orig(i);
+    };
+  }
+
+  const baseListGroups = adminActions.listGroups;
+  if (typeof baseListGroups === 'function') {
+    adminActions.listGroups = async (i) => {
+      const r = await baseListGroups(i);
+      if (r && r.success && Array.isArray(r.groups)) {
+        const q = groupId();
+        r.groups = r.groups.map((g) => (g.id === q ? Object.assign({}, g, { quarantine: true }) : g));
+      }
+      return r;
+    };
+  }
+
+  adminActions.quarantineDevices = (i) => {
+    const a = i._admin;
+    if (!a || !a.reviewer) return fail('only global admins and the named reviewers can send devices to quarantine', { code: 'forbidden' });
+    const ids = [...new Set((Array.isArray(i.device_ids) ? i.device_ids : (i.device_id ? [i.device_id] : [])).map(String))];
+    if (!ids.length || ids.length > 200) return fail('select between 1 and 200 devices');
+    const inScope = (id) => {
+      if (a.scope.all) return true;
+      const gs = db.prepare('SELECT group_id FROM device_group_map WHERE device_id = ?').all(id).map((r) => r.group_id);
+      return gs.length === 0 ? a.scope.ungrouped : gs.some((g) => a.scope.groups.has(g));
+    };
+    for (const id of ids) {
+      if (!db.prepare('SELECT 1 AS x FROM devices WHERE device_id = ?').get(id)) return fail('unknown device ' + id);
+      if (!isQuarantined(id) && !inScope(id)) return fail('device ' + id + ' is outside your scope');
+    }
+    let moved = 0;
+    let already = 0;
+    for (const id of ids) {
+      if (isQuarantined(id)) { already++; continue; }
+      quarantine(id);
+      moved++;
+      audit(i._user, id, 'device_quarantined', 'sent to quarantine by ' + (i._user || 'an admin'), 'ok');
+      notify('device.quarantined', { device: deviceInfo(id), invite: { label: '' }, text: 'Device ' + id + ' was sent to quarantine by ' + (i._user || 'an admin') });
+    }
+    return { success: true, quarantined: moved, already };
+  };
+
   const baseGroupDelete = baseDeleteGroup;
   adminActions.deleteGroup = (i) => {
     if (baseGroupDelete && Number(i.id) === groupId() && (state().s.quarantine || state().set.size > 0)) {

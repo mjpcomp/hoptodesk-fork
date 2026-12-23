@@ -460,6 +460,7 @@ module.exports = function install({ db, auth, adminActions, parse, now, enrollme
     saveEnrollmentSettings: { perm: 'admins.manage', kind: 'global' },
     testEnrollmentWebhook: { perm: 'admins.manage', kind: 'global' },
     removeDevices: { perm: 'devices.delete', kind: 'custom' },
+    quarantineDevices: { perm: 'policy.assign', kind: 'custom' },
     backstageMany: { perm: 'backstage.write', kind: 'custom' },
     wakeDevices: { perm: 'devices.wake', kind: 'custom' },
     getGlobalPolicy: { perm: 'policy.view' },
