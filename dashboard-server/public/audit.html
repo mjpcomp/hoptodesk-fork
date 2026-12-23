@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang='en'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<title>Audit log</title>
+<link rel='stylesheet' href='app.css'>
+</head>
+<body>
+<div id='page'>
+<div class='card'>
+<div class='tools'>
+<input id='fq' placeholder='Search everything' size='24'>
+<input id='fuser' list='dl-users' placeholder='Admin' size='14'>
+<input id='fdevice' placeholder='Device ID' size='12'>
+<input id='faction' list='dl-actions' placeholder='Action' size='16'>
+<select id='fresult'><option value=''>Any result</option><option value='ok'>OK</option><option value='denied'>Denied</option><option value='problem'>Anything but OK</option></select>
+<label>From <input id='ffrom' type='date'></label>
+<label>To <input id='fto' type='date'></label>
+<select id='fper'><option>50</option><option selected>100</option><option>200</option><option>500</option></select>
+<button id='apply'>Apply</button>
+<button id='reset' class='alt'>Reset</button>
+<button id='export' class='alt'>Export CSV</button>
+</div>
+<datalist id='dl-users'></datalist>
+<datalist id='dl-actions'></datalist>
+<div class='note' id='scopenote' hidden>Showing only entries for devices in your scope.</div>
+<table><thead><tr><th>Time</th><th>Admin</th><th>Device</th><th>Action</th><th>Result</th><th>Detail</th></tr></thead><tbody id='rows'></tbody></table>
+<div class='tools'>
+<button id='prev' class='alt'>Previous</button>
+<button id='next' class='alt'>Next</button>
+<span class='note' id='count'></span>
+</div>
+<div class='note'>Entries older than the retention period are moved to the audit-archive folder on the server and no longer appear here.</div>
+</div>
+</div>
+<script src='common.js'></script>
+<script>
+const { $, el, api, msg, when } = UI;
+let page = 1;
+let pages = 1;
+
+function filters() {
+  const f = { user: $('#fuser').value.trim(), device_id: $('#fdevice').value.trim(), action: $('#faction').value.trim(), result: $('#fresult').value, q: $('#fq').value.trim() };
+  if ($('#ffrom').value) f.from = new Date($('#ffrom').value + 'T00:00:00').getTime();
+  if ($('#fto').value) f.to = new Date($('#fto').value + 'T23:59:59.999').getTime();
+  return f;
+}
+
+function fill(list, values) {
+  list.replaceChildren();
+  for (const v of values || []) list.append(el('option', { value: v }));
+}
+
+async function load() {
+  try {
+    const r = await api('searchAudit', Object.assign(filters(), { page, per_page: Number($('#fper').value) }));
+    if (!r.success) return msg('Could not load the audit log: ' + (r.error || r.code), true);
+    pages = r.total_pages;
+    const body = $('#rows');
+    body.replaceChildren();
+    for (const x of r.rows) {
+      const cls = x.result === 'ok' ? 'ok' : (x.result === 'denied' ? 'warn' : 'bad');
+      body.append(el('tr', {},
+        el('td', { textContent: when(x.at) }), el('td', { textContent: x.user }), el('td', { textContent: x.device_id }),
+        el('td', { textContent: x.action }), el('td', {}, el('span', { className: 'pill ' + cls, textContent: x.result })),
+        el('td', { textContent: x.detail, style: 'word-break:break-word' })));
+    }
+    if (!r.rows.length) body.append(el('tr', {}, el('td', { colSpan: 6, className: 'note', textContent: 'No entries match' })));
+    $('#scopenote').hidden = !r.limited;
+    if (r.actions) fill($('#dl-actions'), r.actions);
+    if (r.users) fill($('#dl-users'), r.users);
+    const per = r.per_page;
+    const from = r.total ? (r.page - 1) * per + 1 : 0;
+    $('#count').textContent = from + ' to ' + Math.min(r.page * per, r.total) + ' of ' + r.total + (r.capped ? ' (search stopped at the scan limit, narrow the filters)' : '');
+    $('#prev').disabled = page <= 1;
+    $('#next').disabled = page >= pages;
+  } catch (e) {
+    msg('Could not load the audit log: ' + e.message, true);
+  }
+}
+
+const csvCell = (v) => {
+  let s = String(v == null ? '' : v);
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+  return '"' + s.replace(/"/g, '""') + '"';
+};
+
+async function exportCsv() {
+  try {
+    const r = await api('exportAudit', filters());
+    if (!r.success) return msg('Export failed: ' + (r.error || r.code), true);
+    const lines = [['Time (UTC)', 'Admin', 'Device', 'Action', 'Result', 'Detail'].map(csvCell).join(',')];
+    for (const x of r.rows) lines.push([new Date(x.at).toISOString(), x.user, x.device_id, x.action, x.result, x.detail].map(csvCell).join(','));
+    const blob = new Blob(['\ufeff' + lines.join('\r\n') + '\r\n'], { type: 'text/csv;charset=utf-8' });
+    const d = new Date();
+    const p2 = (n) => String(n).padStart(2, '0');
+    const name = 'audit-log-' + d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate()) + '-' + p2(d.getHours()) + p2(d.getMinutes()) + '.csv';
+    const a = el('a', { href: URL.createObjectURL(blob), download: name });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    msg('Exported ' + r.rows.length + ' entries' + (r.truncated ? ' (the export is limited to the newest 50,000 matching entries)' : '') + '.');
+  } catch (e) {
+    msg('Export failed: ' + e.message, true);
+  }
+}
+
+(async () => {
+  await UI.boot('audit', 'Audit log');
+  if (!UI.allowed('audit.view')) {
+    $('#page').replaceChildren(el('div', { className: 'card', textContent: 'Your role does not include the audit log.' }));
+    return;
+  }
+  $('#apply').onclick = () => { page = 1; load(); };
+  $('#reset').onclick = () => {
+    for (const id of ['#fq', '#fuser', '#fdevice', '#faction', '#ffrom', '#fto']) $(id).value = '';
+    $('#fresult').value = '';
+    page = 1;
+    load();
+  };
+  $('#export').onclick = exportCsv;
+  $('#prev').onclick = () => { if (page > 1) { page--; load(); } };
+  $('#next').onclick = () => { if (page < pages) { page++; load(); } };
+  for (const id of ['#fq', '#fuser', '#fdevice', '#faction']) $(id).onkeydown = (e) => { if (e.key === 'Enter') { page = 1; load(); } };
+  load();
+})();
+</script>
+</body>
+</html>

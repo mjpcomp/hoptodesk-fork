@@ -297,6 +297,76 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
     return { success: true };
   };
 
+  // Audit log viewer and CSV export.
+  const AUDIT_EXPORT_MAX = 50000;
+  const AUDIT_SCAN_MAX = 200000;
+  const AUDIT_COLS = 'id, at, user, device_id, action, detail, result';
+  const likeArg = (s) => '%' + String(s).replace(/[\\%_]/g, (c) => '\\' + c) + '%';
+  function auditFilter(i) {
+    const w = [];
+    const p = [];
+    if (i.user) { w.push("user LIKE ? ESCAPE '\\'"); p.push(likeArg(str(i.user, 80))); }
+    if (i.device_id) { w.push('device_id = ?'); p.push(str(i.device_id, 80)); }
+    if (i.action) { w.push("action LIKE ? ESCAPE '\\'"); p.push(likeArg(str(i.action, 80))); }
+    if (i.result === 'ok') w.push("result = 'ok'");
+    else if (i.result === 'denied') w.push("result = 'denied'");
+    else if (i.result === 'problem') w.push("result <> 'ok'");
+    if (i.q) {
+      const l = likeArg(str(i.q, 120));
+      w.push("(detail LIKE ? ESCAPE '\\' OR user LIKE ? ESCAPE '\\' OR action LIKE ? ESCAPE '\\' OR device_id LIKE ? ESCAPE '\\')");
+      p.push(l, l, l, l);
+    }
+    const from = Number(i.from);
+    const to = Number(i.to);
+    if (Number.isFinite(from) && from > 0) { w.push('at >= ?'); p.push(from); }
+    if (Number.isFinite(to) && to > 0) { w.push('at <= ?'); p.push(to); }
+    return { where: w.length ? ' WHERE ' + w.join(' AND ') : '', params: p };
+  }
+  function auditQuery(a, i, limit, offset) {
+    const f = auditFilter(i);
+    if (a.scope.all) {
+      const total = db.prepare('SELECT COUNT(*) AS n FROM audit' + f.where).get(...f.params).n;
+      const rows = db.prepare('SELECT ' + AUDIT_COLS + ' FROM audit' + f.where + ' ORDER BY id DESC LIMIT ? OFFSET ?').all(...f.params, limit, offset);
+      return { rows, total, capped: false };
+    }
+    // A limited admin only sees entries for devices in their scope.
+    const base = f.where ? f.where + ' AND id < ?' : ' WHERE id < ?';
+    const matched = [];
+    let last = Number.MAX_SAFE_INTEGER;
+    let scanned = 0;
+    let capped = false;
+    for (;;) {
+      if (scanned >= AUDIT_SCAN_MAX) { capped = true; break; }
+      const chunk = db.prepare('SELECT ' + AUDIT_COLS + ' FROM audit' + base + ' ORDER BY id DESC LIMIT 2000').all(...f.params, last);
+      if (!chunk.length) break;
+      scanned += chunk.length;
+      last = chunk[chunk.length - 1].id;
+      for (const r of chunk) if (r.device_id && deviceAllowed(a, r.device_id)) matched.push(r);
+    }
+    return { rows: matched.slice(offset, offset + limit), total: matched.length, capped };
+  }
+
+  adminActions.searchAudit = (i) => {
+    const a = i._admin;
+    const per = Math.min(Math.max(Number(i.per_page) || 100, 1), 500);
+    const page = Math.max(Number(i.page) || 1, 1);
+    const r = auditQuery(a, i, per, (page - 1) * per);
+    const out = { success: true, rows: r.rows, total: r.total, page, per_page: per, total_pages: Math.max(Math.ceil(r.total / per), 1), limited: !a.scope.all, capped: r.capped };
+    if (a.scope.all) {
+      out.actions = db.prepare('SELECT DISTINCT action FROM audit ORDER BY action LIMIT 300').all().map((x) => x.action);
+      out.users = db.prepare('SELECT DISTINCT user FROM audit WHERE user <> \'\' ORDER BY user LIMIT 300').all().map((x) => x.user);
+    }
+    return out;
+  };
+
+  adminActions.exportAudit = (i) => {
+    const a = i._admin;
+    const r = auditQuery(a, i, AUDIT_EXPORT_MAX, 0);
+    const summary = r.rows.length + ' rows; filters ' + JSON.stringify({ user: i.user || '', device_id: i.device_id || '', action: i.action || '', result: i.result || '', q: i.q || '', from: i.from || '', to: i.to || '' });
+    audit(i._user, '', 'audit_export', summary, 'ok');
+    return { success: true, rows: r.rows, total: r.total, truncated: r.total > r.rows.length || r.capped };
+  };
+
   // Scoped views of list style results.
   const scopedList = (a, i) => !a.scope.all && !i.device_id;
   const RUN = {
@@ -375,6 +445,8 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
     runCommand: { perm: 'backstage.command', kind: 'device' },
     mcp: { perm: 'backstage.raw', kind: 'device' },
     getAudit: { perm: 'audit.view', kind: 'device_opt', run: 'audit' },
+    searchAudit: { perm: 'audit.view', kind: 'device_opt' },
+    exportAudit: { perm: 'audit.view', kind: 'device_opt' },
     getGlobalPolicy: { perm: 'policy.view' },
     getEffectivePolicy: { perm: 'policy.view', kind: 'device' },
     setGlobalPolicy: { perm: 'policy.global', kind: 'global' },

@@ -274,6 +274,7 @@
     { id: 'devices', label: 'Devices', href: './', perm: 'devices.view' },
     { id: 'policy', label: 'Policy', href: 'policy.html', perm: 'policy.view' },
     { id: 'tickets', label: 'Tickets', href: 'tickets.html', perm: 'tickets.view' },
+    { id: 'audit', label: 'Audit log', href: 'audit.html', perm: 'audit.view' },
     { id: 'admins', label: 'Admins', href: 'admins.html', perm: 'admins.manage' }
   ];
   const allowed = (perm) => !ME || !ME.success || ME.permissions.includes('*') || ME.permissions.includes(perm);
