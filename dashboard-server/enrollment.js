@@ -297,7 +297,7 @@ module.exports = function install({ db, sockets, adminActions, deviceActions, pa
     return {
       success: true, quarantine_enabled: state().s.quarantine, groups,
       devices: rows.map((r) => {
-        const prev = (parse(r.previous_groups) || []).map((g) => ({ id: g, name: groupName(g) })).filter((g) => g.name);
+        const prev = (parse(r.previous_groups) || []).map((g) => ({ id: g, name: groupName(g) })).filter((g) => g.name && (a.scope.all || a.scope.groups.has(g.id)));
         return {
           device_id: r.device_id, name: r.name || r.computer_name || r.device_id, computer_name: r.computer_name, os: r.os, local_ip: r.local_ip,
           online: sockets.has(r.device_id), last_seen: r.last_seen, enrolled_at: r.enrolled_at || r.created_at,

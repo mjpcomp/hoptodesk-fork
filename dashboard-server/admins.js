@@ -370,9 +370,25 @@ module.exports = function install({ db, auth, adminActions, parse, now, enrollme
     return { success: true, rows: r.rows, total: r.total, truncated: r.total > r.rows.length || r.capped };
   };
 
+  // A limited admin only learns the names of groups in their own scope, wherever a result lists a device's groups.
+  const scrubGroups = (a, o) => {
+    if (!o || typeof o !== 'object' || a.scope.all) return o;
+    if (Array.isArray(o.groups)) o.groups = o.groups.filter((g) => a.scope.groups.has(Number(g.id)));
+    if (Array.isArray(o.groups) && 'group_name' in o) o.group_name = o.groups.length ? o.groups.map((g) => g.name).join(', ') : null;
+    if (Array.isArray(o.groups) && 'group_id' in o) o.group_id = o.groups.length ? o.groups[0].id : null;
+    return o;
+  };
   // Scoped views of list style results.
   const scopedList = (a, i) => !i.device_id && (!a.scope.all || (!a.reviewer && !!enrollment && enrollment.anyQuarantined()));
   const RUN = {
+    scrub: async (orig, i, a) => {
+      const r = await orig(i);
+      if (r && r.success) {
+        scrubGroups(a, r);
+        if (r.device) scrubGroups(a, r.device);
+      }
+      return r;
+    },
     devices: async (orig, i, a) => {
       if (a.scope.all && (a.reviewer || !enrollment || !enrollment.anyQuarantined())) return orig(i);
       const per = Math.min(Number(i.per_page) || 50, 500);
@@ -387,7 +403,7 @@ module.exports = function install({ db, auth, adminActions, parse, now, enrollme
         pages = r.total_pages;
         p++;
       } while (p <= pages);
-      all = all.filter((d) => deviceAllowed(a, d.device_id));
+      all = all.filter((d) => deviceAllowed(a, d.device_id)).map((d) => scrubGroups(a, d));
       return { success: true, devices: all.slice((page - 1) * per, page * per), total: all.length, page, per_page: per, total_pages: Math.max(Math.ceil(all.length / per), 1) };
     },
     audit: async (orig, i, a) => {
@@ -431,7 +447,7 @@ module.exports = function install({ db, auth, adminActions, parse, now, enrollme
     getAuditStatus: { open: true },
     recordTerminal: { perm: 'remote.connect', kind: 'device' },
     getDevices: { perm: 'devices.view', run: 'devices' },
-    getDeviceDetails: { perm: 'devices.view', kind: 'device' },
+    getDeviceDetails: { perm: 'devices.view', kind: 'device', run: 'scrub' },
     getSockets: { perm: 'devices.view', run: 'sockets' },
     getSessions: { perm: 'devices.view', kind: 'device_opt', run: 'sessions' },
     setDeviceName: { perm: 'devices.rename', kind: 'device' },
@@ -465,14 +481,14 @@ module.exports = function install({ db, auth, adminActions, parse, now, enrollme
     backstageMany: { perm: 'backstage.write', kind: 'custom' },
     wakeDevices: { perm: 'devices.wake', kind: 'custom' },
     getGlobalPolicy: { perm: 'policy.view' },
-    getEffectivePolicy: { perm: 'policy.view', kind: 'device' },
+    getEffectivePolicy: { perm: 'policy.view', kind: 'device', run: 'scrub' },
     setGlobalPolicy: { perm: 'policy.global', kind: 'global' },
     listGroups: { perm: 'policy.view', run: 'groups' },
     saveGroup: { perm: 'policy.groups', kind: 'group_save' },
     deleteGroup: { perm: 'policy.groups', kind: 'global' },
-    setDeviceGroup: { perm: 'policy.assign', kind: 'assign' },
-    addDeviceToGroup: { perm: 'policy.assign', kind: 'assign_group' },
-    removeDeviceFromGroup: { perm: 'policy.assign', kind: 'assign_group' },
+    setDeviceGroup: { perm: 'policy.assign', kind: 'assign', run: 'scrub' },
+    addDeviceToGroup: { perm: 'policy.assign', kind: 'assign_group', run: 'scrub' },
+    removeDeviceFromGroup: { perm: 'policy.assign', kind: 'assign_group', run: 'scrub' },
     addDevicesToGroup: { perm: 'policy.assign', kind: 'assign_many' },
     removeDevicesFromGroup: { perm: 'policy.assign', kind: 'assign_many' },
     setPolicy: { perm: 'policy.device', kind: 'device' },
