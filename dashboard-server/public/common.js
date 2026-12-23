@@ -421,7 +421,15 @@
     };
     window.refreshNavCounts = refreshCounts;
     refreshCounts();
-    setInterval(refreshCounts, 30000);
+    setInterval(refreshCounts, 15000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshCounts(); });
+    // When an admin changes this account's role, scope or reviewer status, offer a reload instead of leaving a stale menu.
+    const accessKey = (m) => JSON.stringify([m && m.role, m && m.reviewer, m && m.permissions, m && m.scope]);
+    const accessAtLoad = accessKey(ME);
+    const accessBanner = el('div', { hidden: true, textContent: 'Your access was changed. Click to reload this page.', style: 'padding:12px 22px;font-size:15px;font-weight:600;color:#fff;background:#1d4ed8;cursor:pointer' });
+    accessBanner.onclick = () => location.reload();
+    contentBox.insertBefore(accessBanner, contentBox.firstChild);
+    setInterval(() => api('whoami').then((m) => { if (m && m.success && accessKey(m) !== accessAtLoad) accessBanner.hidden = false; }).catch(() => { /* try again next time */ }), 60000);
     return ME;
   }
 

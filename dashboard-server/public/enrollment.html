@@ -17,6 +17,7 @@
 <script>
 const { $, el, api, msg, field, when } = UI;
 const SAFE_ID = /^[0-9A-Za-z_.@-]{1,40}$/;
+let waitingSelected = 0;
 const note = (t) => el('div', { className: 'note', textContent: t });
 const pill = (cls, t) => el('span', { className: 'pill ' + cls, textContent: t });
 const copy = (t) => navigator.clipboard.writeText(t).then(() => msg('Copied.'), () => msg('Could not copy. Select the text and copy it.', true));
@@ -42,11 +43,13 @@ async function loadWaiting() {
   box.replaceChildren();
   if (!r.success) return box.append(card(note('Not available: ' + (r.error || r.code))));
   const picked = new Set();
+  waitingSelected = 0;
   const groupSel = el('select');
   groupSel.append(el('option', { value: '', textContent: 'No group' }));
   for (const g of r.groups) groupSel.append(el('option', { value: String(g.id), textContent: g.name }));
   const approveBtn = el('button', { textContent: 'Approve selected', disabled: true });
   const sync = () => {
+    waitingSelected = picked.size;
     approveBtn.disabled = picked.size === 0;
     approveBtn.textContent = picked.size ? 'Approve ' + picked.size + ' selected' : 'Approve selected';
   };
@@ -232,6 +235,8 @@ function show(tab) {
   if (!UI.allowed('admins.manage')) $('#tab-settings').hidden = true;
   for (const t of ['waiting', 'codes', 'settings']) $('#tab-' + t).onclick = () => show(t);
   show('waiting');
+  // New devices appear without a reload, unless the admin has started ticking some.
+  setInterval(() => { if (!document.hidden && !$('#waiting').hidden && !waitingSelected) loadWaiting(); }, 15000);
 })();
 </script>
 </body>
