@@ -118,6 +118,13 @@ const deviceActions = {
         : db.prepare('SELECT * FROM invites WHERE enrollment_token = ? AND revoked = 0').get(String(i.enrollment_token || ''));
       if (!inv) return { success: false, error: 'Invalid invite code' };
     }
+    if (existing && !keyOk) {
+      // An invite code can re-enroll a device that lost its key, so the event is written to the audit log.
+      try {
+        db.prepare('INSERT INTO audit (at, user, device_id, action, detail, result) VALUES (?,?,?,?,?,?)')
+          .run(now(), 'device', id, 'device_reenrolled', 'an existing device registered again with an invite code, its key was replaced', 'ok');
+      } catch (e) { /* the audit table is created by a later module */ }
+    }
     if (!existing && MAX_DEVICES > 0) {
       const n = db.prepare('SELECT COUNT(*) AS n FROM devices').get().n;
       if (n >= MAX_DEVICES) return { success: false, code: 'device_limit', error: 'Device limit reached' };

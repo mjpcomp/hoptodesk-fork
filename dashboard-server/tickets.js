@@ -119,6 +119,9 @@ module.exports = function install({ db, nsp, adminActions, deviceActions, parse,
     const id = str(i.device_id, 64);
     const dev = db.prepare('SELECT device_id, account_id, name, computer_name FROM devices WHERE device_id = ?').get(id);
     if (!dev || dev.account_id !== str(i.dashboard_user_id, 64)) return { success: false, error: 'This device is not linked to this dashboard' };
+    // A device key that is sent must be right. Whether the client sends one is recorded below.
+    const keySent = !!i.device_key;
+    if (keySent && !authDevice(i)) return { success: false, error: 'unauthorized', code: 'device_key_invalid' };
     const subject = str(i.subject, 200);
     const description = str(i.description, 10000);
     if (!subject || !description) return { success: false, error: 'Subject and description are required' };
@@ -134,6 +137,7 @@ module.exports = function install({ db, nsp, adminActions, deviceActions, parse,
     const tid = Number(res.lastInsertRowid);
     db.prepare('INSERT INTO ticket_messages (ticket_id, author_type, author_name, message, created_at) VALUES (?,?,?,?,?)')
       .run(tid, 'customer', userName || 'Customer', description, t);
+    audit('device', id, 'ticket_submit', '#' + tid + ' device key ' + (keySent ? 'verified' : 'not sent'), 'ok');
     notify('ticket.created', payloadFor(db.prepare('SELECT * FROM tickets WHERE id = ?').get(tid)));
     return { success: true, ticket_id: tid, ticket_number: tid };
   };
