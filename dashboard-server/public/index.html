@@ -1015,10 +1015,17 @@ function render() {
 async function load(force) {
   if (!force && document.activeElement && document.activeElement.tagName === 'SELECT') return;
   try {
-    const [d, g] = await Promise.all([api('getDevices', { per_page: 500 }), api('listGroups')]);
+    const canGroups = UI.allowed('policy.view');
+    const [d, g] = await Promise.all([api('getDevices', { per_page: 500 }), canGroups ? api('listGroups') : Promise.resolve({ success: true, groups: [] })]);
     if (!d.success) return msg('Could not load devices: ' + (d.error || d.code), true);
     groups = g.groups || [];
     devices = d.devices || [];
+    if (!canGroups) {
+      // Without policy.view the group list is not requested, so build it from the groups on the devices themselves.
+      const seen = new Map();
+      for (const dv of devices) for (const gr of dv.groups || []) seen.set(gr.id, gr);
+      groups = [...seen.values()];
+    }
     total = d.total || 0;
     for (const id of [...selected]) if (!devices.some((x) => x.device_id === id)) selected.delete(id);
     fillGroupFilter();
