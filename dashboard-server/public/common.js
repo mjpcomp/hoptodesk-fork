@@ -400,7 +400,7 @@
         waitBanner.hidden = false;
       }).catch(() => { /* the banner is optional */ });
       checkWaiting();
-      setInterval(checkWaiting, 60000);
+      setInterval(checkWaiting, 20000);
     }
     const setCount = (id, n, tip, warn) => {
       const s = document.getElementById('navcount-' + id);
@@ -429,7 +429,7 @@
     const accessBanner = el('div', { hidden: true, textContent: 'Your access was changed. Click to reload this page.', style: 'padding:12px 22px;font-size:15px;font-weight:600;color:#fff;background:#1d4ed8;cursor:pointer' });
     accessBanner.onclick = () => location.reload();
     contentBox.insertBefore(accessBanner, contentBox.firstChild);
-    setInterval(() => api('whoami').then((m) => { if (m && m.success && accessKey(m) !== accessAtLoad) accessBanner.hidden = false; }).catch(() => { /* try again next time */ }), 60000);
+    setInterval(() => api('whoami').then((m) => { if (m && m.success && accessKey(m) !== accessAtLoad) accessBanner.hidden = false; }).catch(() => { /* try again next time */ }), 20000);
     return ME;
   }
 
