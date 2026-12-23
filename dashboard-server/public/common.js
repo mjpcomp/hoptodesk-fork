@@ -370,7 +370,7 @@
     contentBox.insertBefore(auditBanner, contentBox.firstChild);
     const checkAudit = () => api('getAuditStatus').then((r) => {
       if (!r || !r.success || r.level === 'ok') { auditBanner.hidden = true; return; }
-      const why = Array.isArray(r.reasons) && r.reasons.length ? ' (' + r.reasons.join('; ') + ')' : '';
+      const why = Array.isArray(r.reasons) && r.reasons.length ? ' - ' + r.reasons.join('; ') : '';
       if (r.level === 'full' && r.blocked) {
         auditBanner.style.background = '#b91c1c';
         auditBanner.textContent = 'AUDIT LOG FULL: remote sessions, terminals, commands, password changes and other changes are blocked until space is freed' + why + '. Ask a global admin to free space or review the audit settings.';

@@ -88,7 +88,6 @@ module.exports = function install(ctx) {
   const resolveDir = (d) => (path.isAbsolute(d) ? d : path.join(__dirname, d));
   let cfg = DEFAULTS();
   let stamp = null;
-  let loaded = false;
 
   // ---- Log file with rotation ----
   const lg = { file: '', size: 0 };
@@ -128,22 +127,6 @@ module.exports = function install(ctx) {
   }
 
   // ---- Settings ----
-  function applySettings() {
-    let s = 'none';
-    try { s = String(fs.statSync(CONFIG_FILE).mtimeMs); } catch (e) { s = 'none'; }
-    if (s === stamp) return;
-    stamp = s;
-    const r = loadSettings(CONFIG_FILE);
-    for (const w of r.warnings) console.warn('[audit-config] warning: ' + w);
-    if (!r.ok) { console.warn('[audit-config] file rejected, keeping the previous settings'); return; }
-    cfg = r.cfg;
-    console.log('[audit-config] ' + (loaded ? 'reloaded' : 'loaded') + ' from ' + CONFIG_FILE + (loaded ? '' : ' (defaults apply to anything not set)') + ':');
-    for (const sec of ['audit', 'logging']) for (const k of Object.keys(cfg[sec])) console.log('[audit-config]   ' + sec + '.' + k + ' = ' + cfg[sec][k]);
-    console.log('[audit-config]   log file = ' + (cfg.logging.file ? logFile() : '(off)') + ', hard limit = ' + mb(cfg.audit.max_db_mb * MB * (1 + cfg.audit.reserve_percent / 100)) + ' MB');
-    loaded = true;
-  }
-  applySettings();
-
   const auditRow = (user, deviceId, action, detail, result) => {
     try {
       db.prepare('INSERT INTO audit (at, user, device_id, action, detail, result) VALUES (?,?,?,?,?,?)')
@@ -151,6 +134,50 @@ module.exports = function install(ctx) {
       return true;
     } catch (e) { return false; }
   };
+  let lastFlat = null;
+  const pending = [];
+  const flatCfg = (c) => {
+    const o = {};
+    for (const sec of ['audit', 'logging']) for (const k of Object.keys(c[sec])) o[sec + '.' + k] = c[sec][k];
+    return o;
+  };
+  const record = (action, detail, result) => { if (!auditRow('server', '', action, detail, result)) pending.push([action, detail, result]); };
+  function applySettings() {
+    let s = 'none';
+    try { s = String(fs.statSync(CONFIG_FILE).mtimeMs); } catch (e) { s = 'none'; }
+    if (s === stamp) return;
+    stamp = s;
+    const r = loadSettings(CONFIG_FILE);
+    for (const w of r.warnings) console.warn('[audit-config] warning: ' + w);
+    if (!r.ok) {
+      console.warn('[audit-config] file rejected, keeping the previous settings');
+      record('audit_config_rejected', r.warnings.join('; '), 'denied');
+      return;
+    }
+    cfg = r.cfg;
+    const cur = flatCfg(cfg);
+    const changed = [];
+    for (const k of Object.keys(cur)) {
+      if (lastFlat && String(lastFlat[k]) !== String(cur[k])) changed.push(k + ' ' + lastFlat[k] + ' -> ' + cur[k]);
+    }
+    if (lastFlat && !changed.length) {
+      console.log('[audit-config] security.json changed, audit and logging settings are the same');
+      return;
+    }
+    console.log('[audit-config] ' + (lastFlat ? 'reloaded' : 'loaded') + ' from ' + CONFIG_FILE + (lastFlat ? '' : ' (defaults apply to anything not set)') + ':');
+    for (const k of Object.keys(cur)) {
+      const diff = !!lastFlat && String(lastFlat[k]) !== String(cur[k]);
+      console.log('[audit-config]   ' + k + ' = ' + cur[k] + (diff ? '   (was ' + lastFlat[k] + ')' : ''));
+    }
+    console.log('[audit-config]   log file = ' + (cfg.logging.file ? logFile() : '(off)') + ', hard limit = ' + mb(cfg.audit.max_db_mb * MB * (1 + cfg.audit.reserve_percent / 100)) + ' MB');
+    const A = cfg.audit;
+    const L = cfg.logging;
+    const brief = 'keep ' + A.retention_days + ' days, db limit ' + A.max_db_mb + ' MB + ' + A.reserve_percent + '%, min free ' + A.min_free_mb + ' MB, when full ' + A.when_full +
+      ', log ' + (L.file ? L.max_mb + ' MB x ' + (L.keep + 1) : 'off');
+    record(lastFlat ? 'audit_config_reloaded' : 'audit_config_loaded', (changed.length ? 'changed: ' + changed.join('; ') + ' | ' : '') + brief, 'ok');
+    lastFlat = cur;
+  }
+  applySettings();
 
   // ---- Retention: archive, then delete ----
   function pruneAudit() {
@@ -231,7 +258,7 @@ module.exports = function install(ctx) {
   }
   const blocked = () => state.level === 'full' && cfg.audit.when_full === 'block';
 
-  setTimeout(() => { try { pruneAudit(); evaluate(); } catch (e) { console.warn('[audit] check failed: ' + e.message); } }, 5000).unref();
+  setTimeout(() => { try { for (const p of pending.splice(0)) auditRow('server', '', p[0], p[1], p[2]); pruneAudit(); evaluate(); } catch (e) { console.warn('[audit] check failed: ' + e.message); } }, 5000).unref();
   setInterval(() => { try { evaluate(); } catch (e) { console.warn('[audit] check failed: ' + e.message); } }, 60000).unref();
   setInterval(() => { try { pruneAudit(); } catch (e) { /* tried again tomorrow */ } }, DAY).unref();
 
