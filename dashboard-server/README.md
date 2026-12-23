@@ -15,6 +15,8 @@ Tested with the HopToDesk client on Windows. Parts of the protocol are still not
 - **Sign-in:** username and password, then an authenticator code or a passkey or security key, with backup codes.
 - **Audit and logging:** an audit trail of admin actions, a rotating server log, retention with archives, and a guard that blocks risky actions if storage for the audit log runs out. See `AUDIT-AND-LOGGING.md`.
 - **Tickets:** support tickets raised from the client, with replies and an optional webhook.
+- **Enrollment and quarantine:** new and re-enrolled devices wait for approval in a hidden group. Invite codes have labels, expiry times, device limits and revoke. See `ENROLLMENT.md`.
+- **Bulk actions:** remove, restart, update, reboot, shut down, wake or quarantine many selected devices, with typed confirmation for the risky ones.
 - **Versioning:** a date-serial version shown in the sidebar, with a notice when a newer version is on GitHub.
 
 ## Requirements
@@ -57,6 +59,7 @@ Two places hold settings.
 | `SIGNAL_*`, `TURN_*` | none | Private network settings pushed to devices at enrollment. |
 | `ENABLE_RUN_COMMAND`, `ENABLE_RAW_MCP` | off | Risky features, off unless set to `true`. |
 | `UPDATE_CHECK` | on | Set to `off` to stop the check for a newer version on GitHub. |
+| `ALLOW_PERMANENT_SKIP_CODES` | off | Set to `true` to allow invite codes that skip quarantine to have no expiry time and no device limit. For closed networks only. |
 
 `.env.example` lists these with comments.
 
@@ -79,13 +82,13 @@ Add these entries to the client `api.json`, alongside `rendezvous` and `turnserv
     dashboardapi: host = <your dashboard hostname>, port = 443
     dashboardws:  host = <your dashboard hostname>, port = 443
 
-Then enter an invite code in the client under Settings > Dashboard. Create invite codes from the Devices page.
+Then enter an invite code in the client under Settings > Dashboard. Create invite codes on the New devices page (Invite codes tab), see `ENROLLMENT.md`.
 
 ## New devices and invite codes
 
-New devices, and existing devices that enroll again, go to a "New devices" group first. Only global admins and the reviewers named on the New devices page (Settings tab) can see that group. A reviewer can connect, browse files and open a terminal to find out whose machine it is, then approve it into a real group. Sending passwords, network or policy changes and Backstage changes to a waiting device is blocked until it is approved. A device that enrolls again also loses its stored password, and its earlier groups are offered when it is approved.
+New devices, and existing devices that enroll again, go to a hidden "New devices" group first. Only global admins and the reviewers named in Settings can see it. A reviewer can connect, browse files and open a terminal to find out whose machine it is, then approve it into a group or send it back to its old groups. Changes that send passwords, network or policy settings to a waiting device are blocked until it is approved.
 
-Invite codes are managed on the same page: a label, an expiry time, a limit on how many devices may use it, and a Revoke button. Revoking can also send every device that enrolled with that code back to quarantine. A code made for a planned rollout can skip quarantine and put devices straight into a group, but it must have an expiry time, a use limit, or both. Set `ALLOW_PERMANENT_SKIP_CODES=true` on the server to allow codes with neither. A webhook can announce new devices, devices that enrolled again, and revoked codes.
+Invite codes are managed on the same page, with a label, an expiry time, a device limit, and a Revoke button that can also send a code's devices back to quarantine. A code for a planned rollout can skip quarantine, but it needs an expiry time, a device limit, or both. Devices can be removed one at a time or in bulk, and selected devices can be restarted, updated, woken or sent to quarantine from the Devices page. All of it is described in `ENROLLMENT.md`.
 
 ## Updating
 

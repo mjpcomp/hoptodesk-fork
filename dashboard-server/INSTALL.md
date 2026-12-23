@@ -147,23 +147,9 @@ The image uses Node 22, runs as a non-root user, and keeps the database in the `
 
 Keep at least one global admin whose sign-in works. If every global admin is locked out, `unlock` or `reset` from the server console is the way back in.
 
-## New devices, invite codes and reviewers
+## New devices and invite codes
 
-Every device enrolls with an invite code. What happens next depends on the code.
-
-**Quarantine.** A new device, or an existing device that registers again with a code and without its saved key, is placed in the "New devices" group. Only global admins and the reviewers named on the New devices page (Settings tab) can see that group and its devices. Everyone else gets no sign of them in the device list, group list, audit log, tickets or sessions. A device that registers again also loses its stored password, and its earlier groups are offered when it is approved.
-
-**What a reviewer can do.** The Waiting tab lists the devices with how they enrolled and whether they are online. A reviewer can connect, browse files and open a terminal to find out whose machine it is, as far as their role allows. Sending passwords, network settings, client settings or a per-device policy, running commands, and Backstage changes are blocked until the device is approved. Approving moves the device into a group and applies that group's policy. Approving needs the `policy.assign` permission, and a reviewer can only approve into groups in their scope.
-
-**Invite codes.** Create and revoke codes on the Invite codes tab. Each code can have a label, an expiry time and a limit on how many devices may use it. Revoking a code stops new enrollments with it. "Revoke and quarantine" also sends every device that enrolled with that code back to quarantine. Devices that are already enrolled keep working after a plain revoke.
-
-**Codes for a planned rollout.** A code can skip quarantine and put devices straight into a chosen group. It needs a label and an expiry time, a device limit, or both, so that an unused code cannot stay valid. The longest expiry allowed is 90 days. To allow a code with no limit, for a closed network where nobody can take over a device, set `ALLOW_PERMANENT_SKIP_CODES=true` in the server's environment. It is deliberately not a web setting.
-
-**Settings.** The Settings tab turns quarantine on or off, names the reviewers, and sets an optional webhook for new devices, devices that registered again, devices enrolled without quarantine, and revoked codes. Turning quarantine off does not release devices that are already waiting. The quarantine group cannot be deleted while quarantine is on or while devices are waiting in it.
-
-**Same machine, same key.** A device that still holds its saved key and registers again is treated as the same device and is not quarantined. A device is quarantined when it enrolls as a new ID, or when it registers with a code but without a key the server accepts, as after a reinstall that wiped its settings.
-
-Everything here is recorded in the audit log: `device_quarantined`, `device_approved`, `device_enrolled`, `enroll_refused`, `create_invite`, `revoke_invite` and `save_enrollment_settings`.
+New devices wait for approval in a hidden group before they appear for most admins. Invite codes, reviewers, bulk actions and removal are described in `ENROLLMENT.md`. For a planned rollout, create a code that skips quarantine on the New devices page. It needs an expiry time, a device limit, or both.
 
 ## The Terminal button
 
