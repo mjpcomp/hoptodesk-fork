@@ -149,7 +149,7 @@ Keep at least one global admin whose sign-in works. If every global admin is loc
 
 ## The Terminal button
 
-The Terminal button opens a link of the form `htdterm://<device id>`. Each technician PC needs a one-time registration that makes that link run `hoptodesk.exe --terminal`. Run this once in an administrator PowerShell on each PC, or deploy it as a SYSTEM script through Action1:
+The Terminal button opens a link of the form `htdterm://<device id>`. Each technician PC needs a one-time registration that makes that link run `hoptodesk.exe --terminal`. Run this once on each PC. It asks for administrator approval if it isn't already elevated, or deploy it as a SYSTEM script through Action1:
 
     powershell -ExecutionPolicy Bypass -File tools\install-terminal-link.ps1
 
