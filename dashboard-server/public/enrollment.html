@@ -104,11 +104,32 @@ async function loadWaiting() {
     codeCounts.set(k, (codeCounts.get(k) || 0) + 1);
   }
   for (const [label, n] of codeCounts) selector.append(el('option', { value: 'code:' + label, textContent: 'From code "' + label + '" (' + n + ')' }));
+  const hadCounts = new Map();
+  const comboCounts = new Map();
+  for (const d of r.devices) {
+    for (const g of d.previous_groups) hadCounts.set(g.name, (hadCounts.get(g.name) || 0) + 1);
+    const combo = d.previous_groups.map((g) => g.name).sort().join(' + ');
+    if (combo) comboCounts.set(combo, (comboCounts.get(combo) || 0) + 1);
+  }
+  const noSaved = r.devices.filter((d) => !d.previous_groups.length).length;
+  if (hadCounts.size) {
+    const had = el('optgroup', { label: 'Had this group before quarantine' });
+    for (const [name, n] of [...hadCounts].sort()) had.append(el('option', { value: 'had:' + name, textContent: name + ' (' + n + ')' }));
+    selector.append(had);
+    const exact = el('optgroup', { label: 'Had exactly these groups' });
+    for (const [name, n] of [...comboCounts].sort()) exact.append(el('option', { value: 'exact:' + name, textContent: name + ' (' + n + ')' }));
+    selector.append(exact);
+  }
+  if (noSaved) selector.append(el('option', { value: 'nosaved', textContent: 'Devices with no saved groups (' + noSaved + ')' }));
   selector.onchange = () => {
     const v = selector.value;
     selector.value = '';
     for (const x of cbs) {
-      const hit = v === 'all' || (v === 'prev' && x.d.previous_groups.length > 0) || (v.startsWith('code:') && (x.d.invite_label || 'Unknown code') === v.slice(5));
+      const saved = x.d.previous_groups.map((g) => g.name);
+      const hit = v === 'all' || (v === 'prev' && saved.length > 0) || (v === 'nosaved' && saved.length === 0) ||
+        (v.startsWith('code:') && (x.d.invite_label || 'Unknown code') === v.slice(5)) ||
+        (v.startsWith('had:') && saved.includes(v.slice(4))) ||
+        (v.startsWith('exact:') && saved.slice().sort().join(' + ') === v.slice(6));
       x.cb.checked = v === 'none' ? false : (hit ? true : x.cb.checked);
       x.cb.onchange();
     }
