@@ -45,7 +45,8 @@ async function loadWaiting() {
   const picked = new Set();
   waitingSelected = 0;
   const groupSel = el('select');
-  groupSel.append(el('option', { value: '', textContent: 'No group' }));
+  groupSel.append(el('option', { value: '__pick', textContent: 'Choose where they go...' }), el('option', { value: '__prev', textContent: 'Their previous groups' }), el('option', { value: '', textContent: 'No group' }));
+  groupSel.value = '__pick';
   for (const g of r.groups) groupSel.append(el('option', { value: String(g.id), textContent: g.name }));
   const approveBtn = el('button', { textContent: 'Approve selected', disabled: true });
   const restoreBtn = el('button', { className: 'alt', textContent: 'Restore previous groups', disabled: true });
@@ -54,7 +55,7 @@ async function loadWaiting() {
   const pickedWithPrev = () => [...picked].filter((id) => ((byId.get(id) || {}).previous_groups || []).length);
   const sync = () => {
     waitingSelected = picked.size;
-    approveBtn.disabled = picked.size === 0;
+    approveBtn.disabled = picked.size === 0 || groupSel.value === '__pick';
     restoreBtn.disabled = pickedWithPrev().length === 0;
     restoreBtn.textContent = pickedWithPrev().length ? 'Restore previous groups (' + pickedWithPrev().length + ')' : 'Restore previous groups';
     approveBtn.textContent = picked.size ? 'Approve ' + picked.size + ' selected' : 'Approve selected';
@@ -67,7 +68,29 @@ async function loadWaiting() {
     else msg('Could not approve: ' + (x.error || (x.failed && x.failed[0] && x.failed[0].error) || x.code), true);
     loadWaiting();
   };
-  approveBtn.onclick = () => approve([...picked], false);
+  groupSel.onchange = () => sync();
+  approveBtn.onclick = () => {
+    const ids = [...picked];
+    const mode = groupSel.value;
+    if (!ids.length || mode === '__pick') return;
+    const devs = ids.map((id) => byId.get(id)).filter(Boolean);
+    const names = (arr) => arr.map((g) => g.name).join(', ');
+    const target = (d) => {
+      if (mode === '__prev') return d.previous_groups.length ? names(d.previous_groups) : 'no group (none saved)';
+      return mode === '' ? 'no group' : groupSel.options[groupSel.selectedIndex].text;
+    };
+    let warn = '';
+    if (mode === '__prev') {
+      const none = devs.filter((d) => !d.previous_groups.length).length;
+      if (none) warn = '\n\n' + none + ' of them have no saved groups and will end up with no group.';
+    } else {
+      const lost = devs.filter((d) => d.previous_groups.length);
+      if (lost.length) warn = '\n\nWarning: ' + lost.length + ' of them had groups before quarantine, and those will NOT be restored (' + lost.slice(0, 5).map((d) => d.name).join(', ') + (lost.length > 5 ? ', ...' : '') + ').';
+    }
+    const lines = devs.slice(0, 10).map((d) => d.name + ' (' + d.device_id + ') -> ' + target(d));
+    if (!confirm('Approve ' + devs.length + ' device(s)?\n\n' + lines.join('\n') + (devs.length > 10 ? '\nand ' + (devs.length - 10) + ' more' : '') + warn)) return;
+    approve(ids, mode === '__prev');
+  };
   restoreBtn.onclick = () => {
     const ids = pickedWithPrev();
     if (ids.length && confirm('Put ' + ids.length + ' device(s) back into the groups they had before quarantine?')) approve(ids, true);
@@ -101,9 +124,6 @@ async function loadWaiting() {
         el('button', { className: 'small alt', textContent: 'Terminal', onclick: () => openTerminal(d.device_id) }), ' ');
     }
     if (UI.allowed('remote.files')) acts.append(el('button', { className: 'small alt', textContent: 'Files', onclick: () => openLink(d.device_id, 'filetransfer') }), ' ');
-    if (d.previous_groups.length) {
-      acts.append(el('button', { className: 'small alt', textContent: 'Restore ' + d.previous_groups.map((g) => g.name).join(', '), onclick: () => approve([d.device_id], true) }), ' ');
-    }
     if (UI.allowed('devices.delete')) {
       acts.append(el('button', { className: 'small danger', textContent: 'Remove', onclick: async () => {
         if (!confirm('Remove ' + d.device_id + ' from the dashboard? A device that enrolled legitimately can enroll again.')) return;
@@ -114,6 +134,7 @@ async function loadWaiting() {
     const how = el('td', {}, d.invite_label ? 'Code: ' + d.invite_label : 'Unknown code');
     if (d.reason) how.append(el('div', { className: 'note', textContent: d.reason + (d.quarantined_at ? ', ' + when(d.quarantined_at) : '') }));
     if (d.reenrolled) how.append(' ', pill('warn', 're-enrolled'));
+    if (d.previous_groups.length) how.append(el('div', { className: 'note', textContent: 'Saved groups: ' + d.previous_groups.map((g) => g.name).join(', ') }));
     rows.append(el('tr', {},
       el('td', {}, cb),
       el('td', {}, el('b', { textContent: d.name }), el('div', { className: 'note', textContent: d.device_id + (d.computer_name ? ' / ' + d.computer_name : '') })),
@@ -126,7 +147,7 @@ async function loadWaiting() {
   if (!r.devices.length) rows.append(el('tr', {}, el('td', { colSpan: 7, className: 'note', textContent: 'No devices are waiting.' })));
   box.append(card(
     note('New devices, and devices that enrolled again, stay here until you approve them. Only global admins and the reviewers named in Settings can see this page. You can connect and browse files to find out whose machine it is. Password, network and policy changes and Backstage changes are blocked until it is approved.'),
-    el('div', { className: 'tools' }, el('label', {}, 'Approve into: '), groupSel, approveBtn, restoreBtn, selector, el('button', { className: 'alt', textContent: 'Refresh', onclick: loadWaiting })),
+    el('div', { className: 'tools' }, el('label', {}, 'Approve into: '), groupSel, approveBtn, selector, el('button', { className: 'alt', textContent: 'Refresh', onclick: loadWaiting })),
     el('table', {}, el('thead', {}, el('tr', {}, el('th'), el('th', { textContent: 'Device' }), el('th', { textContent: 'System' }), el('th', { textContent: 'Enrolled' }), el('th', { textContent: 'How' }), el('th', { textContent: 'Status' }), el('th', { textContent: 'Actions' }))), rows)));
   if (!r.quarantine_enabled) box.prepend(card(note('Quarantine is switched off. New devices go straight in. Devices already here stay hidden until approved.')));
 }
