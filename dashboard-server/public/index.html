@@ -94,8 +94,11 @@ function launcher(label, type, id, cls) {
     textContent: 'Terminal',
     className: 'small ' + cls,
     title: 'Open a command line on this device',
-    onclick: () => {
+    onclick: async () => {
       if (!SAFE_ID.test(id)) return msg('That device ID cannot go in a link.', true);
+      let r = null;
+      try { r = await api('recordTerminal', { device_id: id }); } catch (err) { r = null; }
+      if (!r || !r.success) return msg('Terminal not opened: ' + ((r && (r.error || r.code)) || 'the audit entry could not be saved'), true);
       msg('Opening a terminal (the client will ask for the password)');
       location.href = 'htdterm://' + encodeURIComponent(id);
     }

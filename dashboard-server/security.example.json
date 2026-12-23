@@ -25,5 +25,7 @@
     "allow_totp_fallback": true,
     "allow_localhost": true
   },
+  "audit": { "retention_days": 365, "archive_dir": "audit-archive", "max_db_mb": 2048, "reserve_percent": 10, "min_free_mb": 500, "when_full": "block" },
+  "logging": { "file": true, "dir": "logs", "max_mb": 10, "keep": 10 },
   "trusted_ips": []
 }

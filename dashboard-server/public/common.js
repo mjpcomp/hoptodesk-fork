@@ -365,6 +365,26 @@
         }
       }
     }).catch(() => { /* the version line is optional */ });
+    const auditBanner = el('div', { id: 'auditbanner', hidden: true, style: 'padding:18px 22px;font-size:18px;font-weight:700;line-height:1.4;color:#fff;border-bottom:4px solid rgba(0,0,0,.35)' });
+    const contentBox = page.parentNode;
+    contentBox.insertBefore(auditBanner, contentBox.firstChild);
+    const checkAudit = () => api('getAuditStatus').then((r) => {
+      if (!r || !r.success || r.level === 'ok') { auditBanner.hidden = true; return; }
+      const why = Array.isArray(r.reasons) && r.reasons.length ? ' (' + r.reasons.join('; ') + ')' : '';
+      if (r.level === 'full' && r.blocked) {
+        auditBanner.style.background = '#b91c1c';
+        auditBanner.textContent = 'AUDIT LOG FULL: remote sessions, terminals, commands, password changes and other changes are blocked until space is freed' + why + '. Ask a global admin to free space or review the audit settings.';
+      } else if (r.level === 'full') {
+        auditBanner.style.background = '#c2410c';
+        auditBanner.textContent = 'AUDIT LOG FULL: actions are still allowed because the server is set to continue, but they may not be recorded' + why + '. Free space now.';
+      } else {
+        auditBanner.style.background = '#b45309';
+        auditBanner.textContent = 'Audit storage is nearly full' + why + '. Actions will be blocked if it fills up.';
+      }
+      auditBanner.hidden = false;
+    }).catch(() => { /* the banner is optional */ });
+    checkAudit();
+    setInterval(checkAudit, 60000);
     return ME;
   }
 

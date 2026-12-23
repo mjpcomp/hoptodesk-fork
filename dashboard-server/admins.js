@@ -354,6 +354,8 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
     whoami: { open: true },
     getServerInfo: { open: true },
     getPolicySchema: { open: true },
+    getAuditStatus: { open: true },
+    recordTerminal: { perm: 'remote.connect', kind: 'device' },
     getDevices: { perm: 'devices.view', run: 'devices' },
     getDeviceDetails: { perm: 'devices.view', kind: 'device' },
     getSockets: { perm: 'devices.view', run: 'sockets' },

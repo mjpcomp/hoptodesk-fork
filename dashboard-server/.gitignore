@@ -4,3 +4,5 @@ node_modules/
 *.db-shm
 .env
 security.json
+logs/
+audit-archive/

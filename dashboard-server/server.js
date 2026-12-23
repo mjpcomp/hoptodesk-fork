@@ -295,10 +295,12 @@ require('./clientsettings')(ctx);
 require('./backstage')(ctx);
 require('./policy')(ctx);
 require('./version')(ctx);
+const auditkeeper = require('./auditkeeper')(ctx);
 require('./passwords')(ctx);
 require('./notes')(ctx);
 require('./tickets')(ctx);
 require('./admins')(ctx);
+auditkeeper.guard();
 require('./localauth')(ctx);
 
 db.prepare('UPDATE devices SET online = 0, in_session = 0').run();
