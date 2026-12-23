@@ -45,7 +45,8 @@ module.exports = function install({ db, adminActions, now }) {
 
   adminActions.mcp = async (i) => {
     const p = i.payload || {};
-    if (p.method === 'tools/call' && process.env.ENABLE_RAW_MCP !== 'true') {
+    if (typeof p !== 'object' || Array.isArray(p)) return { success: false, error: 'payload must be a single JSON-RPC object' };
+    if (/tools\/call/i.test(String(p.method || '')) && process.env.ENABLE_RAW_MCP !== 'true') {
       return { success: false, error: 'raw tools/call is disabled (set ENABLE_RAW_MCP=true); use backstage instead' };
     }
     const r = await rawMcp(i);

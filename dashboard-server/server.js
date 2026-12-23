@@ -54,9 +54,18 @@ const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 const app = express();
 const tp = process.env.TRUST_PROXY;
 if (tp) app.set('trust proxy', tp === 'true' ? 1 : (/^\d+$/.test(tp) ? Number(tp) : tp));
+app.use((req, res, next) => {
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.set('X-Frame-Options', 'DENY');
+  res.set('Referrer-Policy', 'no-referrer');
+  res.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.set('Content-Security-Policy', "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'");
+  if (req.secure) res.set('Strict-Transport-Security', 'max-age=15552000');
+  next();
+});
 app.use(express.urlencoded({ extended: false }));
 app.use(express.json({ limit: '1mb' }));
-app.use((req, res, next) => { console.log(new Date().toISOString(), req.method, req.originalUrl.replace(/device_key=[^&]*/, 'device_key=***')); next(); });
+app.use((req, res, next) => { console.log(new Date().toISOString(), req.method, req.originalUrl.replace(/(device_key|invite_code|enrollment_token|password)=[^&]*/g, '$1=***')); next(); });
 
 const server = http.createServer(app);
 const io = new Server(server, { transports: ['websocket'], pingInterval: 25000, pingTimeout: 20000 });
@@ -126,7 +135,10 @@ const deviceActions = {
     return { success: true, device_key: key, dashboard_user_id: accountId, account_name: accountName };
   },
 
-  getNetworkSettingsByInvite() {
+  getNetworkSettingsByInvite(i) {
+    // The network settings can include TURN credentials, so only a valid invite or a registered device gets them.
+    const dev = i.device_id && i.device_key ? db.prepare('SELECT device_key FROM devices WHERE device_id = ?').get(String(i.device_id)) : null;
+    if (!getInvite(i.invite_code) && !(dev && safeEq(i.device_key, dev.device_key))) return { success: false };
     const e = process.env;
     if (!e.SIGNAL_HOST && !e.SIGNAL_SSL_HOST) return { success: false };
     const out = { success: true, network_type: 'custom' };
