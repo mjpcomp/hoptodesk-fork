@@ -35,6 +35,10 @@ module.exports = function install({ db, sockets, adminActions, deviceActions, pa
       .run(now(), String(user || ''), String(deviceId || ''), action, String(detail || '').slice(0, 500), String(result || ''));
   };
 
+  for (const col of ['quarantine_reason TEXT', 'quarantined_at INTEGER']) {
+    try { db.exec('ALTER TABLE device_enrollment ADD COLUMN ' + col); } catch (e) { /* the column exists */ }
+  }
+
   // ---- Settings (stored in the database, changed from the Enrollment page) ----
   const readSettings = () => {
     const r = db.prepare(`SELECT value FROM settings WHERE key = 'enrollment'`).get();
@@ -119,17 +123,18 @@ module.exports = function install({ db, sockets, adminActions, deviceActions, pa
   // ---- Enrollment bookkeeping ----
   const setEnroll = (id, fields) => {
     db.prepare('INSERT INTO device_enrollment (device_id, enrolled_at) VALUES (?,?) ON CONFLICT(device_id) DO NOTHING').run(id, now());
-    for (const k of ['invite_code', 'reenrolled', 'previous_groups', 'approved_by', 'approved_at']) {
+    for (const k of ['invite_code', 'reenrolled', 'previous_groups', 'approved_by', 'approved_at', 'quarantine_reason', 'quarantined_at']) {
       if (Object.prototype.hasOwnProperty.call(fields, k)) db.prepare('UPDATE device_enrollment SET ' + k + ' = ? WHERE device_id = ?').run(fields[k], id);
     }
   };
 
-  function quarantine(id) {
+  function quarantine(id, reason) {
     const gid = ensureGroup();
     const cur = db.prepare('SELECT group_id FROM device_group_map WHERE device_id = ?').all(id).map((r) => r.group_id);
     if (!cur.includes(gid)) setEnroll(id, { previous_groups: JSON.stringify(cur) });
     db.prepare('DELETE FROM device_group_map WHERE device_id = ? AND group_id <> ?').run(id, gid);
     baseAdd({ device_id: id, group_id: gid, _user: 'server' });
+    setEnroll(id, { quarantine_reason: String(reason || '').slice(0, 200), quarantined_at: now() });
     cache.at = 0;
   }
 
@@ -159,7 +164,7 @@ module.exports = function install({ db, sockets, adminActions, deviceActions, pa
       // The identity of a device that registers again with an invite cannot be trusted until a reviewer approves it.
       db.prepare('DELETE FROM device_secrets WHERE device_id = ?').run(id);
       if (s.quarantine) {
-        quarantine(id);
+        quarantine(id, 'registered again with code "' + label + '"');
         audit('server', id, 'device_quarantined', 'registered again with invite "' + label + '", sent back to quarantine, stored password cleared', 'ok');
         notify('device.reenrolled', { device: deviceInfo(id), invite: { label }, text: 'Existing device ' + id + ' registered again and is waiting for approval' });
       } else {
@@ -177,7 +182,7 @@ module.exports = function install({ db, sockets, adminActions, deviceActions, pa
       audit('server', id, 'device_enrolled', 'invite "' + label + '" (no quarantine)' + (g ? ', group ' + g.name : ', no group'), 'ok');
       notify('device.enrolled', { device: deviceInfo(id), invite: { label }, text: 'New device ' + id + ' enrolled with "' + label + '"' });
     } else if (s.quarantine) {
-      quarantine(id);
+      quarantine(id, 'new device, code "' + label + '"');
       audit('server', id, 'device_quarantined', 'new device enrolled with invite "' + label + '"', 'ok');
       notify('device.quarantined', { device: deviceInfo(id), invite: { label }, text: 'New device ' + id + ' is waiting for approval' });
     } else {
@@ -257,6 +262,22 @@ module.exports = function install({ db, sockets, adminActions, deviceActions, pa
     };
   };
 
+  adminActions.listInviteDevices = (i) => {
+    const inv = byCode(i.code);
+    if (!inv) return { success: false, code: 'not_found' };
+    const rows = db.prepare(`SELECT d.device_id, d.name, d.computer_name, e.enrolled_at FROM device_enrollment e
+      JOIN devices d ON d.device_id = e.device_id WHERE e.invite_code = ? ORDER BY e.enrolled_at DESC LIMIT 500`).all(inv.code);
+    const qid = groupId();
+    return {
+      success: true, label: inv.label || '',
+      devices: rows.map((r) => ({
+        device_id: r.device_id, name: r.name || r.computer_name || r.device_id, online: sockets.has(r.device_id),
+        quarantined: isQuarantined(r.device_id), enrolled_at: r.enrolled_at,
+        groups: db.prepare('SELECT g.name FROM device_group_map m JOIN policy_groups g ON g.id = m.group_id WHERE m.device_id = ? AND g.id <> ? ORDER BY g.name').all(r.device_id, qid).map((g) => g.name)
+      }))
+    };
+  };
+
   adminActions.revokeInvite = (i) => {
     const inv = byCode(i.code);
     if (!inv) return { success: false, code: 'not_found' };
@@ -266,7 +287,7 @@ module.exports = function install({ db, sockets, adminActions, deviceActions, pa
       for (const r of db.prepare('SELECT device_id FROM device_enrollment WHERE invite_code = ?').all(inv.code)) {
         if (isQuarantined(r.device_id)) continue;
         if (!db.prepare('SELECT 1 AS x FROM devices WHERE device_id = ?').get(r.device_id)) continue;
-        quarantine(r.device_id);
+        quarantine(r.device_id, 'its code "' + (inv.label || inv.code.slice(0, 4) + '...') + '" was revoked by ' + (i._user || 'an admin'));
         moved++;
         audit(i._user, r.device_id, 'device_quarantined', 'its invite code was revoked', 'ok');
       }
@@ -288,7 +309,7 @@ module.exports = function install({ db, sockets, adminActions, deviceActions, pa
     if (!a || !a.reviewer) return fail('only global admins and the named reviewers can see new devices', { code: 'forbidden' });
     const gid = groupId();
     const rows = db.prepare(`SELECT d.device_id, d.name, d.computer_name, d.os, d.local_ip, d.created_at, d.last_seen,
-        e.invite_code, e.enrolled_at, e.reenrolled, e.previous_groups, i.label AS invite_label
+        e.invite_code, e.enrolled_at, e.reenrolled, e.previous_groups, e.quarantine_reason, e.quarantined_at, i.label AS invite_label
       FROM device_group_map m JOIN devices d ON d.device_id = m.device_id
       LEFT JOIN device_enrollment e ON e.device_id = d.device_id LEFT JOIN invites i ON i.code = e.invite_code
       WHERE m.group_id = ? ORDER BY d.created_at DESC`).all(gid);
@@ -301,7 +322,7 @@ module.exports = function install({ db, sockets, adminActions, deviceActions, pa
         return {
           device_id: r.device_id, name: r.name || r.computer_name || r.device_id, computer_name: r.computer_name, os: r.os, local_ip: r.local_ip,
           online: sockets.has(r.device_id), last_seen: r.last_seen, enrolled_at: r.enrolled_at || r.created_at,
-          reenrolled: !!r.reenrolled, invite_label: r.invite_label || (r.invite_code ? r.invite_code.slice(0, 4) + '...' : ''), previous_groups: prev
+          reenrolled: !!r.reenrolled, invite_label: r.invite_label || (r.invite_code ? r.invite_code.slice(0, 4) + '...' : ''), previous_groups: prev, reason: r.quarantine_reason || '', quarantined_at: r.quarantined_at || null
         };
       })
     };
@@ -398,7 +419,7 @@ module.exports = function install({ db, sockets, adminActions, deviceActions, pa
     let already = 0;
     for (const id of ids) {
       if (isQuarantined(id)) { already++; continue; }
-      quarantine(id);
+      quarantine(id, 'sent to quarantine by ' + (i._user || 'an admin'));
       moved++;
       audit(i._user, id, 'device_quarantined', 'sent to quarantine by ' + (i._user || 'an admin'), 'ok');
       notify('device.quarantined', { device: deviceInfo(id), invite: { label: '' }, text: 'Device ' + id + ' was sent to quarantine by ' + (i._user || 'an admin') });

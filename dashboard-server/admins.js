@@ -472,6 +472,7 @@ module.exports = function install({ db, auth, adminActions, parse, now, enrollme
     approveDevices: { perm: 'policy.assign', kind: 'custom' },
     listInvites: { perm: 'devices.invite', kind: 'global' },
     revokeInvite: { perm: 'devices.invite', kind: 'global' },
+    listInviteDevices: { perm: 'devices.invite', kind: 'global' },
     getEnrollmentSettings: { perm: 'admins.manage', kind: 'global' },
     saveEnrollmentSettings: { perm: 'admins.manage', kind: 'global' },
     testEnrollmentWebhook: { perm: 'admins.manage', kind: 'global' },

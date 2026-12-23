@@ -48,9 +48,15 @@ async function loadWaiting() {
   groupSel.append(el('option', { value: '', textContent: 'No group' }));
   for (const g of r.groups) groupSel.append(el('option', { value: String(g.id), textContent: g.name }));
   const approveBtn = el('button', { textContent: 'Approve selected', disabled: true });
+  const restoreBtn = el('button', { className: 'alt', textContent: 'Restore previous groups', disabled: true });
+  const byId = new Map(r.devices.map((d) => [d.device_id, d]));
+  const cbs = [];
+  const pickedWithPrev = () => [...picked].filter((id) => ((byId.get(id) || {}).previous_groups || []).length);
   const sync = () => {
     waitingSelected = picked.size;
     approveBtn.disabled = picked.size === 0;
+    restoreBtn.disabled = pickedWithPrev().length === 0;
+    restoreBtn.textContent = pickedWithPrev().length ? 'Restore previous groups (' + pickedWithPrev().length + ')' : 'Restore previous groups';
     approveBtn.textContent = picked.size ? 'Approve ' + picked.size + ' selected' : 'Approve selected';
   };
   const approve = async (ids, restore) => {
@@ -62,9 +68,32 @@ async function loadWaiting() {
     loadWaiting();
   };
   approveBtn.onclick = () => approve([...picked], false);
+  restoreBtn.onclick = () => {
+    const ids = pickedWithPrev();
+    if (ids.length && confirm('Put ' + ids.length + ' device(s) back into the groups they had before quarantine?')) approve(ids, true);
+  };
+  const selector = el('select', { title: 'Tick every device that matches' });
+  selector.append(el('option', { value: '', textContent: 'Select...' }), el('option', { value: 'all', textContent: 'All devices' }),
+    el('option', { value: 'prev', textContent: 'Devices with saved groups' }), el('option', { value: 'none', textContent: 'Clear the selection' }));
+  const codeCounts = new Map();
+  for (const d of r.devices) {
+    const k = d.invite_label || 'Unknown code';
+    codeCounts.set(k, (codeCounts.get(k) || 0) + 1);
+  }
+  for (const [label, n] of codeCounts) selector.append(el('option', { value: 'code:' + label, textContent: 'From code "' + label + '" (' + n + ')' }));
+  selector.onchange = () => {
+    const v = selector.value;
+    selector.value = '';
+    for (const x of cbs) {
+      const hit = v === 'all' || (v === 'prev' && x.d.previous_groups.length > 0) || (v.startsWith('code:') && (x.d.invite_label || 'Unknown code') === v.slice(5));
+      x.cb.checked = v === 'none' ? false : (hit ? true : x.cb.checked);
+      x.cb.onchange();
+    }
+  };
   const rows = el('tbody');
   for (const d of r.devices) {
     const cb = el('input', { type: 'checkbox' });
+    cbs.push({ cb, d });
     cb.onchange = () => { if (cb.checked) picked.add(d.device_id); else picked.delete(d.device_id); sync(); };
     const acts = el('td');
     if (UI.allowed('remote.connect')) {
@@ -83,6 +112,7 @@ async function loadWaiting() {
       } }));
     }
     const how = el('td', {}, d.invite_label ? 'Code: ' + d.invite_label : 'Unknown code');
+    if (d.reason) how.append(el('div', { className: 'note', textContent: d.reason + (d.quarantined_at ? ', ' + when(d.quarantined_at) : '') }));
     if (d.reenrolled) how.append(' ', pill('warn', 're-enrolled'));
     rows.append(el('tr', {},
       el('td', {}, cb),
@@ -96,7 +126,7 @@ async function loadWaiting() {
   if (!r.devices.length) rows.append(el('tr', {}, el('td', { colSpan: 7, className: 'note', textContent: 'No devices are waiting.' })));
   box.append(card(
     note('New devices, and devices that enrolled again, stay here until you approve them. Only global admins and the reviewers named in Settings can see this page. You can connect and browse files to find out whose machine it is. Password, network and policy changes and Backstage changes are blocked until it is approved.'),
-    el('div', { className: 'tools' }, el('label', {}, 'Approve into: '), groupSel, approveBtn, el('button', { className: 'alt', textContent: 'Refresh', onclick: loadWaiting })),
+    el('div', { className: 'tools' }, el('label', {}, 'Approve into: '), groupSel, approveBtn, restoreBtn, selector, el('button', { className: 'alt', textContent: 'Refresh', onclick: loadWaiting })),
     el('table', {}, el('thead', {}, el('tr', {}, el('th'), el('th', { textContent: 'Device' }), el('th', { textContent: 'System' }), el('th', { textContent: 'Enrolled' }), el('th', { textContent: 'How' }), el('th', { textContent: 'Status' }), el('th', { textContent: 'Actions' }))), rows)));
   if (!r.quarantine_enabled) box.prepend(card(note('Quarantine is switched off. New devices go straight in. Devices already here stay hidden until approved.')));
 }
@@ -132,7 +162,7 @@ async function loadCodes() {
     el('div', { className: 'field' }, el('label', { textContent: 'Stops working after' }), hours, ' hours   and/or   after ', uses, ' devices'),
     field('Group for devices that skip quarantine', grp),
     hint, el('div', { className: 'tools' }, create), result),
-    card(el('h2', { textContent: 'Codes' }), el('div', { id: 'codetable' })));
+    card(el('h2', { textContent: 'Codes' }), el('div', { id: 'codetable' })), el('div', { id: 'codedevs' }));
   loadCodesTable(r);
 }
 async function loadCodesTable(first) {
@@ -144,6 +174,7 @@ async function loadCodesTable(first) {
   for (const c of r.invites) {
     const st = { active: 'ok', revoked: 'bad', expired: 'warn', 'used up': 'warn' }[c.status] || '';
     const acts = el('td');
+    if (c.devices) acts.append(el('button', { className: 'small alt', textContent: 'Devices', onclick: () => showCodeDevices(c) }), ' ');
     if (c.status === 'active') {
       acts.append(el('button', { className: 'small alt', textContent: 'Copy', onclick: () => copy(c.code) }), ' ',
         el('button', { className: 'small danger', textContent: 'Revoke', onclick: () => revoke(c, false) }), ' ');
@@ -162,11 +193,34 @@ async function loadCodesTable(first) {
   if (!r.invites.length) body.append(el('tr', {}, el('td', { colSpan: 8, className: 'note', textContent: 'No codes yet' })));
   holder.replaceChildren(el('table', {}, el('thead', {}, el('tr', {}, ...['Label', 'Code', 'Type', 'Status', 'Use', 'Expires', 'Created', ''].map((h) => el('th', { textContent: h })))), body));
 }
+async function showCodeDevices(c) {
+  const holder = $('#codedevs');
+  const r = await api('listInviteDevices', { code: c.code });
+  if (!r.success) return msg('Could not list them: ' + (r.error || r.code), true);
+  const body = el('tbody');
+  for (const d of r.devices) {
+    body.append(el('tr', {}, el('td', { textContent: d.name + ' (' + d.device_id + ')' }), el('td', { textContent: d.groups.join(', ') || 'No group' }),
+      el('td', {}, pill(d.quarantined ? 'warn' : (d.online ? 'ok' : ''), d.quarantined ? 'In quarantine' : (d.online ? 'Online' : 'Offline'))), el('td', { textContent: when(d.enrolled_at) })));
+  }
+  if (!r.devices.length) body.append(el('tr', {}, el('td', { colSpan: 4, className: 'note', textContent: 'No devices enrolled with this code.' })));
+  holder.replaceChildren(card(el('h2', { textContent: 'Devices that enrolled with "' + (c.label || c.code) + '"' }),
+    el('table', {}, el('thead', {}, el('tr', {}, ...['Device', 'Groups', 'Status', 'Enrolled'].map((h) => el('th', { textContent: h })))), body)));
+}
 async function revoke(c, quarantine) {
+  let listText = '';
+  if (quarantine) {
+    const l = await api('listInviteDevices', { code: c.code });
+    if (l.success) {
+      const live = l.devices.filter((d) => !d.quarantined);
+      listText = '\n\n' + live.length + ' device(s) would move to quarantine' + (l.devices.length - live.length ? ' (' + (l.devices.length - live.length) + ' already there)' : '') + ':\n' +
+        live.slice(0, 15).map((d) => d.name + ' (' + d.device_id + ')' + (d.groups.length ? ' in ' + d.groups.join(', ') : '')).join('\n') +
+        (live.length > 15 ? '\nand ' + (live.length - 15) + ' more' : '') + '\n\nTheir groups are saved. Restore them from the Waiting tab.';
+    }
+  }
   const text = quarantine
     ? (c.status === 'revoked' ? 'Send the ' : 'Revoke this code and send the ') + c.devices + ' devices that enrolled with it back to quarantine?'
     : 'Revoke this code? Devices that already enrolled keep working.';
-  if (!confirm(text)) return;
+  if (!confirm(text + listText)) return;
   const x = await api('revokeInvite', { code: c.code, quarantine_devices: quarantine });
   if (x.success) msg((c.status === 'revoked' ? 'Done.' : 'Revoked.') + (x.quarantined ? ' ' + x.quarantined + ' devices sent to quarantine.' : (c.status === 'revoked' ? ' They were already in quarantine.' : ''))); else msg('Failed: ' + (x.error || x.code), true);
   loadCodes();
