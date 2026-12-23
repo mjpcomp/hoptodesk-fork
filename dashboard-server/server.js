@@ -318,6 +318,7 @@ const auditkeeper = require('./auditkeeper')(ctx);
 require('./passwords')(ctx);
 require('./notes')(ctx);
 ctx.enrollment = require('./enrollment')(ctx);
+require('./devicebulk')(ctx);
 require('./tickets')(ctx);
 require('./admins')(ctx);
 auditkeeper.guard();

@@ -74,7 +74,7 @@ async function loadWaiting() {
     if (UI.allowed('devices.delete')) {
       acts.append(el('button', { className: 'small danger', textContent: 'Remove', onclick: async () => {
         if (!confirm('Remove ' + d.device_id + ' from the dashboard? A device that enrolled legitimately can enroll again.')) return;
-        const x = await api('deleteDevice', { device_id: d.device_id });
+        const x = await api('deleteDevice', { device_id: d.device_id, confirm_id: d.device_id });
         if (x.success) { msg('Removed.'); loadWaiting(); } else msg('Failed: ' + (x.error || x.code), true);
       } }));
     }

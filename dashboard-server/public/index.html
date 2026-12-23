@@ -19,6 +19,7 @@
 <span class='grow'></span>
 <span id='count' class='note'></span>
 <button id='bulkpw' class='alt' disabled>Set password for selected</button>
+<select id='bulkact' disabled title='Do something to every selected device'><option value=''>Actions for selected</option></select>
 <button id='invite'>New invite code</button>
 </div>
 <table>
@@ -249,12 +250,14 @@ function syncSelection() {
   const b = $('#bulkpw');
   b.textContent = selected.size ? 'Set password for ' + selected.size + ' selected' : 'Set password for selected';
   b.disabled = selected.size === 0;
+  const ba = $('#bulkact');
+  if (ba) ba.disabled = selected.size === 0;
   for (const g of document.querySelectorAll('.grpsel')) g.disabled = selected.size === 0;
 }
 
 function selectCell(dev) {
   const td = el('td');
-  if (!UI.allowed('passwords.manage') && !UI.allowed('policy.assign')) return td;
+  if (!UI.allowed('passwords.manage') && !UI.allowed('policy.assign') && !UI.allowed('devices.delete') && !UI.allowed('backstage.write') && !UI.allowed('devices.wake')) return td;
   const cb = el('input', { type: 'checkbox', checked: selected.has(dev.device_id) });
   cb.onchange = () => {
     if (cb.checked) selected.add(dev.device_id); else selected.delete(dev.device_id);
@@ -878,11 +881,14 @@ function buildDetail(dev0) {
   const usageSlot = el('div');
   const moreSlot = el('div');
   const chartSlot = el('div');
+  const removeBtn = UI.allowed('devices.delete')
+    ? el('button', { className: 'small danger', textContent: 'Remove this device', title: 'Remove it from the dashboard', onclick: () => window.removeDevicesUi([id]) })
+    : '';
   const left = el('div', {}, cardx('Edit device',
     fld('Device name', el('div', { className: 'row2' }, nameIn, nameBtn)),
     fld('Tags', tagBox, el('div', { className: 'row2' }, tagIn, tagBtn)),
     fld('Notes', area, meta, noteBtn),
-    wake));
+    wake, removeBtn));
   const right = el('div', {}, cardx('Connection info', infoSlot, usageSlot, moreSlot));
   e.root = el('div', { className: 'detail-box' }, el('div', { className: 'grid2' }, left, right), cardx('Session log (remote sessions, last 7 days)', chartSlot), backstageCard(id, () => e.dev));
 
@@ -1096,5 +1102,6 @@ async function bulkPassword() {
   setInterval(load, 15000);
 })();
 </script>
+<script src='bulk.js'></script>
 </body>
 </html>
