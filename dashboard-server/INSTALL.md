@@ -130,8 +130,22 @@ The image uses Node 22, runs as a non-root user, and keeps the database in the `
 
 1. Start the server. The startup lines list the settings in force.
 2. Open `/admin/` through the proxy and sign in. While no global admin has finished setup, the `ADMIN_TOKEN` works. Accounts listed in `BOOTSTRAP_ADMINS` start as global admins.
-3. Each admin sets a password and enrolls an authenticator app or a passkey from a setup link. Links last `SETUP_LINK_HOURS` (24 by default). After a global admin finishes setup, token sign-in is turned off unless `ALLOW_API_TOKENS=true`.
+3. A global admin creates each admin from the Admins page, which gives a one-time setup link. The person opens it, chooses a password and enrolls an authenticator app or a passkey. Links last `SETUP_LINK_HOURS` (24 by default). After a global admin finishes setup, token sign-in is turned off unless `ALLOW_API_TOKENS=true`.
 4. Add a passkey or security key as soon as you can, and keep backup codes somewhere safe.
+
+## Recovery and checks
+
+`localauth.js` has a command line for lockouts and lost devices. Run it from the `dashboard-server` folder, with the same environment as the server (`DB_PATH` and `SECRET_KEY`). In Docker, run it inside the container, for example `docker compose exec dashboard node localauth.js list`.
+
+| Command | What it does |
+| --- | --- |
+| `node localauth.js list` | Lists the local sign-in accounts. |
+| `node localauth.js unlock <username>` | Clears a lockout for one account. `--all` clears every account. |
+| `node localauth.js reset <username>` | Starts the account over. It removes the password, authenticator, backup codes and passkeys, ends the account's sessions, and prints a new setup link. |
+| `node localauth.js passkeys-clear <username> [host]` | Removes the account's passkeys, optionally only those for one hostname. Use it after the dashboard moves to a new hostname. |
+| `node localauth.js check-config` | Checks `security.json`. |
+
+Keep at least one global admin whose sign-in works. If every global admin is locked out, `unlock` or `reset` from the server console is the way back in.
 
 ## The Terminal button
 
