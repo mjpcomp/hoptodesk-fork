@@ -519,6 +519,21 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
     }
   }
 
+  // The same refusal repeated by a page that keeps polling is logged once per 10 minutes.
+  const lastDenied = new Map();
+  const noteDenied = (a, name, devId, err) => {
+    const key = a.name + '|' + name + '|' + err + '|' + (devId || '');
+    const t = now();
+    const prev = lastDenied.get(key);
+    if (prev && t - prev < 600000) return;
+    lastDenied.set(key, t);
+    if (lastDenied.size > 2000) {
+      for (const [k, v] of lastDenied) if (t - v >= 600000) lastDenied.delete(k);
+      if (lastDenied.size > 2000) lastDenied.clear();
+    }
+    audit(a.name, devId, 'denied', name + ': ' + err, 'denied');
+  };
+
   // Wrap every admin action. An action without a rule is restricted to global admins.
   for (const name of Object.keys(adminActions)) {
     const orig = adminActions[name];
@@ -529,7 +544,7 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
       let err;
       try { err = check(a, rule, i); } catch (e) { err = 'permission check failed'; }
       if (err) {
-        audit(a.name, i.device_id, 'denied', name + ': ' + err, 'denied');
+        noteDenied(a, name, i.device_id, err);
         return { success: false, code: 'forbidden', error: err };
       }
       const input = Object.assign({}, i, { _admin: a });
