@@ -47,7 +47,7 @@ const isTrue = (v) => v === true || v === 'true';
 const fail = (error) => ({ success: false, error });
 const cleanName = (s) => s.length > 0 && !s.split('').some((ch) => ch.charCodeAt(0) < 32);
 
-module.exports = function install({ db, auth, adminActions, parse, now }) {
+module.exports = function install({ db, auth, adminActions, parse, now, enrollment }) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS audit (
@@ -113,7 +113,7 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
   };
 
   const synthetic = (name, shared) => ({
-    id: 0, name, role: 'Global admin', perms: new Set(['*']), scope: { all: true, groups: new Set(), ungrouped: true }, shared: !!shared
+    id: 0, name, role: 'Global admin', perms: new Set(['*']), scope: { all: true, groups: new Set(), ungrouped: true }, shared: !!shared, reviewer: true
   });
   function adminFor(name) {
     name = String(name || '');
@@ -125,6 +125,7 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
     const isGlobal = row.role_kind === 'global';
     return {
       id: row.id, name: row.display_name, role: row.role_name, shared: false,
+      reviewer: isGlobal || !!(enrollment && enrollment.isReviewer(row.display_name)),
       perms: new Set(isGlobal ? ['*'] : (parse(row.role_perms) || [])),
       scope: { all: isGlobal || !!row.scope_all, groups: new Set((parse(row.groups) || []).map(Number)), ungrouped: isGlobal || !!row.ungrouped }
     };
@@ -134,6 +135,8 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
   const groupsOf = (id) => db.prepare('SELECT group_id FROM device_group_map WHERE device_id = ?').all(String(id)).map((r) => r.group_id);
   // A device in several groups is visible to anyone who holds any one of them.
   const deviceAllowed = (a, id) => {
+    // Devices in the new-device quarantine are visible only to global admins and the named reviewers.
+    if (enrollment && enrollment.isQuarantined(id)) return !!a.reviewer;
     if (a.scope.all) return true;
     const gs = groupsOf(id);
     return gs.length === 0 ? a.scope.ungrouped : gs.some((g) => a.scope.groups.has(g));
@@ -162,7 +165,7 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
       const g = db.prepare('SELECT name FROM policy_groups WHERE id = ?').get(id);
       return { id, name: g ? g.name : 'group ' + id };
     });
-    return { success: true, name: a.name, role: a.role, shared: a.shared, permissions: a.perms.has('*') ? ['*'] : [...a.perms], scope: { all: a.scope.all, groups, ungrouped: a.scope.ungrouped } };
+    return { success: true, name: a.name, role: a.role, shared: a.shared, reviewer: !!a.reviewer, permissions: a.perms.has('*') ? ['*'] : [...a.perms], scope: { all: a.scope.all, groups, ungrouped: a.scope.ungrouped } };
   };
 
   adminActions.listAdmins = () => {
@@ -324,7 +327,7 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
   }
   function auditQuery(a, i, limit, offset) {
     const f = auditFilter(i);
-    if (a.scope.all) {
+    if (a.scope.all && (a.reviewer || !enrollment || !enrollment.anyQuarantined())) {
       const total = db.prepare('SELECT COUNT(*) AS n FROM audit' + f.where).get(...f.params).n;
       const rows = db.prepare('SELECT ' + AUDIT_COLS + ' FROM audit' + f.where + ' ORDER BY id DESC LIMIT ? OFFSET ?').all(...f.params, limit, offset);
       return { rows, total, capped: false };
@@ -341,7 +344,7 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
       if (!chunk.length) break;
       scanned += chunk.length;
       last = chunk[chunk.length - 1].id;
-      for (const r of chunk) if (r.device_id && deviceAllowed(a, r.device_id)) matched.push(r);
+      for (const r of chunk) if (r.device_id ? deviceAllowed(a, r.device_id) : a.scope.all) matched.push(r);
     }
     return { rows: matched.slice(offset, offset + limit), total: matched.length, capped };
   }
@@ -368,10 +371,10 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
   };
 
   // Scoped views of list style results.
-  const scopedList = (a, i) => !a.scope.all && !i.device_id;
+  const scopedList = (a, i) => !i.device_id && (!a.scope.all || (!a.reviewer && !!enrollment && enrollment.anyQuarantined()));
   const RUN = {
     devices: async (orig, i, a) => {
-      if (a.scope.all) return orig(i);
+      if (a.scope.all && (a.reviewer || !enrollment || !enrollment.anyQuarantined())) return orig(i);
       const per = Math.min(Number(i.per_page) || 50, 500);
       const page = Math.max(Number(i.page) || 1, 1);
       let all = [];
@@ -392,7 +395,7 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
       const per = Math.min(Number(i.per_page) || 100, 1000);
       const r = await orig(Object.assign({}, i, { per_page: 1000 }));
       if (!r.success) return r;
-      r.audit = r.audit.filter((e) => e.device_id && deviceAllowed(a, e.device_id)).slice(0, per);
+      r.audit = r.audit.filter((e) => (e.device_id ? deviceAllowed(a, e.device_id) : a.scope.all)).slice(0, per);
       return r;
     },
     tickets: async (orig, i, a) => {
@@ -416,6 +419,7 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
     groups: async (orig, i, a) => {
       const r = await orig(i);
       if (r.success && !a.scope.all) r.groups = r.groups.filter((g) => a.scope.groups.has(g.id));
+      if (r.success && enrollment && !a.reviewer) r.groups = r.groups.filter((g) => g.id !== enrollment.groupId());
       return r;
     }
   };
@@ -447,6 +451,14 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
     getAudit: { perm: 'audit.view', kind: 'device_opt', run: 'audit' },
     searchAudit: { perm: 'audit.view', kind: 'device_opt' },
     exportAudit: { perm: 'audit.view', kind: 'device_opt' },
+    getEnrollmentStatus: { open: true },
+    listQuarantined: { perm: 'devices.view', kind: 'custom' },
+    approveDevices: { perm: 'policy.assign', kind: 'custom' },
+    listInvites: { perm: 'devices.invite', kind: 'global' },
+    revokeInvite: { perm: 'devices.invite', kind: 'global' },
+    getEnrollmentSettings: { perm: 'admins.manage', kind: 'global' },
+    saveEnrollmentSettings: { perm: 'admins.manage', kind: 'global' },
+    testEnrollmentWebhook: { perm: 'admins.manage', kind: 'global' },
     getGlobalPolicy: { perm: 'policy.view' },
     getEffectivePolicy: { perm: 'policy.view', kind: 'device' },
     setGlobalPolicy: { perm: 'policy.global', kind: 'global' },
@@ -534,6 +546,18 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
     audit(a.name, devId, 'denied', name + ': ' + err, 'denied');
   };
 
+  // Devices in the new-device quarantine group: nothing is sent to them that carries a secret or changes their configuration.
+  const Q_BLOCKED = new Set(['setPassword', 'setPasswordMany', 'setPolicy', 'setNetwork', 'setClientSettings', 'runCommand', 'mcp']);
+  const quarantineBlock = (name, i) => {
+    if (!enrollment || !enrollment.anyQuarantined()) return null;
+    if (name === 'setNetwork' && (i.all === true || i.all === 'true')) return 'devices are waiting in quarantine: approve or remove them before changing the network for all devices';
+    const ids = i.device_id ? [String(i.device_id)] : (Array.isArray(i.device_ids) ? i.device_ids.map(String) : []);
+    if (!ids.some((x) => enrollment.isQuarantined(x))) return null;
+    if (Q_BLOCKED.has(name)) return 'that device is in quarantine: approve it into a group first';
+    if (name === 'backstage' && !READ_OPS.has(String(i.operation))) return 'only read-only Backstage operations are allowed on a device in quarantine';
+    return null;
+  };
+
   // Wrap every admin action. An action without a rule is restricted to global admins.
   for (const name of Object.keys(adminActions)) {
     const orig = adminActions[name];
@@ -543,6 +567,7 @@ module.exports = function install({ db, auth, adminActions, parse, now }) {
       if (!a) return { success: false, code: 'forbidden', error: 'unknown or inactive admin' };
       let err;
       try { err = check(a, rule, i); } catch (e) { err = 'permission check failed'; }
+      if (!err) err = quarantineBlock(name, i);
       if (err) {
         noteDenied(a, name, i.device_id, err);
         return { success: false, code: 'forbidden', error: err };

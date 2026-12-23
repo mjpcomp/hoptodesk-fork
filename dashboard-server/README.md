@@ -81,6 +81,12 @@ Add these entries to the client `api.json`, alongside `rendezvous` and `turnserv
 
 Then enter an invite code in the client under Settings > Dashboard. Create invite codes from the Devices page.
 
+## New devices and invite codes
+
+New devices, and existing devices that enroll again, go to a "New devices" group first. Only global admins and the reviewers named on the New devices page (Settings tab) can see that group. A reviewer can connect, browse files and open a terminal to find out whose machine it is, then approve it into a real group. Sending passwords, network or policy changes and Backstage changes to a waiting device is blocked until it is approved. A device that enrolls again also loses its stored password, and its earlier groups are offered when it is approved.
+
+Invite codes are managed on the same page: a label, an expiry time, a limit on how many devices may use it, and a Revoke button. Revoking can also send every device that enrolled with that code back to quarantine. A code made for a planned rollout can skip quarantine and put devices straight into a group, but it must have an expiry time, a use limit, or both. Set `ALLOW_PERMANENT_SKIP_CODES=true` on the server to allow codes with neither. A webhook can announce new devices, devices that enrolled again, and revoked codes.
+
 ## Updating
 
     git pull

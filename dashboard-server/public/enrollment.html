@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang='en'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<title>New devices</title>
+<link rel='stylesheet' href='app.css'>
+</head>
+<body>
+<div id='page'>
+<div class='tabs'><button class='on' id='tab-waiting'>Waiting for approval</button><button id='tab-codes'>Invite codes</button><button id='tab-settings'>Settings</button></div>
+<section id='waiting'></section>
+<section id='codes' hidden></section>
+<section id='settings' hidden></section>
+</div>
+<script src='common.js'></script>
+<script>
+const { $, el, api, msg, field, when } = UI;
+const SAFE_ID = /^[0-9A-Za-z_.@-]{1,40}$/;
+const note = (t) => el('div', { className: 'note', textContent: t });
+const pill = (cls, t) => el('span', { className: 'pill ' + cls, textContent: t });
+const copy = (t) => navigator.clipboard.writeText(t).then(() => msg('Copied.'), () => msg('Could not copy. Select the text and copy it.', true));
+const card = (...kids) => el('div', { className: 'card' }, ...kids);
+
+async function openLink(id, type) {
+  const r = await api('getConnectionLink', { device_id: id, type });
+  if (r.success) location.href = r.url; else msg('Could not build the link: ' + (r.error || r.code), true);
+}
+async function openTerminal(id) {
+  if (!SAFE_ID.test(id)) return msg('That device ID cannot go in a link.', true);
+  let r = null;
+  try { r = await api('recordTerminal', { device_id: id }); } catch (e) { r = null; }
+  if (!r || !r.success) return msg('Terminal not opened: ' + ((r && (r.error || r.code)) || 'the audit entry could not be saved'), true);
+  location.href = 'htdterm://' + encodeURIComponent(id);
+}
+
+// ---- Waiting for approval ----
+async function loadWaiting() {
+  const box = $('#waiting');
+  const r = await api('listQuarantined');
+  box.replaceChildren();
+  if (!r.success) return box.append(card(note('Not available: ' + (r.error || r.code))));
+  const picked = new Set();
+  const groupSel = el('select');
+  groupSel.append(el('option', { value: '', textContent: 'No group' }));
+  for (const g of r.groups) groupSel.append(el('option', { value: String(g.id), textContent: g.name }));
+  const approveBtn = el('button', { textContent: 'Approve selected', disabled: true });
+  const sync = () => {
+    approveBtn.disabled = picked.size === 0;
+    approveBtn.textContent = picked.size ? 'Approve ' + picked.size + ' selected' : 'Approve selected';
+  };
+  const approve = async (ids, restore) => {
+    const body = { device_ids: ids };
+    if (restore) body.restore_previous = true; else body.group_id = groupSel.value ? Number(groupSel.value) : null;
+    const x = await api('approveDevices', body);
+    if (x.success) msg('Approved ' + x.approved + ' device(s).');
+    else msg('Could not approve: ' + (x.error || (x.failed && x.failed[0] && x.failed[0].error) || x.code), true);
+    loadWaiting();
+  };
+  approveBtn.onclick = () => approve([...picked], false);
+  const rows = el('tbody');
+  for (const d of r.devices) {
+    const cb = el('input', { type: 'checkbox' });
+    cb.onchange = () => { if (cb.checked) picked.add(d.device_id); else picked.delete(d.device_id); sync(); };
+    const acts = el('td');
+    if (UI.allowed('remote.connect')) {
+      acts.append(el('button', { className: 'small', textContent: 'Connect', onclick: () => openLink(d.device_id, 'connect') }), ' ',
+        el('button', { className: 'small alt', textContent: 'Terminal', onclick: () => openTerminal(d.device_id) }), ' ');
+    }
+    if (UI.allowed('remote.files')) acts.append(el('button', { className: 'small alt', textContent: 'Files', onclick: () => openLink(d.device_id, 'filetransfer') }), ' ');
+    if (d.previous_groups.length) {
+      acts.append(el('button', { className: 'small alt', textContent: 'Restore ' + d.previous_groups.map((g) => g.name).join(', '), onclick: () => approve([d.device_id], true) }), ' ');
+    }
+    if (UI.allowed('devices.delete')) {
+      acts.append(el('button', { className: 'small danger', textContent: 'Remove', onclick: async () => {
+        if (!confirm('Remove ' + d.device_id + ' from the dashboard? A device that enrolled legitimately can enroll again.')) return;
+        const x = await api('deleteDevice', { device_id: d.device_id });
+        if (x.success) { msg('Removed.'); loadWaiting(); } else msg('Failed: ' + (x.error || x.code), true);
+      } }));
+    }
+    const how = el('td', {}, d.invite_label ? 'Code: ' + d.invite_label : 'Unknown code');
+    if (d.reenrolled) how.append(' ', pill('warn', 're-enrolled'));
+    rows.append(el('tr', {},
+      el('td', {}, cb),
+      el('td', {}, el('b', { textContent: d.name }), el('div', { className: 'note', textContent: d.device_id + (d.computer_name ? ' / ' + d.computer_name : '') })),
+      el('td', { textContent: [d.os, d.local_ip].filter(Boolean).join(' / ') }),
+      el('td', { textContent: when(d.enrolled_at) }),
+      how,
+      el('td', {}, pill(d.online ? 'ok' : '', d.online ? 'Online' : 'Offline')),
+      acts));
+  }
+  if (!r.devices.length) rows.append(el('tr', {}, el('td', { colSpan: 7, className: 'note', textContent: 'No devices are waiting.' })));
+  box.append(card(
+    note('New devices, and devices that enrolled again, stay here until you approve them. Only global admins and the reviewers named in Settings can see this page. You can connect and browse files to find out whose machine it is. Password, network and policy changes and Backstage changes are blocked until it is approved.'),
+    el('div', { className: 'tools' }, el('label', {}, 'Approve into: '), groupSel, approveBtn, el('button', { className: 'alt', textContent: 'Refresh', onclick: loadWaiting })),
+    el('table', {}, el('thead', {}, el('tr', {}, el('th'), el('th', { textContent: 'Device' }), el('th', { textContent: 'System' }), el('th', { textContent: 'Enrolled' }), el('th', { textContent: 'How' }), el('th', { textContent: 'Status' }), el('th', { textContent: 'Actions' }))), rows)));
+  if (!r.quarantine_enabled) box.prepend(card(note('Quarantine is switched off. New devices go straight in. Devices already here stay hidden until approved.')));
+}
+
+// ---- Invite codes ----
+async function loadCodes() {
+  const box = $('#codes');
+  const r = await api('listInvites');
+  box.replaceChildren();
+  if (!r.success) return box.append(card(note('Not allowed: ' + (r.error || r.code))));
+  const label = el('input', { placeholder: 'What this code is for', size: 30, maxLength: 80 });
+  const skip = el('input', { type: 'checkbox' });
+  const hours = el('input', { type: 'number', min: 1, max: 8760, placeholder: 'hours', style: 'width:90px' });
+  const uses = el('input', { type: 'number', min: 1, max: 100000, placeholder: 'devices', style: 'width:90px' });
+  const grp = el('select');
+  grp.append(el('option', { value: '', textContent: 'No group' }));
+  for (const g of r.groups) grp.append(el('option', { value: String(g.id), textContent: g.name }));
+  const result = el('div');
+  const hint = note(r.allow_permanent
+    ? 'Codes that skip quarantine may have no limit, because this server allows it (ALLOW_PERMANENT_SKIP_CODES).'
+    : 'A code that skips quarantine must have an expiry time, a use limit, or both.');
+  const create = el('button', { textContent: 'Create code', onclick: async () => {
+    const x = await api('createInvite', { label: label.value, skip_quarantine: skip.checked, expires_hours: hours.value, max_uses: uses.value, group_id: grp.value });
+    if (!x.success) return msg('Could not create it: ' + (x.error || x.code), true);
+    result.replaceChildren(el('div', { className: 'card' }, el('div', { textContent: 'New invite code:' }), el('code', { textContent: x.invite_code, style: 'font-size:1.3em' }), ' ',
+      el('button', { className: 'small', textContent: 'Copy', onclick: () => copy(x.invite_code) })));
+    loadCodesTable();
+  } });
+  box.append(card(
+    el('h2', { textContent: 'New invite code' }),
+    field('Label', label),
+    el('div', { className: 'field' }, el('label', {}, skip, ' Skip quarantine (for a planned rollout)')),
+    el('div', { className: 'field' }, el('label', { textContent: 'Stops working after' }), hours, ' hours   and/or   after ', uses, ' devices'),
+    field('Group for devices that skip quarantine', grp),
+    hint, el('div', { className: 'tools' }, create), result),
+    card(el('h2', { textContent: 'Codes' }), el('div', { id: 'codetable' })));
+  loadCodesTable(r);
+}
+async function loadCodesTable(first) {
+  const r = first || await api('listInvites');
+  const holder = $('#codetable');
+  if (!holder) return;
+  if (!r.success) return;
+  const body = el('tbody');
+  for (const c of r.invites) {
+    const st = { active: 'ok', revoked: 'bad', expired: 'warn', 'used up': 'warn' }[c.status] || '';
+    const acts = el('td');
+    if (c.status === 'active') {
+      acts.append(el('button', { className: 'small alt', textContent: 'Copy', onclick: () => copy(c.code) }), ' ',
+        el('button', { className: 'small danger', textContent: 'Revoke', onclick: () => revoke(c, false) }), ' ');
+    }
+    if (c.devices) acts.append(el('button', { className: 'small danger', textContent: 'Revoke and quarantine ' + c.devices, onclick: () => revoke(c, true) }));
+    body.append(el('tr', {},
+      el('td', { textContent: c.label || '(no label)' }),
+      el('td', {}, el('code', { textContent: c.code })),
+      el('td', { textContent: c.skip_quarantine ? 'Skips quarantine' + (c.group_name ? ' into ' + c.group_name : '') : 'Quarantine' }),
+      el('td', {}, pill(st, c.status)),
+      el('td', { textContent: c.uses + (c.max_uses ? ' of ' + c.max_uses : '') + ' used, ' + c.devices + ' devices' }),
+      el('td', { textContent: c.expires_at ? when(c.expires_at) : 'never' }),
+      el('td', { textContent: (c.created_by || '') + ' ' + when(c.created_at) }),
+      acts));
+  }
+  if (!r.invites.length) body.append(el('tr', {}, el('td', { colSpan: 8, className: 'note', textContent: 'No codes yet' })));
+  holder.replaceChildren(el('table', {}, el('thead', {}, el('tr', {}, ...['Label', 'Code', 'Type', 'Status', 'Use', 'Expires', 'Created', ''].map((h) => el('th', { textContent: h })))), body));
+}
+async function revoke(c, quarantine) {
+  const text = quarantine
+    ? 'Revoke this code and send the ' + c.devices + ' devices that enrolled with it back to quarantine?'
+    : 'Revoke this code? Devices that already enrolled keep working.';
+  if (!confirm(text)) return;
+  const x = await api('revokeInvite', { code: c.code, quarantine_devices: quarantine });
+  if (x.success) msg('Revoked.' + (x.quarantined ? ' ' + x.quarantined + ' devices sent to quarantine.' : '')); else msg('Failed: ' + (x.error || x.code), true);
+  loadCodes();
+}
+
+// ---- Settings ----
+async function loadSettings() {
+  const box = $('#settings');
+  const s = await api('getEnrollmentSettings');
+  box.replaceChildren();
+  if (!s.success) return box.append(card(note('Not allowed: ' + (s.error || s.code))));
+  const q = el('input', { type: 'checkbox', checked: s.quarantine });
+  const revBoxes = s.admins.filter((a) => !a.global).map((a) => ({ a, box: el('input', { type: 'checkbox', checked: s.reviewers.includes(a.name) }) }));
+  const revWrap = el('div');
+  for (const x of revBoxes) revWrap.append(el('label', { className: 'perm' }, x.box, ' ' + x.a.name));
+  if (!revBoxes.length) revWrap.append(note('There are no other admins yet.'));
+  const w = s.webhook;
+  const en = el('input', { type: 'checkbox', checked: !!w.enabled });
+  const url = el('input', { value: w.url, size: 70, placeholder: 'https://...' });
+  const secret = el('input', { type: 'password', size: 40, placeholder: w.has_secret ? 'A secret is set (leave blank to keep it)' : 'Optional signing secret' });
+  const clear = el('input', { type: 'checkbox' });
+  const format = el('select');
+  format.append(el('option', { value: 'json', textContent: 'JSON' }), el('option', { value: 'slack', textContent: 'Text message ({text}, Slack style)' }));
+  format.value = w.format;
+  const evBoxes = s.events.map((e) => ({ e, box: el('input', { type: 'checkbox', checked: w.events.includes(e) }) }));
+  const evWrap = el('div');
+  for (const x of evBoxes) evWrap.append(el('label', { className: 'perm' }, x.box, ' ' + x.e));
+  box.append(
+    card(el('h2', { textContent: 'Quarantine' }),
+      el('div', { className: 'field' }, el('label', {}, q, ' Send new and re-enrolled devices to the "' + s.group.name + '" group')),
+      note('The group is hidden from everyone except global admins and the reviewers below. Turning this off does not release devices already waiting.')),
+    card(el('h2', { textContent: 'Reviewers' }),
+      note('Global admins can always review. Name other admins who may see, check and approve new devices. They still need the permissions of their role to connect, and they can only approve into groups in their scope.'),
+      revWrap),
+    card(el('h2', { textContent: 'Webhook' }),
+      el('div', { className: 'field' }, el('label', {}, en, ' Send a message when something happens')),
+      field('Webhook URL', url), field('Signing secret (HMAC-SHA256 in the X-Signature header)', secret),
+      el('div', { className: 'field' }, el('label', {}, clear, ' Remove the stored secret')),
+      field('Format', format), field('Events', evWrap)),
+    el('button', { textContent: 'Save settings', onclick: async () => {
+      const r = await api('saveEnrollmentSettings', {
+        quarantine: q.checked, reviewers: revBoxes.filter((x) => x.box.checked).map((x) => x.a.name),
+        webhook: { enabled: en.checked, url: url.value.trim(), secret: secret.value, clear_secret: clear.checked, format: format.value, events: evBoxes.filter((x) => x.box.checked).map((x) => x.e) }
+      });
+      if (r.success) { msg('Settings saved.'); loadSettings(); } else msg('Failed: ' + (r.error || r.code), true);
+    } }),
+    el('button', { className: 'alt', textContent: 'Send test message (uses saved settings)', onclick: async () => {
+      const r = await api('testEnrollmentWebhook');
+      if (r.success) msg('The webhook answered with HTTP ' + r.status); else msg('Webhook failed: ' + r.error, true);
+    } }));
+}
+
+function show(tab) {
+  for (const t of ['waiting', 'codes', 'settings']) {
+    $('#' + t).hidden = t !== tab;
+    $('#tab-' + t).classList.toggle('on', t === tab);
+  }
+  if (tab === 'waiting') loadWaiting();
+  else if (tab === 'codes') loadCodes();
+  else loadSettings();
+}
+
+(async () => {
+  await UI.boot('enrollment', 'New devices');
+  if (!UI.allowed('devices.invite')) $('#tab-codes').hidden = true;
+  if (!UI.allowed('admins.manage')) $('#tab-settings').hidden = true;
+  for (const t of ['waiting', 'codes', 'settings']) $('#tab-' + t).onclick = () => show(t);
+  show('waiting');
+})();
+</script>
+</body>
+</html>

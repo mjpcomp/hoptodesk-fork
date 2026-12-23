@@ -272,6 +272,7 @@
 
   const NAV = [
     { id: 'devices', label: 'Devices', href: './', perm: 'devices.view' },
+    { id: 'enrollment', label: 'New devices', href: 'enrollment.html', perm: 'devices.view', reviewer: true },
     { id: 'policy', label: 'Policy', href: 'policy.html', perm: 'policy.view' },
     { id: 'tickets', label: 'Tickets', href: 'tickets.html', perm: 'tickets.view' },
     { id: 'audit', label: 'Audit log', href: 'audit.html', perm: 'audit.view' },
@@ -337,7 +338,7 @@
     try { ME = await api('whoami'); } catch (e) { ME = null; }
     loadLogo();
     for (const n of NAV) {
-      if (n.id === active || allowed(n.perm)) nav.append(el('a', { href: n.href, textContent: n.label, className: n.id === active ? 'on' : '' }));
+      if (n.id === active || (allowed(n.perm) && (!n.reviewer || (ME && ME.success && ME.reviewer)))) nav.append(el('a', { href: n.href, textContent: n.label, className: n.id === active ? 'on' : '' }));
     }
     if (ME && ME.success) {
       me.append(el('b', { textContent: ME.name }), ME.role + (ME.scope.all ? '' : ' (limited scope)'));
@@ -386,6 +387,18 @@
     }).catch(() => { /* the banner is optional */ });
     checkAudit();
     setInterval(checkAudit, 60000);
+    if (!location.pathname.endsWith('enrollment.html')) {
+      const waitBanner = el('div', { id: 'waitbanner', hidden: true, style: 'padding:12px 22px;font-size:15px;font-weight:600;color:#fff;background:#b45309;cursor:pointer' });
+      waitBanner.onclick = () => { location.href = 'enrollment.html'; };
+      contentBox.insertBefore(waitBanner, contentBox.firstChild);
+      const checkWaiting = () => api('getEnrollmentStatus').then((r) => {
+        if (!r || !r.success || !r.reviewer || !r.waiting) { waitBanner.hidden = true; return; }
+        waitBanner.textContent = r.waiting + (r.waiting === 1 ? ' new device is' : ' new devices are') + ' waiting for approval. Click to review.';
+        waitBanner.hidden = false;
+      }).catch(() => { /* the banner is optional */ });
+      checkWaiting();
+      setInterval(checkWaiting, 60000);
+    }
     return ME;
   }
 
