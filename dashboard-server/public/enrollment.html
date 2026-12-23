@@ -148,7 +148,7 @@ async function loadCodesTable(first) {
       acts.append(el('button', { className: 'small alt', textContent: 'Copy', onclick: () => copy(c.code) }), ' ',
         el('button', { className: 'small danger', textContent: 'Revoke', onclick: () => revoke(c, false) }), ' ');
     }
-    if (c.devices) acts.append(el('button', { className: 'small danger', textContent: 'Revoke and quarantine ' + c.devices, onclick: () => revoke(c, true) }));
+    if (c.devices) acts.append(el('button', { className: 'small danger', textContent: c.status === 'revoked' ? 'Quarantine its ' + c.devices + (c.devices === 1 ? ' device' : ' devices') : 'Revoke and quarantine ' + c.devices, onclick: () => revoke(c, true) }));
     body.append(el('tr', {},
       el('td', { textContent: c.label || '(no label)' }),
       el('td', {}, el('code', { textContent: c.code })),
@@ -164,11 +164,11 @@ async function loadCodesTable(first) {
 }
 async function revoke(c, quarantine) {
   const text = quarantine
-    ? 'Revoke this code and send the ' + c.devices + ' devices that enrolled with it back to quarantine?'
+    ? (c.status === 'revoked' ? 'Send the ' : 'Revoke this code and send the ') + c.devices + ' devices that enrolled with it back to quarantine?'
     : 'Revoke this code? Devices that already enrolled keep working.';
   if (!confirm(text)) return;
   const x = await api('revokeInvite', { code: c.code, quarantine_devices: quarantine });
-  if (x.success) msg('Revoked.' + (x.quarantined ? ' ' + x.quarantined + ' devices sent to quarantine.' : '')); else msg('Failed: ' + (x.error || x.code), true);
+  if (x.success) msg((c.status === 'revoked' ? 'Done.' : 'Revoked.') + (x.quarantined ? ' ' + x.quarantined + ' devices sent to quarantine.' : (c.status === 'revoked' ? ' They were already in quarantine.' : ''))); else msg('Failed: ' + (x.error || x.code), true);
   loadCodes();
 }
 
