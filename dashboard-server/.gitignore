@@ -6,3 +6,4 @@ node_modules/
 security.json
 logs/
 audit-archive/
+dashboard.db.bak*
